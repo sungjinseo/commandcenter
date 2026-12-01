@@ -498,6 +498,32 @@ function navLink(href, label, ico, active, cls) {
     h("span", { class: "ico-wrap" }, icon(ico)), h("span", { class: "navtext" }, label));
 }
 
+// The folded sidebar groups are kept per browser by their route prefix
+// ("admin/security"), which does not change with the language.
+const groupId = (items) => items[0][0].slice(1).split("/").slice(0, 2).join("/");
+function collapsedGroups() {
+  try { return new Set(JSON.parse(getPref("navCollapsed") || "[]")); } catch (e) { return new Set(); }
+}
+function setCollapsedGroups(set) { setPref("navCollapsed", set.size ? JSON.stringify([...set]) : null); }
+
+// navGroup is a titled group: its title is a button that folds and unfolds
+// the group's items in place, without re-rendering the sidebar.
+function navGroup(title, id, list, open) {
+  list.id = "nav-g-" + id.replace(/\W/g, "-");
+  list.hidden = !open;
+  const btn = h("button", { type: "button", class: "nav-label nav-group", "aria-expanded": String(open), "aria-controls": list.id },
+    h("span", { class: "navtext" }, title), icon("caret"));
+  btn.addEventListener("click", () => {
+    const now = list.hidden;
+    list.hidden = !now;
+    btn.setAttribute("aria-expanded", String(now));
+    const set = collapsedGroups();
+    if (now) set.delete(id); else set.add(id);
+    setCollapsedGroups(set);
+  });
+  return [btn, list];
+}
+
 // searchChildren: Custom and the searches of the formats present, shown
 // under Search while a search screen is open.
 function searchChildren(key) {
@@ -532,14 +558,19 @@ function renderSidebar(route) {
   const at = "#" + key;
   const on = (href) => href === at || (href === "#browse/browse" && key === "browse/component") || (href === "#browse/welcome" && key === "login") ||
     (href === SEARCH_HASH && key.startsWith("browse/search"));
+  const closed = collapsedGroups();
   const nav = h("nav", { class: "nav-scroll", "aria-label": t("nav.aria") },
-    treeOf(mode).map(([title, items]) => [
-      title ? h("div", { class: "nav-label" }, title) : null,
-      h("div", { class: "nav-commands" }, items.map(([href, label, ico]) => [
+    treeOf(mode).map(([title, items]) => {
+      const list = h("div", { class: "nav-commands" }, items.map(([href, label, ico]) => [
         navLink(href, label, ico, on(href)),
         href === SEARCH_HASH ? searchChildren(key) : null,
-      ])),
-    ]));
+      ]));
+      if (!title) return list;
+      // A titled group folds; the group of the open screen is always unfolded.
+      const id = groupId(items);
+      if (items.some(([href]) => on(href)) && closed.delete(id)) setCollapsedGroups(closed);
+      return navGroup(title, id, list, !closed.has(id));
+    }));
   put(side,
     h("a", { class: "brand", href: "#browse/welcome", "aria-label": t("brand.name") },
       h("div", { class: "brandmark" }, brandMark()),
