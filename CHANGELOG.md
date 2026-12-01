@@ -9,6 +9,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Web UI: the administration sidebar's groups (Repository, Security, Repository Firewall, Support, System) fold
+  and unfold from their titles. The browser remembers the folded groups; the group of the open screen is always
+  unfolded.
 - `commandcenter import-nexus -config` makes a Nexus Repository 3 server's configuration on Command Center before it
   copies content (`-config-only`: the configuration alone): blob stores, cleanup policies, routing rules, content
   selectors, repositories (hosted, proxy, then groups in member order, with their format settings), privileges,
