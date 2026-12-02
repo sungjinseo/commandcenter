@@ -33,7 +33,7 @@
 - **같은 URL 규칙.** `/repository/<이름>/...`과 Docker의 `/v2/`를 그대로 쓰므로 클라이언트 설정은 호스트 이름만 바꾸면 됩니다.
 - **같은 운영 모델.** hosted · proxy · group, 사용자 · 역할 · 권한, Cleanup 정책, 예약 작업, blob store. Nexus를 써 본 사람에게 설명이 필요 없는 구조입니다.
 - **Nexus REST API 호환과 이전 도구.** `/service/rest/v1`이 스크립트와 도구가 쓰는 경로와 JSON 필드를 같은 이름으로 제공합니다. Jenkins의 `nexusArtifactUploader`와 Nexus Platform 플러그인(`nexusPublisher`, 태그·스테이징 단계), Gradle, Maven, sbt, Terraform provider `datadrivers/nexus`는 실제로 돌려 확인했습니다. Nexus의 Groovy 스크립트 API는 없으므로 그 API에 기대는 도구(nexus3-cli의 저장소·파일 명령 등)는 쓸 수 없습니다. `import-nexus -config`가 설정과 hosted 저장소 내용을 옮겨 줍니다.
-- **작습니다.** CGO 없는 Go 바이너리 하나. 128 MiB 컨테이너에서 돌고, 부하 테스트 최대 RSS는 43 MiB입니다.
+- **작습니다.** CGO 없는 Go 바이너리 하나. 128 MiB 컨테이너에서 돌고, 부하 테스트 최대 RSS는 46 MiB입니다.
 - **에디션이 없습니다.** LDAP, OIDC(SSO), SAML, Crowd, 사용자 토큰, S3 · Azure · Google Cloud Storage blob store, 스테이징 · 태그, blob store 그룹, retain 정리, 풀 복제, 내보내기 · 가져오기, DB 복구, 구성 코드화, active-active 고가용성까지 전부 들어 있고, 라이선스는 MIT 또는 Apache-2.0 중 고르면 됩니다.
 
 ## 지원 포맷
@@ -91,12 +91,12 @@
 
 ## 빠른 시작
 
-릴리스 이미지는 `ghcr.io/sungjinseo/commandcenter`입니다. 아래의 `0.4.0`은 [최신 릴리스](https://github.com/sungjinseo/commandcenter/releases) 버전으로 바꾸세요.
+릴리스 이미지는 `ghcr.io/sungjinseo/commandcenter`입니다. 아래의 `0.5.1`은 [최신 릴리스](https://github.com/sungjinseo/commandcenter/releases) 버전으로 바꾸세요.
 
 먼저 관리자 비밀번호 해시를 만듭니다(8자 이상).
 
 ```bash
-docker run --rm -i ghcr.io/sungjinseo/commandcenter:0.4.0 hash-password
+docker run --rm -i ghcr.io/sungjinseo/commandcenter:0.5.1 hash-password
 ```
 
 ### Kubernetes (Helm)
@@ -114,7 +114,7 @@ postgresql:
 ```
 
 ```bash
-helm install commandcenter oci://ghcr.io/sungjinseo/charts/commandcenter --version 0.4.0 \
+helm install commandcenter oci://ghcr.io/sungjinseo/charts/commandcenter --version 0.5.1 \
   --namespace commandcenter --create-namespace -f my-values.yaml --wait
 helm test commandcenter -n commandcenter
 ```
@@ -123,23 +123,23 @@ Ingress/HTTPRoute, TLS, PostgreSQL, 비밀값 키, 백업과 업그레이드는 
 
 ### Kubernetes (Helm 없이, YAML 하나)
 
-Helm을 쓰지 않는 클러스터에는 릴리스마다 붙는 매니페스트 파일(`commandcenter-v0.4.0.yaml`, 이미지가 그 릴리스로 고정됨)을 씁니다. 저장소의 [deploy/kubernetes/commandcenter.yaml](deploy/kubernetes/commandcenter.yaml)과 같은 내용입니다.
+Helm을 쓰지 않는 클러스터에는 릴리스마다 붙는 매니페스트 파일(`commandcenter-v0.5.1.yaml`, 이미지가 그 릴리스로 고정됨)을 씁니다. 저장소의 [deploy/kubernetes/commandcenter.yaml](deploy/kubernetes/commandcenter.yaml)과 같은 내용입니다.
 
 ```bash
-curl -LO https://github.com/sungjinseo/commandcenter/releases/download/v0.4.0/commandcenter-v0.4.0.yaml
+curl -LO https://github.com/sungjinseo/commandcenter/releases/download/v0.5.1/commandcenter-v0.5.1.yaml
 # 파일 안의 baseURL, passwordHash, PostgreSQL 비밀번호, storageClassName을 채운 뒤
 kubectl create namespace commandcenter
-kubectl apply -n commandcenter -f commandcenter-v0.4.0.yaml
+kubectl apply -n commandcenter -f commandcenter-v0.5.1.yaml
 ```
 
-PostgreSQL StatefulSet과 비밀번호 Secret, 파드 하나짜리 Command Center StatefulSet, ConfigMap의 `config.yaml`, PVC, Service가 들어 있습니다. Ingress나 Gateway는 클러스터 방식대로 붙입니다. 차트 파일(`commandcenter-helm-chart-0.4.0.tgz`)도 릴리스에 있어 OCI 레지스트리를 못 쓰는 곳에서는 `helm install commandcenter ./commandcenter-helm-chart-0.4.0.tgz -f my-values.yaml`로 설치합니다.
+PostgreSQL StatefulSet과 비밀번호 Secret, 파드 하나짜리 Command Center StatefulSet, ConfigMap의 `config.yaml`, PVC, Service가 들어 있습니다. Ingress나 Gateway는 클러스터 방식대로 붙입니다. 차트 파일(`commandcenter-helm-chart-0.5.1.tgz`)도 릴리스에 있어 OCI 레지스트리를 못 쓰는 곳에서는 `helm install commandcenter ./commandcenter-helm-chart-0.5.1.tgz -f my-values.yaml`로 설치합니다.
 
 ### Docker compose
 
 ```bash
-git clone --depth 1 --branch v0.4.0 https://github.com/sungjinseo/commandcenter.git
+git clone --depth 1 --branch v0.5.1 https://github.com/sungjinseo/commandcenter.git
 cd commandcenter
-echo COMMANDCENTER_VERSION=0.4.0 >> .env
+echo COMMANDCENTER_VERSION=0.5.1 >> .env
 echo POSTGRES_PASSWORD=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n') >> .env
 cp config.example.yaml config.yaml     # passwordHash 자리에 해시를 넣습니다
 docker compose up -d                   # PostgreSQL과 Command Center
@@ -182,7 +182,7 @@ docker compose up -d                   # PostgreSQL과 Command Center
 | 측정 (`test/e2e.sh`) | 결과 |
 |---|---|
 | 포맷별 스모크 테스트 (UI, LDAP, 메일 포함) | 6 ~ 37 MiB |
-| 부하 테스트: 100 MiB 파일 동시 다운로드 · 업로드, 적대적 업로드 | 최대 RSS 43 MiB |
+| 부하 테스트: 100 MiB 파일 동시 다운로드 · 업로드, 적대적 업로드 | 최대 RSS 46 MiB |
 | Helm proxy, bitnami 크기(30 MB) index.yaml | 약 40 MiB (스트리밍 처리) |
 
 기본 컨테이너 한도는 128 MiB(`GOMEMLIMIT=80MiB`)입니다.

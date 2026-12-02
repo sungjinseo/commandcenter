@@ -1,5 +1,6 @@
 # S3 저장소 포맷 구현 계획 (MVP)
-n> **채택 안 함**: 0.5.0에서 릴리스된 S3 호환 API(`internal/s3api`)를 유지하기로 해, 이 계획으로 만든 구현은 0.6 전에 되돌렸습니다. 코드는 브랜치 `s3-repository`에 있습니다.
+
+> **채택 안 함**: 0.5.0에서 릴리스된 S3 호환 API(`internal/s3api`)를 유지하기로 해, 이 계획으로 만든 구현은 0.6 전에 되돌렸습니다. 코드는 브랜치 `s3-repository`에 있습니다.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 

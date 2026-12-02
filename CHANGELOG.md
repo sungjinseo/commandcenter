@@ -12,6 +12,30 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Web UI: the administration sidebar's groups (Repository, Security, Repository Firewall, Support, System) fold
   and unfold from their titles. The browser remembers the folded groups; the group of the open screen is always
   unfolded.
+
+### Changed
+- Built with pgx 5.13.0.
+
+## [0.5.1] - 2026-11-19
+
+### Added
+
+- Helm chart: `s3.enabled`, `s3.port` and `s3.region` turn on the S3-compatible API and publish its port on the
+  pod and the Service; `s3.httpRoute` adds an HTTPRoute of its own on a host name of its own.
+
+### Security
+
+- Built with Go 1.27.4: Go 1.27.3's `net/http` had an HTTP/1 server crash (GO-2026-6859, a race on the headers of
+  a `MaxBytesReader` body), reachable by any client of the server.
+
+### Upgrade notes
+
+- 0.5.0 was tagged but never published: its release stopped at the vulnerability check above, so no image,
+  chart or binary of 0.5.0 exists. Upgrade from 0.4.0 straight to 0.5.1; everything listed under 0.5.0 applies.
+
+## [0.5.0] - 2026-11-18
+
+### Added
 - `commandcenter import-nexus -config` makes a Nexus Repository 3 server's configuration on Command Center before it
   copies content (`-config-only`: the configuration alone): blob stores, cleanup policies, routing rules, content
   selectors, repositories (hosted, proxy, then groups in member order, with their format settings), privileges,
@@ -205,10 +229,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `import-nexus -config` carries Nexus's LDAP static groups along with `ldapGroupsAsRoles`.
 - `test/smoke/import-content-smoke.sh`: every format copied between two servers, then installed from
   the target with its real client.
+- An S3-compatible API on a listener of its own (`s3: {listen: ":9000", region: us-east-1}`; off by default),
+  tested with aws cli, boto3, rclone, s3cmd, restic and Terraform's S3 backend (`use_lockfile`). A bucket is a
+  hosted raw repository and an object is the raw file at the same path, so privileges, writePolicy, content
+  selectors, blob stores, quotas and cleanup apply unchanged, and files move freely between S3 and
+  `/repository/`. AWS Signature Version 4 (header and presigned URLs, aws-chunked bodies with chunk signatures
+  and trailing checksums); Signature Version 2 is refused. Object reads and writes with conditions and ranges,
+  copies, batch deletes, listings (V1 and V2), and multipart uploads whose parts may reach any node. Content
+  type, `x-amz-meta-*` and the standard stored headers survive a round trip. CreateBucket and DeleteBucket are
+  refused: buckets are made in the web UI. Written from AWS's documentation; no schema change.
+- S3 access keys: `GET/POST /-/api/s3keys` and `DELETE /-/api/s3keys/{id}`. Users make their own keys and
+  administrators can make keys for others; the secret is shown once and stored sealed (and resealed by key
+  rotation); at most 10 per user; a disabled user's keys stop working at once and a deleted user's keys go
+  with it.
+- Web UI screens for S3 access keys. Under the user menu, users create and revoke keys; a new key's secret is
+  shown once with ready-to-copy aws cli and rclone settings. Under Security, administrators see every user's
+  keys grouped by user, revoke them and create keys for another user. With the S3 API off, both screens say so
+  and link to the guide. A hosted raw repository's page notes that it is also an S3 bucket.
+- `GET /-/api/me` reports the S3 API's `port` and `region` (`s3`) to signed-in callers while the API is on.
 
 ### Changed
-- Built with Go 1.27.4, which fixes an HTTP/1 server crash from a header race in net/http's
-  `MaxBytesReader` (GO-2026-6859), and with pgx 5.13.0.
 - The request log's `user` and the monthly users now name the user of a Docker registry token; such
   requests were logged without one.
 - The script API paths (`/service/rest/v1/script`, `/script/{name}`, `/script/{name}/run`) answer as a Nexus
@@ -344,6 +384,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   searches still answer from the online members. Maven, Go, raw and p2 groups still skip an offline member.
 - `repository.purge-unused` keeps the cached files of R, conda, yum and APT proxies another group member follows, as it
   does for the other formats whose first member answers: deleting them could hand the name or path to that member.
+- Blob store usage in `GET /-/api/blobstores` and `/-/api/blobstores/{name}` (the Blob Store and status
+  screens) is the count the Prometheus metrics use, made at most once every 30 s for all stores, so it may lag
+  uploads by that much; creating or deleting a repository counts again. Counting the distinct blobs of 3
+  million assets takes PostgreSQL about 4 s with default settings, and each view took 3.3 to 6.3 s.
+- PyPI JSON API: keys come in document order (they were alphabetical), the answer is chunked (no
+  Content-Length), and a proxied document found broken after its first 32 KiB cuts the connection instead of
+  answering 502.
+- `test/load/readers.sh` (concurrent readers per format) and `test/load/large.sh` (a 3 million asset
+  database) added.
 
 ### Fixed
 - Cleanup `releaseType: prerelease` (and the search parameter `prerelease`) took nearly every conda, R, yum, apt and
@@ -472,6 +521,50 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   listings, Docker manifests and tag lists, the PyPI JSON API, Go `.info` and `@latest`, Cargo's `config.json`.
 - `repository.purge-unused`: a tarball or file fetched after a run chose its package document, and before the delete,
   now keeps the document.
+- yum merge: a relative `xml:base` is joined to `href` (it was stripped, so the location pointed at the
+  wrong file) and checked like any href.
+- yum merge: a member document with an entity reference other than XML's five and character references, or
+  with mismatched or unclosed tags, fails the merge, naming the member, instead of producing an index dnf
+  rejects.
+- yum: a sign-in or error page, any answer without a `<repomd>` root, or a 4xx other than 404/410 for a
+  proxy's `repodata/repomd.xml` is a failure, not a miss: a merged group no longer serves a partial index,
+  and a direct read answers 502 (or the cached copy, marked stale).
+- Cleanup: a download counted on the node running cleanup after it wrote the pending counts now keeps the
+  component (`lastDownloadedDays`).
+- The main port fixes each connection's kernel receive buffer at the size the connection limit assumes: the
+  kernel's autotuning let 60 concurrent 16 MiB uploads hold 95 MB of socket memory and get a 128 MiB server
+  killed. Downloads keep the kernel's send autotuning.
+- A few concurrent readers could still kill a server in the default 128 MiB container (`test/load/readers.sh`):
+  16 clients on a PyPI proxy's JSON API document of botocore's size (3.9 MB), 16 on the JSON API document of a
+  hosted PyPI project or the release list or a release of a Swift package with 1500 versions, 16 on an R group's
+  `PACKAGES.rds` or `PACKAGES.gz` after the CRAN proxy's index changed, 64 on a hosted crate of 1500 versions,
+  64 on a conda group with `mergeMembers` after its proxy's repodata changed, and 64 on an 18 MB npm packument
+  through a proxy on a busy host. These documents are now written as they are read, a batch of rows at a time,
+  and a group's merged documents (Maven metadata and archetype catalog, conda repodata, R `PACKAGES` and the
+  files derived from it) are built by one request at a time on every node while the others wait for its copy.
+- The repository dashboard, and the leader's usage refresh every minute, held every component of a repository
+  in memory to count them: a repository of a million components (3 million assets) took a 128 MiB server down.
+  They now hold one package or one unit of paths at a time (17 MiB at 3 million assets, 2.4 s).
+
+### Security
+
+- Composer proxy: the security advisories API named in a remote's `packages.json` is now only called on the
+  remote's host or its parent domain over https (or over http on an http remote's own host), redirects
+  included. Other targets are not offered and are logged. Through an HTTP forward proxy, which resolves host
+  names the egress policy cannot check, a public upstream could make the server POST to an internal host.
+- Composer advisories and npm audit: remote requests take a fetch slot, stop after 60 seconds without data,
+  and are size-bounded; the Composer answer is copied one token at a time. 64 concurrent advisory requests
+  against a slow 15 MiB answer took a 128 MiB server down; they now peak at 42 MiB.
+- npm audit: an answer without Content-Length that runs past 16 MiB now aborts the connection instead of
+  ending as a truncated 200.
+- Staging move: a moved version is published at the time of the move (npm `time`, Helm `created`, PyPI
+  `upload_time`, NuGet `published`, yum `<time file>`, file times). Add on staging plus move rights could
+  wait out a client's age gate (yarn 4 `npmMinimalAgeGate`) and promote a version that looked old.
+- yum `mergeMembers`: packages left out as duplicates count toward the 500 000-package limit, and a member
+  document is read to at most 8 GiB decompressed. A few MiB of compressed `primary.xml` repeating one
+  package grew memory without bound.
+- import-nexus: a download is held to the asset's `fileSize` and stops after 60 seconds without data, so a
+  broken or malicious source cannot keep a read-only target repository open.
 
 ### Upgrade notes
 - Yum: packages uploaded earlier have no weak dependencies in repodata until `repository.rebuild-metadata`
@@ -577,6 +670,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   next member for that long (with `"-1"` until the proxy's settings are saved with another value). During a rolling
   upgrade older nodes keep writing such records and skipping offline members.
 - Documents an older build cached wrongly stay until `metadataMaxAge`.
+- A promoted (staged) version now reads as new: yarn 4 clients wait a day unless it is listed in
+  `npmPreapprovedPackages`, and `componentAgeDays` counts from the move.
+- A Composer proxy whose upstream names an advisories API on another domain stops offering it; look for
+  `security advisories API not offered` in the log.
+- yum: a direct proxy read of `repomd.xml` answered with 403 or HTML is now 502 instead of 404, and a group
+  without `mergeMembers` no longer falls through to the next member on such an answer.
+- A yum merge takes about 16% longer.
+- Blob store usage and the quota health checks lag up to 30 s behind uploads.
 
 ## [0.4.0] - 2026-11-05
 
@@ -2105,7 +2206,9 @@ blob stores, SQLite or PostgreSQL, a Helm chart for Kubernetes, and the web UI.
   8 MB zips grew the heap by about 126 MiB. At most two uploads (`.mod`, `.zip` or `.info`) are now
   checked at once; the others wait with their body already stored.
 
-[Unreleased]: https://github.com/sungjinseo/commandcenter/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/sungjinseo/commandcenter/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/sungjinseo/commandcenter/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/sungjinseo/commandcenter/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sungjinseo/commandcenter/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sungjinseo/commandcenter/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sungjinseo/commandcenter/compare/v0.1.1...v0.2.0
