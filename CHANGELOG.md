@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
 ### Added
 - Web UI: the administration sidebar's groups (Repository, Security, Repository Firewall, Support, System) fold
   and unfold from their titles. The browser remembers the folded groups; the group of the open screen is always
@@ -2206,7 +2208,8 @@ blob stores, SQLite or PostgreSQL, a Helm chart for Kubernetes, and the web UI.
   8 MB zips grew the heap by about 126 MiB. At most two uploads (`.mod`, `.zip` or `.info`) are now
   checked at once; the others wait with their body already stored.
 
-[Unreleased]: https://github.com/sungjinseo/commandcenter/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/sungjinseo/commandcenter/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/sungjinseo/commandcenter/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/sungjinseo/commandcenter/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/sungjinseo/commandcenter/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sungjinseo/commandcenter/compare/v0.3.0...v0.4.0
