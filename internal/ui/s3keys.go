@@ -1,21 +1,23 @@
 package ui
 
 import (
+	"bytes"
+	"crypto/rand"
+	"encoding/base32"
+	"encoding/base64"
 	"errors"
-	"net"
+	"io"
 	"net/http"
-	"net/url"
-	"strings"
-	"time"
 
-	"commandcenter/internal/auth"
 	"commandcenter/internal/meta"
 )
 
-// S3 access keys (auth/s3key.go). Anyone signed in lists their own keys;
-// creating one needs a password or session login plus the UI header (a
-// token never mints one). Deleting needs the owner or an admin. The secret
-// is answered once, on creation.
+// S3 access keys (internal/s3api): an access key id and a secret, which
+// S3 clients sign requests with. As with API tokens, anyone signed in lists
+// their own keys (an admin every key), and creating or revoking one needs a
+// password or session login plus the UI header (a key never mints one). An
+// admin creates keys for others. The secret is answered once, on creation,
+// and stored sealed with the secret key.
 
 func (u *UI) s3KeyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /-/api/s3keys", u.listS3Keys)
@@ -23,30 +25,10 @@ func (u *UI) s3KeyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /-/api/s3keys/{id}", u.deleteS3Key)
 }
 
-func s3KeyJSON(k meta.S3Key, now time.Time) map[string]any {
-	return map[string]any{"accessKeyId": k.AccessKeyID, "owner": k.Owner, "name": k.Name, "created": rfc3339(k.Created),
-		"expires": rfc3339(k.Expires), "expired": !k.Expires.IsZero() && !now.Before(k.Expires), "lastUsed": rfc3339(k.LastUsed)}
-}
-
-// s3Endpoint is the URL S3 clients use (--endpoint-url), as far as the
-// configuration tells: the S3 host under baseURL's scheme, else baseURL's
-// host on the S3 port. "" when the S3 API is off.
-func (u *UI) s3Endpoint() string {
-	base := ""
-	if u.BaseURL != nil {
-		base = u.BaseURL()
-	} else {
-		base = u.Auth.Snapshot().Settings().BaseURL
-	}
-	b, err := url.Parse(base)
-	switch {
-	case u.S3.Host != "" && err == nil:
-		return b.Scheme + "://" + u.S3.Host
-	case u.S3.Listen != "" && err == nil:
-		_, port, _ := net.SplitHostPort(u.S3.Listen)
-		return "http://" + net.JoinHostPort(b.Hostname(), port)
-	}
-	return ""
+func s3KeyJSON(k meta.S3Key) map[string]any {
+	id, source := splitOwner(k.Owner)
+	return map[string]any{"accessKeyId": k.ID, "user": k.Owner, "userId": id, "source": source,
+		"created": rfc3339(k.Created), "lastUsed": rfc3339(k.LastUsed)}
 }
 
 func (u *UI) listS3Keys(w http.ResponseWriter, r *http.Request) {
@@ -55,107 +37,108 @@ func (u *UI) listS3Keys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner := p.Owner()
-	if r.URL.Query().Get("all") == "1" {
-		if !p.Admin {
-			writeError(w, http.StatusForbidden, "only an admin lists every S3 key")
-			return
-		}
-		owner = ""
+	if p.Admin {
+		owner = "" // all users
 	}
-	list, err := u.Auth.ListS3Keys(r.Context(), owner)
+	keys, err := u.DB.ListS3Keys(r.Context(), owner)
 	if err != nil {
 		u.fail(w, r, err)
 		return
 	}
-	now := u.clock()
-	out := make([]map[string]any, 0, len(list))
-	for _, k := range list {
-		out = append(out, s3KeyJSON(k, now))
+	out := make([]map[string]any, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, s3KeyJSON(k))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"s3Keys": out, "max": auth.MaxS3KeysPerUser,
-		"enabled": u.S3.Enabled(), "endpoint": u.s3Endpoint(), "region": u.S3.Region})
+	writeJSON(w, http.StatusOK, map[string]any{"s3Keys": out})
 }
 
+// createS3Key creates a key for the caller, or with {"user": "<owner>"}
+// (an admin only) for that principal: a stored user's id, or an owner key
+// such as "ldap:alice" of a user the realm still knows.
 func (u *UI) createS3Key(w http.ResponseWriter, r *http.Request) {
 	p, ok := requireInteractive(w, r)
 	if !ok || !requireUIHeader(w, r) {
 		return
 	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
 	var body struct {
-		Name    string `json:"name"`
-		Expires string `json:"expires"` // RFC 3339 or a date (yyyy-mm-dd); empty: never
+		User string `json:"user"`
 	}
-	if r.ContentLength != 0 && !decodeBody(w, r, &body) {
-		return
-	}
-	body.Name = strings.TrimSpace(body.Name)
-	if len(body.Name) > 100 {
-		writeError(w, http.StatusBadRequest, "the name may be at most 100 characters")
-		return
-	}
-	var exp time.Time
-	if body.Expires != "" {
-		var err error
-		if exp, err = time.Parse(time.RFC3339, body.Expires); err != nil {
-			if exp, err = time.Parse(time.DateOnly, body.Expires); err != nil {
-				writeError(w, http.StatusBadRequest, "expires must be an RFC 3339 time or a date (yyyy-mm-dd)")
-				return
-			}
-		}
-		if !exp.After(u.clock()) {
-			writeError(w, http.StatusBadRequest, "expires must be in the future")
+	if len(bytes.TrimSpace(raw)) > 0 {
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		if !decodeBody(w, r, &body) {
 			return
 		}
 	}
-	k, secret, err := u.Auth.CreateS3Key(r.Context(), p.Owner(), body.Name, exp)
+	owner := p.Owner()
+	if body.User != "" && body.User != owner {
+		if !p.Admin {
+			writeError(w, http.StatusForbidden, "only an admin can create S3 access keys for other users")
+			return
+		}
+		if _, ok := u.Auth.Lookup(body.User); !ok {
+			writeError(w, http.StatusBadRequest, "unknown or disabled user")
+			return
+		}
+		owner = body.User
+	}
+	id, secret := make([]byte, 15), make([]byte, 30)
+	rand.Read(id)
+	rand.Read(secret)
+	// AWS's shapes: a 20-character id of capitals and digits, a
+	// 40-character secret.
+	k := meta.S3Key{ID: "CC" + base32.StdEncoding.EncodeToString(id)[:18], Owner: owner,
+		Secret: base64.StdEncoding.EncodeToString(secret), Created: u.clock()}
+	err = u.DB.CreateS3Key(r.Context(), k)
 	switch {
-	case errors.Is(err, auth.ErrTooManyS3Keys):
+	case errors.Is(err, meta.ErrTooManyS3Keys):
 		writeError(w, http.StatusConflict, err.Error())
-		return
-	case errors.Is(err, auth.ErrUserDisabled):
-		writeError(w, http.StatusConflict, "the user is unknown or disabled")
 		return
 	case err != nil:
 		u.fail(w, r, err)
 		return
 	}
-	u.emit(r, "s3key.create", "", p.Owner(), "access key "+k.AccessKeyID)
-	out := s3KeyJSON(k, u.clock())
-	out["secretAccessKey"] = secret
-	out["endpoint"], out["region"] = u.s3Endpoint(), u.S3.Region
+	u.emit(r, "s3key.create", "", owner, "id "+k.ID)
+	out := s3KeyJSON(k)
+	out["secretAccessKey"] = k.Secret
 	writeJSON(w, http.StatusCreated, out)
 }
 
 func (u *UI) deleteS3Key(w http.ResponseWriter, r *http.Request) {
-	p, ok := requireUser(w, r)
+	p, ok := requireInteractive(w, r)
 	if !ok || !requireUIHeader(w, r) {
 		return
 	}
-	id := r.PathValue("id")
-	keys, err := u.Auth.ListS3Keys(r.Context(), "")
-	if err != nil {
-		u.fail(w, r, err)
-		return
+	owner := p.Owner()
+	if p.Admin {
+		owner = ""
 	}
-	owner := ""
-	for _, k := range keys {
-		if k.AccessKeyID == id {
-			owner = k.Owner
+	// Found among the caller's keys (an admin's: all), so another user's
+	// key id is not leaked; a key whose secret does not open is revoked too.
+	keys, err := u.DB.ListS3Keys(r.Context(), owner)
+	var k meta.S3Key
+	if err == nil {
+		err = meta.ErrNotFound
+		for _, c := range keys {
+			if c.ID == r.PathValue("id") {
+				k, err = c, nil
+			}
 		}
 	}
-	// Another user's key looks missing to whoever may not delete it.
-	if owner == "" || owner != p.Owner() && !p.Admin {
-		writeError(w, http.StatusNotFound, "no such S3 key")
-		return
+	if err == nil {
+		err = u.DB.DeleteS3Key(r.Context(), k.ID)
 	}
-	if _, err := u.Auth.DeleteS3Key(r.Context(), id); err != nil {
-		if errors.Is(err, meta.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "no such S3 key")
-			return
-		}
+	switch {
+	case errors.Is(err, meta.ErrNotFound):
+		writeError(w, http.StatusNotFound, "S3 access key not found")
+	case err != nil:
 		u.fail(w, r, err)
-		return
+	default:
+		u.emit(r, "s3key.revoke", "", k.Owner, "id "+k.ID)
+		w.WriteHeader(http.StatusNoContent)
 	}
-	u.emit(r, "s3key.delete", "", owner, "access key "+id)
-	w.WriteHeader(http.StatusNoContent)
 }

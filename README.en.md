@@ -4,7 +4,7 @@
 
 <p align="center">
   A small, solid open-source artifact registry.<br>
-  Maven · npm · PyPI · Go · Cargo · Docker · raw · Helm · Yum · NuGet · APT · RubyGems · Composer · Conda · Conan · R · Git LFS · p2 · Swift · CocoaPods · HuggingFace · Terraform · S3 in one binary, running as a single Kubernetes pod.
+  Maven · npm · PyPI · Go · Cargo · Docker · raw · Helm · Yum · NuGet · APT · RubyGems · Composer · Conda · Conan · R · Git LFS · p2 · Swift · CocoaPods · HuggingFace · Terraform in one binary, running as a single Kubernetes pod.
 </p>
 
 <p align="center">
@@ -33,7 +33,7 @@ Everything an in-house package repository needs, in one binary, with no editions
 - **The same URL layout.** `/repository/<name>/...` and Docker's `/v2/` are unchanged, so clients only need a new host name.
 - **The same operating model.** hosted, proxy and group repositories, users, roles and privileges, cleanup policies, scheduled tasks, blob stores: nothing to relearn.
 - **Nexus REST API compatibility and a migration tool.** `/service/rest/v1` offers the same paths and JSON field names for what scripts and tools use. Jenkins's `nexusArtifactUploader` and Nexus Platform plugin (`nexusPublisher`, the tag and staging steps), Gradle, Maven, sbt and the Terraform provider `datadrivers/nexus` are run against it in `test/compat/`. There is no Groovy script API, so tools built on it (nexus3-cli's repository and file commands) do not work. `import-nexus -config` moves the configuration and the content of hosted repositories.
-- **Small.** One Go binary without CGO. It runs in a 128 MiB container; the load test peaks at 43 MiB RSS.
+- **Small.** One Go binary without CGO. It runs in a 128 MiB container; the load test peaks at 46 MiB RSS.
 - **No editions.** LDAP, OIDC (SSO), SAML, Crowd, user tokens, S3, Azure and Google Cloud Storage blob stores, staging and tags, group blob stores, retain-N cleanup, pull replication, export and import, database reconcile, configuration as code and active-active high availability are all included, under MIT or Apache-2.0 at your option.
 
 ## Formats
@@ -62,7 +62,6 @@ Everything an in-house package repository needs, in one binary, with no editions
 | CocoaPods | ❌ | ✅ | ❌ | pod install (CDN, Linux without Xcode integration) |
 | HuggingFace | ❌ | ✅ | ❌ | huggingface_hub, transformers |
 | Terraform | ✅ | ✅ | ✅ | terraform, tofu |
-| S3 | ✅ | ❌ | ❌ | aws cli, mc (S3 API, SigV4) |
 
 Every format is tested end to end with the real clients in this table (`test/e2e.sh`). Windows and macOS clients, Visual Studio and Xcode integration were not run.
 
@@ -92,12 +91,12 @@ Known limits per format are listed under [limitations](docs/guide.md#제한-사�
 
 ## Quick start
 
-Release images live at `ghcr.io/sungjinseo/commandcenter`. Replace `0.4.0` below with the [latest release](https://github.com/sungjinseo/commandcenter/releases).
+Release images live at `ghcr.io/sungjinseo/commandcenter`. Replace `0.6.0` below with the [latest release](https://github.com/sungjinseo/commandcenter/releases).
 
 Create the admin password hash first (8 characters or more).
 
 ```bash
-docker run --rm -i ghcr.io/sungjinseo/commandcenter:0.4.0 hash-password
+docker run --rm -i ghcr.io/sungjinseo/commandcenter:0.6.0 hash-password
 ```
 
 ### Kubernetes (Helm)
@@ -115,7 +114,7 @@ postgresql:
 ```
 
 ```bash
-helm install commandcenter oci://ghcr.io/sungjinseo/charts/commandcenter --version 0.4.0 \
+helm install commandcenter oci://ghcr.io/sungjinseo/charts/commandcenter --version 0.6.0 \
   --namespace commandcenter --create-namespace -f my-values.yaml --wait
 helm test commandcenter -n commandcenter
 ```
@@ -124,23 +123,23 @@ Ingress/HTTPRoute, TLS, PostgreSQL, the secret key, backups and upgrades are in 
 
 ### Kubernetes without Helm (one YAML file)
 
-Clusters that do not use Helm take the manifest attached to every release (`commandcenter-v0.4.0.yaml`, with the image pinned to that release). It is the same file as [deploy/kubernetes/commandcenter.yaml](deploy/kubernetes/commandcenter.yaml) in the repository.
+Clusters that do not use Helm take the manifest attached to every release (`commandcenter-v0.6.0.yaml`, with the image pinned to that release). It is the same file as [deploy/kubernetes/commandcenter.yaml](deploy/kubernetes/commandcenter.yaml) in the repository.
 
 ```bash
-curl -LO https://github.com/sungjinseo/commandcenter/releases/download/v0.4.0/commandcenter-v0.4.0.yaml
+curl -LO https://github.com/sungjinseo/commandcenter/releases/download/v0.6.0/commandcenter-v0.6.0.yaml
 # fill in baseURL, passwordHash, the PostgreSQL password and storageClassName in the file, then
 kubectl create namespace commandcenter
-kubectl apply -n commandcenter -f commandcenter-v0.4.0.yaml
+kubectl apply -n commandcenter -f commandcenter-v0.6.0.yaml
 ```
 
-It holds a PostgreSQL StatefulSet and its password Secret, a one-pod Command Center StatefulSet, the `config.yaml` ConfigMap, a PVC and a Service; add an Ingress or Gateway the way your cluster does it. The chart is also attached as a file (`commandcenter-helm-chart-0.4.0.tgz`) for places that cannot pull OCI charts: `helm install commandcenter ./commandcenter-helm-chart-0.4.0.tgz -f my-values.yaml`.
+It holds a PostgreSQL StatefulSet and its password Secret, a one-pod Command Center StatefulSet, the `config.yaml` ConfigMap, a PVC and a Service; add an Ingress or Gateway the way your cluster does it. The chart is also attached as a file (`commandcenter-helm-chart-0.6.0.tgz`) for places that cannot pull OCI charts: `helm install commandcenter ./commandcenter-helm-chart-0.6.0.tgz -f my-values.yaml`.
 
 ### Docker compose
 
 ```bash
-git clone --depth 1 --branch v0.4.0 https://github.com/sungjinseo/commandcenter.git
+git clone --depth 1 --branch v0.6.0 https://github.com/sungjinseo/commandcenter.git
 cd commandcenter
-echo COMMANDCENTER_VERSION=0.4.0 >> .env
+echo COMMANDCENTER_VERSION=0.6.0 >> .env
 echo POSTGRES_PASSWORD=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n') >> .env
 cp config.example.yaml config.yaml     # put the hash in passwordHash
 docker compose up -d                   # PostgreSQL and Command Center
@@ -183,7 +182,7 @@ The full list is under [프로덕션 배포](docs/guide.md#프로덕션-배포).
 | Measurement (`test/e2e.sh`) | Result |
 |---|---|
 | Smoke tests per format, including UI, LDAP and mail | 6 to 37 MiB |
-| Load test: concurrent 100 MiB downloads and uploads, hostile uploads | 43 MiB peak RSS |
+| Load test: concurrent 100 MiB downloads and uploads, hostile uploads | 46 MiB peak RSS |
 | Helm proxy of a bitnami-sized (30 MB) index.yaml | about 40 MiB (streamed) |
 
 The default container limit is 128 MiB (`GOMEMLIMIT=80MiB`).

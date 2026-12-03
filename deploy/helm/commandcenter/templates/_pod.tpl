@@ -55,7 +55,7 @@ template:
         ports:
           - name: http
             containerPort: 8081
-          {{- if and .Values.s3.enabled .Values.s3.port }}
+          {{- if .Values.s3.enabled }}
           - name: s3
             containerPort: {{ .Values.s3.port }}
           {{- end }}

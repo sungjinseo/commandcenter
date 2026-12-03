@@ -28,11 +28,13 @@ type Component struct {
 
 // Evaluated is what cleanup evaluation saw of a component: the paths of its
 // assets, their newest creation and modification times and their newest
-// download (zero if never downloaded).
+// download (zero if never downloaded). Pending, if set, gives the newest
+// download of an asset this node has counted and not yet written.
 type Evaluated struct {
 	Paths                   map[string]bool
 	MaxCreated, MaxModified time.Time
 	LastDownloaded          time.Time
+	Pending                 func(repo, path string) time.Time
 }
 
 // ErrChanged is returned by a deleter that skipped a component because it
@@ -366,7 +368,7 @@ func DeriveAsset(format, p string) (group, name, version string, ok bool) {
 			return "", "", "", false
 		}
 		return "", segs[1], v, true
-	case "raw", "s3": // every file is a component of its own, named by its path
+	case "raw": // every file is a component of its own, named by its path
 		return "", p, "", p != ""
 	case "helm": // <name>-<version>.tgz and its provenance file, <name>-<version>.tgz.prov
 		name, version, ok = SplitHelm(strings.TrimSuffix(p, ".prov"))
