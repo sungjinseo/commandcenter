@@ -18,6 +18,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - Built with pgx 5.13.0.
 
+### Upgrade notes
+
+- 0.5.1 was tagged but never published either: its release stopped at the Helm chart check (kubeconform had no
+  schema for the chart's HTTPRoute), so no image, chart or binary of 0.5.0 or 0.5.1 exists. Upgrade from 0.4.0
+  straight to 0.6.0; everything listed under 0.5.0 and 0.5.1 applies, including the S3-compatible API.
+
 ## [0.5.1] - 2026-11-19
 
 ### Added
