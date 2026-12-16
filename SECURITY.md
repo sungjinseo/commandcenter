@@ -9,10 +9,19 @@ LDAP or SMTP reply as potentially malicious.
 Please give the maintainers a reasonable chance to investigate and ship a fix before you publish
 exploitable details, proof-of-concept code or weaponized files.
 
-Use the repository host's private vulnerability reporting (for GitHub: the **Security** tab,
-"Report a vulnerability") when it is enabled. If it is not, open a public issue that says only
-that you have a security report and ask a maintainer for a private channel. Do not put a working
-exploit, a secret, a sensitive log or a malicious attachment in a public issue.
+Report it through GitHub's private vulnerability reporting: the repository's **Security** tab,
+[Report a vulnerability](https://github.com/sungjinseo/commandcenter/security/advisories/new). It is
+the only channel for security reports. Do not put a working exploit, a secret, a sensitive log or a
+malicious attachment in a public issue.
+
+We answer reports and ship fixes as soon as we can, without a guaranteed response time.
+
+## How vulnerabilities are published
+
+Vulnerabilities in Command Center are published as
+[GitHub Security Advisories](https://github.com/sungjinseo/commandcenter/security/advisories) of this
+repository, with the affected versions, the fixed version and any workaround. The fix is also listed
+in the [CHANGELOG](CHANGELOG.md).
 
 ## What to include
 
@@ -54,5 +63,13 @@ General bugs without a security impact belong in the normal issue tracker.
 
 ## Supported versions
 
-Security fixes go to the latest release on the default branch. There are no other editions to
+| Version | Security fixes | End of support |
+| --- | --- | --- |
+| 0.6.x | Yes, in the latest release | The day the next minor version (0.7.0) is released |
+| 0.4.x and older | No: upgrade to the latest release | Ended 2026-12-03, when 0.6.0 was released |
+
+0.5.0 and 0.5.1 were tagged but never published.
+
+Security fixes go to the latest release only: support for a minor version ends the day the next one
+is released. There are no other editions to
 patch: Command Center has only the Human Edition. No Pro tier gets its fixes first.

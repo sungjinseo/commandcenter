@@ -8,6 +8,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- Built with Go 1.27.5, which fixes six vulnerabilities in the standard library that Command Center's code reaches:
+  `net/http` (GO-2026-7037, GO-2026-7049, GO-2026-7051, GO-2026-7052), `mime/multipart` (GO-2026-7039) and
+  `encoding/json` (GO-2026-7038).
+- golang.org/x/crypto 0.60.0. Scanners reported GO-2026-5932 (its `openpgp` package) for 0.6.0; Command Center does
+  not use that package and was not affected.
+- The image is based on Debian 13 (`gcr.io/distroless/static-debian13:nonroot`) instead of Debian 12, whose
+  distroless image still had ca-certificates and tzdata packages with open Debian advisories (DLA-4845-1, DLA-4792-1,
+  DLA-4854-1, DLA-4867-1). It still runs as UID 65532 and has no shell.
+
 ## [0.6.0] - 2026-12-02
 
 ### Added
