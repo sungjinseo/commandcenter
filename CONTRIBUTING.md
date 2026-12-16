@@ -39,6 +39,9 @@ bash test/smoke/maven-smoke.sh    # one smoke test: test/smoke/<format>-smoke.sh
 bash test/load/load.sh            # the memory load test on its own
 ```
 
+Maintainers can run them all on GitHub with the manual `smoke` workflow (Actions > smoke > Run
+workflow), which takes the branch to test.
+
 Run the matching smoke test when you change a format, and the load test when you change how
 requests, uploads or proxy downloads are handled.
 
