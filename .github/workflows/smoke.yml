@@ -1,0 +1,64 @@
+name: smoke
+
+# The end-to-end checks of test/e2e.sh, one job each, plus the high availability smoke test. Started
+# by hand (Actions > smoke > Run workflow), before a release or to check a branch: they take long and
+# fetch from the public registries, so ci.yml does not run them.
+#
+# They test the branch or tag chosen under "Use workflow from". Don't add an input for another ref:
+# a run started on main could then execute that ref's code with write access to main's Actions cache.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    outputs:
+      checks: ${{ steps.list.outputs.checks }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Read the checks from test/e2e.sh
+        id: list
+        run: |
+          checks="$(sed -n 's/^checks=(\(.*\))$/\1/p' test/e2e.sh)"
+          [ -n "$checks" ] || { echo "::error::no checks=(...) line in test/e2e.sh"; exit 1; }
+          echo "checks=$(echo "$checks ha-smoke" | tr ' ' '\n' | jq -Rnc '[inputs]')" >>"$GITHUB_OUTPUT"
+          echo "Testing $(git log -1 --format='%h %s')" >>"$GITHUB_STEP_SUMMARY"
+
+  check:
+    needs: list
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        check: ${{ fromJSON(needs.list.outputs.checks) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Go version of the Dockerfile
+        # ha-smoke builds its binaries with the go command of the host.
+        if: matrix.check == 'ha-smoke'
+        id: go
+        run: echo "version=$(sed -n 's/^FROM .*golang:\([0-9.]*\).*/\1/p' Dockerfile)" >>"$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v7
+        if: matrix.check == 'ha-smoke'
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+      - name: Run the check
+        env:
+          CHECK: ${{ matrix.check }}
+        run: |
+          case "$CHECK" in
+            load | flood) script="test/load/$CHECK.sh" ;;
+            ha-smoke) script=test/ha/ha-smoke.sh ;;
+            *) script="test/smoke/$CHECK.sh" ;;
+          esac
+          bash "$script"
