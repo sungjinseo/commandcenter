@@ -45,7 +45,7 @@ only way back from one is the backup.
 3. **Run the end-to-end checks on `main`**: `bash test/e2e.sh` (about 20 minutes, needs Docker and
    internet access). They drive the image with the real clients, and CI does not run them. The
    [smoke workflow](.github/workflows/smoke.yml) runs the same checks and the high availability one
-   on GitHub: **Actions > smoke > Run workflow**, with a branch, tag or commit to test.
+   on GitHub: **Actions > smoke > Run workflow**, for the branch or tag chosen there.
 4. **Tag `main` and push only that tag.** Don't use `git push --tags`, which pushes every local
    tag:
 

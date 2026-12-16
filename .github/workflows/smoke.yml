@@ -3,13 +3,11 @@ name: smoke
 # The end-to-end checks of test/e2e.sh, one job each, plus the high availability smoke test. Started
 # by hand (Actions > smoke > Run workflow), before a release or to check a branch: they take long and
 # fetch from the public registries, so ci.yml does not run them.
+#
+# They test the branch or tag chosen under "Use workflow from". Don't add an input for another ref:
+# a run started on main could then execute that ref's code with write access to main's Actions cache.
 on:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: Branch, tag or commit to test (empty = the branch chosen above)
-        required: false
-        default: ""
 
 permissions:
   contents: read
@@ -19,11 +17,9 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       checks: ${{ steps.list.outputs.checks }}
-      sha: ${{ steps.list.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Read the checks from test/e2e.sh
         id: list
@@ -31,8 +27,6 @@ jobs:
           checks="$(sed -n 's/^checks=(\(.*\))$/\1/p' test/e2e.sh)"
           [ -n "$checks" ] || { echo "::error::no checks=(...) line in test/e2e.sh"; exit 1; }
           echo "checks=$(echo "$checks ha-smoke" | tr ' ' '\n' | jq -Rnc '[inputs]')" >>"$GITHUB_OUTPUT"
-          # Every job tests this commit, also when the branch moves during the run.
-          echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
           echo "Testing $(git log -1 --format='%h %s')" >>"$GITHUB_STEP_SUMMARY"
 
   check:
@@ -48,7 +42,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.list.outputs.sha }}
           persist-credentials: false
       - name: Go version of the Dockerfile
         # ha-smoke builds its binaries with the go command of the host.
