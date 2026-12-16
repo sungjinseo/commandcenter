@@ -81,6 +81,36 @@ ACCEPT='Accept: application/vnd.swift.registry.v1+json'
 fail() { echo "FAIL: $*"; exit 1; }
 # A hung client (SwiftPM on a Basic challenge) must fail the test, not hold it.
 t() { timeout -s KILL 300 "$@"; }
+# SwiftPM 6.2 on Linux sometimes crashes (139, SIGSEGV) while it exits, after its work is done: one
+# thread runs OpenSSL's exit handlers while another still closes the HTTPS connections. That is no
+# fault of the server, so again and publish get over it. cached.sh prints the crashes at the end.
+crashed() { echo "$*" >>/tmp/crashes.log; }
+# again <command>: t, up to three times while it crashes, for commands that can be repeated
+again() {
+  local rc n
+  for n in 1 2 3; do
+    rc=0
+    t "$@" || rc=$?
+    [ "$rc" = 139 ] || return "$rc"
+    crashed "${*:1:3}"
+  done
+  return "$rc"
+}
+# publish <id> <version> <registry> [options]: after a crash the registry must have the release,
+# as a second publish would be refused
+publish() {
+  local id="$1" version="$2" url="$3" rc=0
+  shift 3
+  t swift package-registry publish "$id" "$version" --url "$url" "$@" >/tmp/publish.log 2>&1 || rc=$?
+  if [ "$rc" = 139 ]; then
+    crashed "publish $id $version"
+    curl -fsS -o /dev/null -u ci:smoke-pass -H "$ACCEPT" "$url/${id/.//}/$version" && return
+  elif [ "$rc" = 0 ] && grep -q 'successfully published' /tmp/publish.log; then
+    return
+  fi
+  cat /tmp/publish.log
+  fail "publish $id $version (exit code $rc)"
+}
 # mkapp <dir> <dependency lines> <products> <imports and print>: an executable package
 mkapp() {
   rm -rf "$1" && mkdir -p "$1/Sources/App"
@@ -97,7 +127,7 @@ PKG
   printf '%b\n' "$4" > "$1/Sources/App/main.swift"
 }
 fresh() { rm -rf .build Package.resolved "$HOME/.swiftpm/security" "$HOME/.cache/org.swift.swiftpm"; }
-run() { t swift build -q "$@" >/tmp/build.log 2>&1 || { cat /tmp/build.log; fail "swift build $*"; }; .build/debug/App; }
+run() { again swift build -q "$@" >/tmp/build.log 2>&1 || { cat /tmp/build.log; fail "swift build $*"; }; .build/debug/App; }
 GREET='import LinkedList\nprint(greet())'
 LINKED='.package(id: "mona.LinkedList", from: "1.0.0")'
 PRODUCT='.product(name: "LinkedList", package: "mona.LinkedList")'
@@ -145,9 +175,9 @@ out="$(t swift package-registry login "$R/swift-all/login" --username ci --passw
 echo "$out" | grep -q 'authentication credentials' || fail "login with a wrong password: $out"
 
 echo "== login with a password, publish through the group, a second publish is refused"
-t swift package-registry login "$R/swift-all/login" --username ci --password smoke-pass --no-confirm >/dev/null
+again swift package-registry login "$R/swift-all/login" --username ci --password smoke-pass --no-confirm >/dev/null
 cd /tmp/LinkedList
-t swift package-registry publish mona.LinkedList 1.0.0 --url "$R/swift-all" | grep -q 'successfully published' || fail "publish"
+publish mona.LinkedList 1.0.0 "$R/swift-all"
 out="$(t swift package-registry publish mona.LinkedList 1.0.0 --url "$R/swift-all" 2>&1)" && fail "a second publish succeeded"
 echo "$out" | grep -q 'server error 409' || fail "second publish: $out"
 
@@ -163,9 +193,9 @@ cat > package-metadata.json <<'JSON'
 {"description": "A linked list", "licenseURL": "https://example.com/mona/LICENSE", "readmeURL": "https://example.com/mona/README.md",
  "repositoryURLs": ["https://github.com/mona/LinkedList.git", "git@github.com:mona/LinkedList.git"]}
 JSON
-t swift package-registry publish mona.LinkedList 1.1.0 --url "$R/swift-all" >/dev/null
+publish mona.LinkedList 1.1.0 "$R/swift-all"
 cd /tmp/App
-t swift package update >/dev/null 2>&1
+again swift package update >/dev/null 2>&1
 test "$(run)" = "linked list 1.1.0" || fail "the app after package update"
 
 echo "== what the registry says of it"
@@ -182,7 +212,7 @@ test "$(run --replace-scm-with-registry)" = "linked list 1.1.0" || fail "the app
 
 echo "== login with an API token, publish a signed release"
 rm -f "$HOME/.netrc"
-t swift package-registry login "$R/swift-all/login" --token "$TOKEN" --no-confirm >/dev/null
+again swift package-registry login "$R/swift-all/login" --token "$TOKEN" --no-confirm >/dev/null
 grep -q '^machine registry.smoke.test login token ' "$HOME/.netrc" || fail ".netrc after a token login"
 cat > /tmp/cert.cnf <<'CNF'
 [req]
@@ -200,10 +230,10 @@ openssl ecparam -name prime256v1 -genkey -noout -out /tmp/key.pem
 openssl pkcs8 -topk8 -nocrypt -in /tmp/key.pem -outform DER -out /tmp/key.p8
 openssl req -new -x509 -key /tmp/key.pem -days 30 -config /tmp/cert.cnf -outform DER -out /tmp/cert.cer
 mklib 1.2.0 && cd /tmp/LinkedList
-t swift package-registry publish mona.LinkedList 1.2.0 --url "$R/swift-all" --private-key-path /tmp/key.p8 --cert-chain-paths /tmp/cert.cer >/dev/null
+publish mona.LinkedList 1.2.0 "$R/swift-all" --private-key-path /tmp/key.p8 --cert-chain-paths /tmp/cert.cer
 curl -fsS -u ci:smoke-pass -H "$ACCEPT" "$R/swift-all/mona/LinkedList/1.2.0" | grep -q '"signatureFormat":"cms-1.0.0"' || fail "the release has no signature"
 cd /tmp/App
-t swift package update >/tmp/update.log 2>&1 || { cat /tmp/update.log; fail "package update to the signed release"; }
+again swift package update >/tmp/update.log 2>&1 || { cat /tmp/update.log; fail "package update to the signed release"; }
 grep -q 'Smoke Publisher' /tmp/update.log || { cat /tmp/update.log; fail "SwiftPM did not read the signature"; }
 test "$(run)" = "linked list 1.2.0" || fail "the app with the signed release"
 
@@ -212,15 +242,15 @@ mklib 1.3.0 && cd /tmp/LinkedList
 t swift package archive-source --output /tmp/LinkedList-1.3.0.zip >/dev/null
 test "$(curl -s -o /dev/null -w '%{http_code}' -u ci:smoke-pass -H 'Content-Type: application/zip' -T /tmp/LinkedList-1.3.0.zip "$R/swift-hosted/mona/LinkedList/1.3.0")" = 201 || fail "PUT of the zip"
 cd /tmp/App
-t swift package update >/dev/null 2>&1
+again swift package update >/dev/null 2>&1
 test "$(run)" = "linked list 1.3.0" || fail "the app with the zip PUT with curl"
 del="$(curl -fsS -u ci:smoke-pass -X DELETE -H 'X-Command-Center-UI: 1' 'http://commandcenter:8081/-/api/repositories/swift-hosted/components?name=mona.linkedlist&version=1.3.0')"
 echo "$del" | grep -q '"assets":1' || fail "component delete: $del"
-t swift package update >/dev/null 2>&1
+again swift package update >/dev/null 2>&1
 test "$(run)" = "linked list 1.2.0" || fail "the app after the delete"
 
 echo "== a package of the remote through the proxy in the group"
-t swift package-registry login "$U/swift-hosted/login" --username ci --password smoke-pass --no-confirm >/dev/null
+again swift package-registry login "$U/swift-hosted/login" --username ci --password smoke-pass --no-confirm >/dev/null
 mkdir -p /tmp/Remote/Sources/Remote && cd /tmp/Remote
 cat > Package.swift <<'PKG'
 // swift-tools-version: 5.9
@@ -229,7 +259,7 @@ import PackageDescription
 let package = Package(name: "Remote", products: [.library(name: "Remote", targets: ["Remote"])], targets: [.target(name: "Remote")])
 PKG
 echo 'public func remote() -> String { "from the remote" }' > Sources/Remote/Remote.swift
-t swift package-registry publish octo.Remote 2.0.0 --url "$U/swift-hosted" >/dev/null
+publish octo.Remote 2.0.0 "$U/swift-hosted"
 mkapp /tmp/Both "$LINKED, .package(id: \"octo.Remote\", exact: \"2.0.0\")" "$PRODUCT, .product(name: \"Remote\", package: \"octo.Remote\")" \
   'import LinkedList\nimport Remote\nprint(greet(), remote())'
 cd /tmp/Both && fresh
@@ -245,6 +275,7 @@ set -eu
 echo "== the remote stopped, the client's caches empty: from the proxy's cache"
 cd /tmp/Both && fresh
 test "$(run)" = "linked list 1.2.0 from the remote" || fail "the app from the proxy's cache"
+if [ -s /tmp/crashes.log ]; then echo "SwiftPM crashed (139) and the test went on:"; cat /tmp/crashes.log; fi
 echo "SWIFT CACHE OK"
 EOF
 
