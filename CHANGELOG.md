@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Docker: `docker push` by a user who may push no longer fails with `403 ... requested access to the resource is
+  denied` when the client starts the upload with a pull token, as docker does with the containerd image store. The
+  server now answers 401 and names the scope to fetch a token for. Users who may not push still get 403.
+
 ## [0.6.0] - 2026-12-02
 
 ### Added
