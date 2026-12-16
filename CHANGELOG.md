@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-16
+
 ### Security
 
 - Built with Go 1.27.5, which fixes six vulnerabilities in the standard library that Command Center's code reaches:
@@ -2231,7 +2233,8 @@ blob stores, SQLite or PostgreSQL, a Helm chart for Kubernetes, and the web UI.
   8 MB zips grew the heap by about 126 MiB. At most two uploads (`.mod`, `.zip` or `.info`) are now
   checked at once; the others wait with their body already stored.
 
-[Unreleased]: https://github.com/sungjinseo/commandcenter/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/sungjinseo/commandcenter/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/sungjinseo/commandcenter/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/sungjinseo/commandcenter/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/sungjinseo/commandcenter/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/sungjinseo/commandcenter/compare/v0.4.0...v0.5.0
