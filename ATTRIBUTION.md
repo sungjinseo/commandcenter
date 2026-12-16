@@ -32,7 +32,7 @@ fails until the file is regenerated.
 | Image | Use | License |
 |---|---|---|
 | `golang:1.27` | Build stage only; not shipped | BSD-3-Clause (Go) and the licenses of its Debian packages |
-| `gcr.io/distroless/static-debian12:nonroot` | Runtime base of the published image | Apache-2.0 (distroless) and the licenses of its Debian packages, included in the image |
+| `gcr.io/distroless/static-debian13:nonroot` | Runtime base of the published image | Apache-2.0 (distroless) and the licenses of its Debian packages, included in the image |
 
 ## Web UI
 
