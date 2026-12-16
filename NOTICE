@@ -19,5 +19,5 @@ github.com/jackc/pgpassfile — MIT, Copyright (c) 2019 Jack Christensen.
 github.com/jackc/pgservicefile — MIT, Copyright (c) 2020 Jack Christensen.
 github.com/jackc/puddle/v2 — MIT, Copyright (c) 2018 Jack Christensen.
 
-The published Docker image is based on gcr.io/distroless/static-debian12, whose
+The published Docker image is based on gcr.io/distroless/static-debian13, whose
 packages carry their own licenses inside the image.
