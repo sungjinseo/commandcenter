@@ -335,13 +335,13 @@ func TestTokenFlow(t *testing.T) {
 		t.Fatalf("bad password: %d %s", resp.StatusCode, b)
 	}
 	// the token's scope is what counts: an anonymous token cannot push (401),
-	// a signed-in user's token without push gets 403
+	// nor can a token of a user who may not (403)
 	resp, b = e.do("POST", "/v2/dh/app/blobs/uploads/", nil, bearer(e.token("", "repository:dh/app:pull,push")))
 	e.check(resp, b, 401, CodeUnauthorized)
 	resp, b = e.do("POST", "/v2/dh/app/blobs/uploads/", nil, bearer(e.token("reader", "repository:dh/app:pull,push")))
 	e.check(resp, b, 403, CodeDenied)
 	resp, b = e.do("POST", "/v2/dh/app/blobs/uploads/", nil, bearer(e.token("ci", "repository:dh/other:pull,push")))
-	e.check(resp, b, 403, CodeDenied)
+	e.check(resp, b, 401, CodeUnauthorized)
 	resp, b = e.do("POST", "/v2/dh/app/blobs/uploads/", nil, bearer(e.token("ci", "repository:dh/app:pull,push")))
 	e.check(resp, b, 202, "")
 	// expired, wrong service, tampered
@@ -692,6 +692,37 @@ func TestCatalog(t *testing.T) {
 	e.check(resp, b, 401, CodeUnauthorized)
 	if got := resp.Header.Get("WWW-Authenticate"); !strings.HasSuffix(got, `,scope="registry:catalog:*"`) {
 		t.Fatalf("catalog challenge %q", got)
+	}
+}
+
+// docker with the containerd image store HEADs a blob, gets a token for the
+// pull scope of that challenge and starts the upload with it. A user who may
+// push must get a challenge for the wider scope, not a final 403.
+func TestTokenWithoutNeededScope(t *testing.T) {
+	e := newEnv(t)
+	_, d := e.pushImage("priv/app", "v1", [][]byte{[]byte("layer")}, basic("ci"))
+	pull := "repository:priv/app:pull"
+	for _, c := range []struct{ user, method, path, scope string }{
+		{"ci", "POST", "/v2/priv/app/blobs/uploads/", "pull,push"},
+		{"ci", "DELETE", "/v2/priv/app/manifests/" + d, "delete"},
+		{"reader", "POST", "/v2/priv/app/blobs/uploads/", ""},
+		{"reader", "DELETE", "/v2/priv/app/manifests/" + d, ""},
+	} {
+		resp, b := e.do(c.method, c.path, nil, bearer(e.token(c.user, pull)))
+		if c.scope == "" { // the user may not: a new token would not help
+			e.check(resp, b, 403, CodeDenied)
+			if v := resp.Header.Get("WWW-Authenticate"); v != "" {
+				t.Fatalf("%s %s: challenge %q", c.user, c.method, v)
+			}
+			continue
+		}
+		e.check(resp, b, 401, CodeUnauthorized)
+		if v := resp.Header.Get("WWW-Authenticate"); !strings.HasPrefix(v, "Bearer ") || !strings.Contains(v, `scope="repository:priv/app:`+c.scope+`"`) {
+			t.Fatalf("%s %s: challenge %q", c.user, c.method, v)
+		}
+		// the token of that challenge's scope is enough
+		resp, b = e.do(c.method, c.path, nil, bearer(e.token(c.user, "repository:priv/app:"+c.scope)))
+		e.check(resp, b, 202, "")
 	}
 }
 

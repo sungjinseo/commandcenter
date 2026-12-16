@@ -138,6 +138,19 @@ func deny(c caller) error {
 	return Err(http.StatusForbidden, CodeDenied, "requested access to the resource is denied")
 }
 
+// grantable reports whether c's registry token lacks an action its user may
+// perform on name. The answer is then a 401, whose challenge names the scope
+// to fetch a token for, and not a 403, which clients take as final: docker
+// with the containerd image store checks for a blob first and starts the
+// upload with the pull token that check got it.
+func (h *Handler) grantable(c caller, name, action string) bool {
+	if c.tok == nil || c.tok.Sub == "" {
+		return false
+	}
+	s := scope{Type: "repository", Name: name, Actions: []string{action}}
+	return len(h.grant(h.principal(c), s).Actions) > 0
+}
+
 // neededAction is what r needs on its name: pull to read, push to write
 // (cancelling an upload included), delete to delete a manifest.
 func neededAction(r *http.Request, rt Route) string {
@@ -200,6 +213,9 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request) error {
 	}
 	action := neededAction(r, rt)
 	if !h.allowed(c, rt.Name(), action) {
+		if h.grantable(c, rt.Name(), action) {
+			return Err(http.StatusUnauthorized, CodeUnauthorized, "the token's scope does not cover this request")
+		}
 		return deny(c)
 	}
 	rp := h.Repos.Lookup(r.Context(), rt.Repo)

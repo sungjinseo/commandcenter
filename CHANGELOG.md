@@ -19,6 +19,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   distroless image still had ca-certificates and tzdata packages with open Debian advisories (DLA-4845-1, DLA-4792-1,
   DLA-4854-1, DLA-4867-1). It still runs as UID 65532 and has no shell.
 
+### Fixed
+
+- Docker: `docker push` by a user who may push no longer fails with `403 ... requested access to the resource is
+  denied` when the client starts the upload with a pull token, as docker does with the containerd image store. The
+  server now answers 401 and names the scope to fetch a token for. Users who may not push still get 403.
+
 ## [0.6.0] - 2026-12-02
 
 ### Added
