@@ -16,10 +16,10 @@ fails until the file is regenerated.
 
 | Module | Version | Author | Source | License |
 |---|---|---|---|---|
-| `golang.org/x/crypto` | v0.58.0 | The Go Authors | <https://go.googlesource.com/crypto> | BSD-3-Clause |
-| `golang.org/x/sync` | v0.24.0 | The Go Authors | <https://go.googlesource.com/sync> | BSD-3-Clause |
-| `golang.org/x/sys` | v0.49.0 | The Go Authors | <https://go.googlesource.com/sys> | BSD-3-Clause |
-| `golang.org/x/text` | v0.43.0 | The Go Authors | <https://go.googlesource.com/text> | BSD-3-Clause |
+| `golang.org/x/crypto` | v0.61.0 | The Go Authors | <https://go.googlesource.com/crypto> | BSD-3-Clause |
+| `golang.org/x/sync` | v0.25.0 | The Go Authors | <https://go.googlesource.com/sync> | BSD-3-Clause |
+| `golang.org/x/sys` | v0.51.0 | The Go Authors | <https://go.googlesource.com/sys> | BSD-3-Clause |
+| `golang.org/x/text` | v0.45.0 | The Go Authors | <https://go.googlesource.com/text> | BSD-3-Clause |
 | `gopkg.in/yaml.v3` | v3.0.1 | Kirill Simonov; Canonical Ltd. | <https://github.com/go-yaml/yaml> | MIT and Apache-2.0 (with a NOTICE, reproduced in [`NOTICE`](NOTICE)) |
 | `github.com/jackc/pgx/v5` | v5.11.0 | Jack Christensen | <https://github.com/jackc/pgx> | MIT |
 | `github.com/jackc/pgpassfile` | v1.0.0 | Jack Christensen | <https://github.com/jackc/pgpassfile> | MIT |
