@@ -76,6 +76,9 @@ var (
 	s3PrefixRE = regexp.MustCompile(`^[A-Za-z0-9_./-]+$`)
 	s3KMSKeyRE = regexp.MustCompile(`^[A-Za-z0-9:/_+=.,@-]+$`)
 	s3RegionRE = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
+	// s3AnyRegionRE is looser, as other S3 servers name their regions freely,
+	// but keeps out what would change the AWS host names built from a region.
+	s3AnyRegionRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 )
 
 // maxS3Failover is how many failover buckets a store may list.
@@ -93,6 +96,8 @@ func (c *S3Config) Validate() error {
 		return errors.New("bucket must be 3 to 63 lower-case letters, digits, dots or hyphens")
 	case c.Prefix != "" && !s3PrefixRE.MatchString(c.Prefix):
 		return errors.New("prefix may hold letters, digits, slashes, dots, underscores and hyphens")
+	case c.Region != "" && !s3AnyRegionRE.MatchString(c.Region):
+		return errors.New("region may hold letters, digits, dots, underscores and hyphens, at most 64")
 	case c.SSE != "" && c.SSE != "AES256" && c.SSE != "aws:kms":
 		return errors.New(`sse must be "AES256", "aws:kms" or empty`)
 	case (c.AccessKey == "") != (c.SecretKey == ""):

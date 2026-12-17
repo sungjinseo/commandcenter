@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- S3 blob stores: the region may hold only letters, digits, dots, underscores and hyphens. An administrator could save
+  one that changes the AWS host name built from it, so that a server with an AWS role (IRSA) and no `AWS_REGION` sent
+  its web identity token to another host. A store saved with any other character in its region no longer opens.
+
 ## [0.6.1] - 2026-12-16
 
 ### Security

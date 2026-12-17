@@ -260,7 +260,7 @@ func normalizeAttr(v []byte) (string, error) {
 			case strings.HasPrefix(ref, "#"):
 				r, err = strconv.ParseUint(ref[1:], 10, 32)
 			}
-			if err != nil || !utf8.ValidRune(rune(r)) {
+			if err != nil || r > utf8.MaxRune || !utf8.ValidRune(rune(r)) {
 				return "", errors.New("the XML does not parse: bad reference")
 			}
 			b.WriteRune(rune(r))
