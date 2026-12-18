@@ -329,11 +329,25 @@ func TestS3ConfigValidate(t *testing.T) {
 		{func(c *blob.S3Config) { c.Endpoint = "http://u:p@x" }, "endpoint"},
 		{func(c *blob.S3Config) { c.SSE = "yes" }, "sse"},
 		{func(c *blob.S3Config) { c.SecretKey = "" }, "accessKey and secretKey"},
+		// The region is part of AWS host names: these would name another host or none.
+		{func(c *blob.S3Config) { c.Region = "evil.example/" }, "region"},
+		{func(c *blob.S3Config) { c.Region = "evil.example#" }, "region"},
+		{func(c *blob.S3Config) { c.Region = "x@evil.example:443?" }, "region"},
+		{func(c *blob.S3Config) { c.Region = "%zz" }, "region"},
+		{func(c *blob.S3Config) { c.Region = "us-east-1\n" }, "region"},
 	} {
 		cfg := ok
 		c.mutate(&cfg)
 		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%+v: err = %v, want %q", cfg, err, c.want)
+		}
+	}
+	// Other S3 servers name their regions freely.
+	for _, region := range []string{"", "eu-west-1", "us-gov-west-1", "garage", "RegionOne", "dc_1.rack-2"} {
+		cfg := ok
+		cfg.Region = region
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("region %q: %v", region, err)
 		}
 	}
 }

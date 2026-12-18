@@ -149,6 +149,8 @@ func TestParseRefuses(t *testing.T) {
 		"unclosed":            `<r><a>`,
 		"other encoding":      `<?xml version="1.0" encoding="ISO-8859-1"?><r/>`,
 		"bad xml prefix":      `<r xmlns:xml="urn:x"/>`,
+		"reference too large": `<r a="&#x110000;"/>`,
+		"reference overflows": `<r a="&#xFFFFFFFF;"/>`,
 		"undeclare a prefix":  `<r xmlns:p=""/>`,
 		"deep":                strings.Repeat("<a>", maxDepth+1) + strings.Repeat("</a>", maxDepth+1),
 	} {
