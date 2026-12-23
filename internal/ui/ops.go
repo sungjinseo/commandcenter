@@ -211,10 +211,10 @@ func (u *UI) prometheusText(ctx context.Context) ([]byte, error) {
 		}
 		p.sample("commandcenter_health_check", v, "name", c.Name)
 	}
-	if repl != nil {
-		if repl.err != nil {
-			return nil, repl.err
-		}
+	// A status that could not be read (in time) leaves the replication
+	// families out of this scrape, not the others: the "Blob replication"
+	// check above fails with the reason.
+	if repl != nil && repl.err == nil {
 		replicationMetrics(repl.s, &p)
 	}
 	u.reconcileMetrics(&p)

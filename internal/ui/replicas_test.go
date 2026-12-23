@@ -273,3 +273,22 @@ func TestReplicationMetrics(t *testing.T) {
 		t.Error("a peer write failure series for this node's own replica")
 	}
 }
+
+// A scrape whose read of the replication status fails still answers with
+// every other family; the replication families are left out and the
+// "Blob replication" check fails.
+func TestReplicationMetricsReadFails(t *testing.T) {
+	e := newEnv(t, "http://repo.example")
+	e.ui.Replication = &fakeReplication{statusFn: func() (ReplicationStatus, error) {
+		return ReplicationStatus{}, errors.New("database unreachable")
+	}}
+	r := e.get(t, "/-/metrics/prometheus", "admin")
+	wantStatus(t, r, http.StatusOK)
+	if !strings.Contains(r.body, `commandcenter_health_check{name="Blob replication"} 0`+"\n") ||
+		!strings.Contains(r.body, "# TYPE commandcenter_health_check gauge\n") {
+		t.Fatalf("no failing replication check:\n%s", r.body)
+	}
+	if strings.Contains(r.body, "commandcenter_replication_") {
+		t.Fatalf("replication families from a failed read:\n%s", r.body)
+	}
+}

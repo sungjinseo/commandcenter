@@ -661,6 +661,8 @@ Docker의 기본 중지 대기 시간은 10초라서, 그 안에 끝나지 않�
   | `commandcenter_replication_quorum_failures_total` | 정족수가 모자라 거절한 쓰기 수 |
   | `commandcenter_replication_forwarded_requests_total{kind,result}` | 세션을 가진 노드로 넘긴 업로드 요청(`kind` docker·s3, `result` ok·error) |
 
+  복제 상태를 DB에서 (2초 안에) 읽지 못한 수집에는 `commandcenter_replication_*` 지표가 빠지고, 다른 지표는 그대로 나옵니다. 이때 `commandcenter_health_check{name="Blob replication"}`은 0이며 상태 점검에 읽지 못한 이유가 나옵니다.
+
 - **매일의 전체 점검**: 별도 작업 없이 노드마다 `cluster.repairEvery`(기본 24시간)마다 돕니다. 대기열을 잃었거나(DB 복원 등) 디스크 일부가 손상된 경우의 안전망입니다. 결과는 위 지표와 로그(`full check`)에 남습니다.
 
 **복제본 추가, 교체, 제거**
@@ -675,7 +677,7 @@ Docker의 기본 중지 대기 시간은 10초라서, 그 안에 끝나지 않�
 
 **PostgreSQL을 이전 백업으로 복원한 경우**: 복원은 지원합니다. 복원하면 복제본 목록(`replicas`), 대기열, 업로드 세션 기록도 백업 시점으로 돌아가므로, "DB 복원 뒤 blob store와 맞추기"의 절차를 따르고 다음을 더합니다.
 
-1. 모든 노드를 멈추고 DB를 복원한 뒤, **모든 노드를** `COMMANDCENTER_RECOVERY_AT_START=true`(또는 설정 파일의 `recovery.atStart: true`)로 시작합니다. 노드는 작업 스케줄러와 복구를 시작하기 전에 복구 모드를 켭니다. 이 스위치 없이 시작하면, 복원한 DB에서는 compact 작업의 다음 실행 시각이 이미 지났으므로 리더가 시작하고 30초쯤 뒤 첫 스케줄러 틱에서 compact를 돌려 백업 뒤에 올린 blob을 모든 노드에서 지웁니다. 노드가 시작할 때 도는 전체 점검은 채우기만 하고 지우지 않습니다. 복구 모드에서는 compact도 전체 점검도 blob을 지우지 않습니다.
+1. 모든 노드를 멈추고 DB를 복원한 뒤, **모든 노드를** `COMMANDCENTER_RECOVERY_AT_START=true`(또는 설정 파일의 `recovery.atStart: true`)로 시작합니다. 노드는 작업 스케줄러와 복구를 시작하기 전에 복구 모드를 켭니다. 이 스위치 없이 시작하면, 복원한 DB에서는 compact 작업의 다음 실행 시각이 이미 지났으므로 리더가 시작하고 30초쯤 뒤 첫 스케줄러 틱에서 compact를 돌려 백업 뒤에 올린 blob을 모든 노드에서 지웁니다. 노드가 시작할 때 도는 전체 점검은 채우기만 하고 지우지 않습니다. 복구 모드에서는 compact도 전체 점검도 blob을 지우지 않습니다. 첫 노드가 이 스위치로 시작해 복구 모드를 켜기 전에는 복원한 DB에 `commandcenter gc`를 돌리지 마세요. `gc`는 이 스위치를 보지 않으므로, 복구 모드가 꺼진 복원 DB에서는 백업 뒤에 올린 blob을 모든 노드에서 지웁니다.
 2. 각 노드는 시작할 때 자기 디스크의 `replica-id`와 주소로 복제본을 다시 등록합니다. `GET /-/api/replicas`로 목록을 확인합니다. 백업 시점 뒤에 제거했던 복제본이 `active`로 되살아나 있으면(노드가 없으므로 `alive: false`이고, 2분 뒤 상태 검사가 실패로 보여 줍니다) **다시 제거합니다.** 그대로 두면 없는 복제본이 정족수 계산을 부풀립니다(3대에 가짜 하나가 더해지면 정족수가 3이 되어, 한 대만 멈춰도 쓰기가 멈춥니다). 백업 뒤에 들어온 복제본은 시작할 때 `joining`으로 다시 들어옵니다.
 3. 대기열은 잃어도 됩니다. 모든 노드가 시작할 때와 복구 모드를 끌 때 전체 점검을 돌려 빠진 사본을 채웁니다(지우지는 않습니다. 참조 없는 blob은 그 뒤의 정기 점검이 지웁니다).
 4. 진행 중이던 업로드 세션은 찾지 못하므로 클라이언트가 다시 올립니다.
@@ -3271,7 +3273,7 @@ blob은 SHA-256 이름만 있고 저장소 경로를 모릅니다. 그래서 blo
 
 **절차**
 
-1. 모든 노드를 멈추고 DB를 백업에서 복원합니다("백업과 복원" 참고). 복원한 DB에는 백업할 때의 설정이 들어 있으므로, 모든 노드를 환경 변수 `COMMANDCENTER_RECOVERY_AT_START=true`(또는 설정 파일의 `recovery.atStart: true`)로 시작합니다. 노드는 작업 스케줄러를 시작하기 전에 복구 모드를 켜고 감사 로그에 남깁니다(`settings.update`, 서버 로그 "recovery mode turned on at start"). 이미 켜져 있으면 그대로 둡니다. 환경 변수가 파일보다 우선합니다. 메시지를 남기려면 `PUT /-/api/recovery {"message":"10월 29일 백업 복원 중"}`를 보냅니다.
+1. 모든 노드를 멈추고 DB를 백업에서 복원합니다("백업과 복원" 참고). 복원한 DB에는 백업할 때의 설정이 들어 있으므로, 모든 노드를 환경 변수 `COMMANDCENTER_RECOVERY_AT_START=true`(또는 설정 파일의 `recovery.atStart: true`)로 시작합니다. 노드는 작업 스케줄러를 시작하기 전에 복구 모드를 켜고 감사 로그에 남깁니다(`settings.update`, 서버 로그 "recovery mode turned on at start"). 이미 켜져 있으면 그대로 둡니다. 환경 변수가 파일보다 우선합니다. 메시지를 남기려면 `PUT /-/api/recovery {"message":"10월 29일 백업 복원 중"}`를 보냅니다. 첫 노드가 이렇게 시작해 복구 모드를 켜기 전에는 복원한 DB에 `commandcenter gc`를 돌리지 마세요. `gc`는 `recovery.atStart`를 보지 않으므로, 복구 모드가 꺼진 복원 DB에서는 백업 뒤에 올린 blob을 지웁니다. 복구 모드가 켜져 있으면 `gc`도 아무것도 지우지 않습니다.
 2. 노드의 큐에 남은 레코드가 쓰이도록 몇 초 기다린 뒤 `blobstore.reconcile-plan` 작업을 만들어 실행합니다. 범위는 `since`(백업 시각보다 조금 이전, RFC 3339), `sinceHours`(기본 24), 또는 저널 전체를 보는 `all`로 정합니다. `blobStore`를 비우면 모든 store를 봅니다. 계획은 아무것도 바꾸지 않습니다.
 3. `GET /-/api/reconcile/plans`로 계획을, `GET /-/api/reconcile/plans/<ID>/items`로 항목을 확인합니다.
    - **ADD**: DB에 없거나 더 오래된 행이고 blob이 있습니다.
