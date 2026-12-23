@@ -12,6 +12,12 @@
 # Each part prints "barman-cloud: ok" or "velero: ok". After a failure the
 # server's refused S3 requests are printed. The images, and Velero's in the
 # cluster, need network.
+#
+# With arguments NETWORK HOST it starts no server and tests the S3 API of
+# the container HOST on the docker network NETWORK (port 9000) instead: the
+# bucket "backups" must exist there and SMOKE_S3_KEY ("<access key id>
+# <secret>") be a key that may write and delete in it. replication-smoke.sh
+# runs it so against its three nodes behind nginx.
 #   SMOKE_BARMAN_IMAGE  PostgreSQL with barman-cloud
 #   SMOKE_K3S_IMAGE     the cluster
 #   SMOKE_VELERO_IMAGE, SMOKE_VELERO_PLUGIN_IMAGE
@@ -21,7 +27,10 @@ cd "$(dirname "$0")/../.."
 root="$(pwd -W 2>/dev/null || pwd)"
 work="test/smoke/.work-s3-tools-$$"
 name="${SMOKE_NAME:-commandcenter-s3-tools-$$}"
-net="$name-net"
+net="${1:-$name-net}"
+host="${2:-commandcenter}"
+external="${2:+1}" # the server is the caller's
+server="${2:-$name}" # its container
 vol="$name-data"
 image=commandcenter:smoke-s3
 barman_image="${SMOKE_BARMAN_IMAGE:-ghcr.io/cloudnative-pg/postgresql:17-system-bookworm}"
@@ -31,15 +40,20 @@ plugin_image="${SMOKE_VELERO_PLUGIN_IMAGE:-velero/velero-plugin-for-aws:v1.14.5}
 . test/smoke/s3-lib.sh
 
 cleanup() {
-  docker rm -f -v "$name" "$name-pg" "$name-src" "$name-dst" "$name-k3s" "$name-c" >/dev/null 2>&1 || true
-  docker network rm "$net" >/dev/null 2>&1 || true
-  docker volume rm "$vol" >/dev/null 2>&1 || true
+  docker rm -f -v "$name-src" "$name-dst" "$name-k3s" "$name-c" >/dev/null 2>&1 || true
+  if [ -z "$external" ]; then
+    docker rm -f -v "$name" "$name-pg" >/dev/null 2>&1 || true
+    docker network rm "$net" >/dev/null 2>&1 || true
+    docker volume rm "$vol" >/dev/null 2>&1 || true
+  fi
   rm -rf "$work" 2>/dev/null || docker run --rm -v "$root/test/smoke:/s" alpine:3.20 rm -rf "/s/${work##*/}" || true
 }
 trap cleanup EXIT
 cleanup
 rm -rf "$work" && mkdir -p "$work" && chmod 777 "$work"
 
+# own_server: the server of the test, and its S3 access key in ID and SECRET.
+own_server() {
 s3_image
 cat > "$work/config.yaml" <<EOF
 anonymousRead: false
@@ -59,10 +73,17 @@ s3_backend
 s3_node "$name" commandcenter
 read -r ID SECRET <<<"$(key ci)"
 test -n "$ID" || { echo "FAIL: S3 access key"; exit 1; }
+}
+if [ -n "$external" ]; then
+  read -r ID SECRET <<<"${SMOKE_S3_KEY:-}"
+  test -n "${SECRET:-}" || { echo "FAIL: SMOKE_S3_KEY must be \"<access key id> <secret>\" with a server given"; exit 1; }
+else
+  own_server
+fi
 
 # ---- barman-cloud ----
 
-endpoint=http://commandcenter:9000
+endpoint=http://$host:9000
 dest=s3://backups/barman
 pgdata=/var/lib/postgresql/data/pgdata
 
@@ -173,7 +194,7 @@ velero_test() {
   chmod 644 "$work/kubeconfig" "$work/credentials"
   # Pods do not resolve docker's network aliases: the server by its address.
   local ip url
-  ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$name")"
+  ip="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$server")"
   url="http://$ip:9000"
 
   echo "== velero: install, the bucket at $url"
@@ -226,6 +247,11 @@ for part in barman-cloud velero; do
   if [ "$rc" = 0 ]; then echo "$part: ok"; else echo "$part: FAIL"; failed+=("$part"); fi
 done
 
+if [ -n "$external" ]; then
+  [ "${#failed[@]}" = 0 ] || { echo "S3 BACKUP TOOLS SMOKE FAILED: ${failed[*]}"; exit 1; }
+  echo "S3 BACKUP TOOLS SMOKE OK"
+  exit 0
+fi
 echo "== S3 requests the server answered with 4xx or 5xx"
 # 404 on HEAD or GET is how the tools ask whether an object exists.
 docker logs "$name" 2>&1 | grep '"api":"s3"' | grep -E '"status":[45][0-9][0-9]' |

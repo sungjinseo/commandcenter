@@ -1,0 +1,83 @@
+# Three commandcenter nodes in blob replication mode (cluster.replication),
+# each on a volume of its own, with one PostgreSQL and HAProxy in front
+# (haproxy.cfg: round robin, no session affinity, health check
+# /-/api/status/ready). test/smoke/replication-smoke.sh runs it and sets the
+# variables:
+#   CC_IMAGE       the image to test
+#   CC_WORK        a directory holding config.yaml (the same for every node)
+#   CC_SECRET_KEY  the secret key, the same on every node
+#   CC_PORT        the host port of the load balancer (127.0.0.1), also
+#                  baseURL's port
+# Every node reads the same file: only the advertise URL, from the
+# environment, differs. The cluster port 8082 is on the compose network only,
+# not behind the load balancer.
+
+x-node: &node
+  image: ${CC_IMAGE:?}
+  mem_limit: 256m
+  stop_grace_period: 60s
+  depends_on:
+    postgres: { condition: service_healthy }
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/commandcenter", "healthcheck"]
+    interval: 2s
+    timeout: 5s
+    retries: 30
+
+x-env: &env
+  COMMANDCENTER_DATABASE_URL: postgres://postgres:smoke-pg@postgres:5432/cc?sslmode=disable
+  COMMANDCENTER_SECRET_KEY: ${CC_SECRET_KEY:?}
+
+services:
+  postgres:
+    image: ${SMOKE_PG_IMAGE:-postgres:17-alpine}
+    environment: { POSTGRES_PASSWORD: smoke-pg, POSTGRES_DB: cc }
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres", "-d", "cc"]
+      interval: 1s
+      timeout: 5s
+      retries: 60
+
+  # cc1 starts first: the first start imports config.yaml into the database.
+  cc1:
+    <<: *node
+    volumes:
+      - ${CC_WORK:?}/config.yaml:/etc/commandcenter/config.yaml:ro
+      - cc1-data:/data
+    environment:
+      <<: *env
+      COMMANDCENTER_CLUSTER_ADVERTISE_URL: http://cc1:8082
+  cc2:
+    <<: *node
+    volumes:
+      - ${CC_WORK:?}/config.yaml:/etc/commandcenter/config.yaml:ro
+      - cc2-data:/data
+    environment:
+      <<: *env
+      COMMANDCENTER_CLUSTER_ADVERTISE_URL: http://cc2:8082
+    depends_on:
+      cc1: { condition: service_healthy }
+  cc3:
+    <<: *node
+    volumes:
+      - ${CC_WORK:?}/config.yaml:/etc/commandcenter/config.yaml:ro
+      - cc3-data:/data
+    environment:
+      <<: *env
+      COMMANDCENTER_CLUSTER_ADVERTISE_URL: http://cc3:8082
+    depends_on:
+      cc1: { condition: service_healthy }
+
+  lb:
+    image: ${SMOKE_HAPROXY_IMAGE:-haproxy:3.2-alpine}
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - 127.0.0.1:${CC_PORT:?}:${CC_PORT:?}
+    environment: { CC_PORT: "${CC_PORT:?}" }
+
+# A new named volume takes the image's /data, owned by UID 65532.
+volumes:
+  cc1-data:
+  cc2-data:
+  cc3-data:
