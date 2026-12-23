@@ -159,7 +159,8 @@ const schemaVersion = 10
 // schemaVersion-1 if that is older, so the previous release still runs on the
 // upgraded database, however many expand-only versions lie between: a rolling
 // upgrade, or a one-release rollback. Any other change sets it to
-// schemaVersion. The rule (N/N-1):
+// schemaVersion. An upgrade never lowers the stored compat, which
+// raiseCompat may have set higher. The rule (N/N-1):
 //
 //   - Open refuses a database whose version and compat are both above
 //     schemaVersion;
@@ -237,6 +238,10 @@ func upgrade(p *pool, name string) error {
 	if _, err := q.ExecContext(ctx, writeLock); err != nil {
 		return err
 	}
+	// Read again under the write lock, which raiseCompat holds too.
+	if _, compat, err = readSchema(ctx, q); err != nil {
+		return err
+	}
 	if _, err := q.ExecContext(ctx, schema); err != nil {
 		return ddlError(err, name)
 	}
@@ -252,7 +257,7 @@ func upgrade(p *pool, name string) error {
 			}
 		}
 	}
-	if err := stampSchemaVersion(ctx, q, schemaVersion, schemaCompat); err != nil {
+	if err := stampSchemaVersion(ctx, q, schemaVersion, max(compat, schemaCompat)); err != nil {
 		return err
 	}
 	return tx.Commit()

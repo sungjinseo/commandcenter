@@ -31,7 +31,7 @@ type Replica struct {
 	ID, AdvertiseURL, NodeID string // NodeID: the process using it
 	State                    ReplicaState
 	LastSeen, CreatedAt      time.Time
-	Alive                    bool // LastSeen is newer than NodeTTL
+	Alive                    bool // NodeID has a live row in nodes
 }
 
 // ErrReplicaInUse refuses a replica id another live node holds: two nodes
@@ -41,8 +41,9 @@ var ErrReplicaInUse = errors.New("replica is in use by another live node")
 // RegisterReplica records that node nodeID serves replica id at
 // advertiseURL: a new replica starts joining, a known one keeps its state.
 // The first registration of an id raises compat to schemaReplicas. It
-// returns ErrReplicaInUse while another node's heartbeat on the row is newer
-// than NodeTTL, and an error for a decommissioned replica.
+// returns ErrReplicaInUse while the row's node is another one that is live
+// (its row in nodes has a heartbeat newer than NodeTTL: Join first), and an
+// error for a decommissioned replica.
 func (d *DB) RegisterReplica(ctx context.Context, id, advertiseURL, nodeID string) (Replica, error) {
 	var out Replica
 	err := d.Tx(ctx, func(tx *Tx) error {
@@ -78,8 +79,11 @@ VALUES(?, ?, ?, ?, `+dbNow+`, `+dbNow+`)`, id, advertiseURL, nodeID, string(Repl
 	return out, nil
 }
 
-// replicaSelect takes NodeTTL in ms as its first argument.
-const replicaSelect = `SELECT id, advertise_url, node_id, state, last_seen, created_at, ` + dbNow + ` - last_seen < ? FROM replicas`
+// replicaSelect takes NodeTTL in ms as its first argument. A replica is held
+// only while its node is live, so one whose node shut down cleanly (its row
+// is gone) is free at once.
+const replicaSelect = `SELECT id, advertise_url, node_id, state, last_seen, created_at,
+  EXISTS(SELECT 1 FROM nodes n WHERE n.id = replicas.node_id AND n.heartbeat_at > ` + dbNow + ` - ?) FROM replicas`
 
 func scanReplica(s interface{ Scan(...any) error }) (Replica, error) {
 	var r Replica
@@ -112,6 +116,13 @@ func (d *DB) TouchReplica(ctx context.Context, id, nodeID string) error {
 		return err
 	}
 	return ErrReplicaInUse
+}
+
+// ReleaseReplica gives up node nodeID's hold on the replica, on shutdown. It
+// does nothing if another node holds it by now.
+func (d *DB) ReleaseReplica(ctx context.Context, id, nodeID string) error {
+	_, err := d.sql.execFree(ctx, `UPDATE replicas SET node_id = '' WHERE id = ? AND node_id = ?`, id, nodeID)
+	return err
 }
 
 // ListReplicas returns every replica, decommissioned ones too, oldest first.

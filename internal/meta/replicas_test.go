@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"commandcenter/internal/meta/metatest"
 )
 
 func compatOf(t *testing.T, db *DB) int {
@@ -16,6 +18,15 @@ func compatOf(t *testing.T, db *DB) int {
 		t.Fatal(err)
 	}
 	return compat
+}
+
+// liveNode gives node id a row in nodes with a fresh heartbeat, as Join does.
+func liveNode(t *testing.T, db *DB, id string) {
+	t.Helper()
+	if _, err := db.sql.db.Exec(`INSERT INTO nodes(id, hostname, version, schema, started_at, heartbeat_at) VALUES($1, 'h', 'v', $2, 1, `+dbNow+`)`,
+		id, schemaVersion); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRegisterReplica(t *testing.T) {
@@ -38,6 +49,7 @@ func TestRegisterReplica(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	liveNode(t, db, "n1")
 	r, err := db.RegisterReplica(ctx, "r1", "http://a:1", "n1")
 	if err != nil {
 		t.Fatal(err)
@@ -50,15 +62,24 @@ func TestRegisterReplica(t *testing.T) {
 		t.Fatalf("compat after the first replica: %d", c)
 	}
 
-	// The same id from another node: refused while the first is alive.
+	// The same id from another node: refused while the first one's node row
+	// is live, however old the replica row's own heartbeat.
+	liveNode(t, db, "n2")
+	if _, err := db.sql.db.Exec(`UPDATE replicas SET last_seen = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := db.ListReplicas(ctx); err != nil || len(list) != 1 || !list[0].Alive {
+		t.Fatalf("replica of a live node: %+v, %v", list, err)
+	}
 	if _, err := db.RegisterReplica(ctx, "r1", "http://b:1", "n2"); !errors.Is(err, ErrReplicaInUse) {
 		t.Fatalf("second node, first alive: %v", err)
 	}
-	if _, err := db.sql.db.Exec(`UPDATE replicas SET last_seen = `+dbNow+` - $1`, NodeTTL.Milliseconds()+1000); err != nil {
+	// The first node crashed: its row is left, and expires.
+	if _, err := db.sql.db.Exec(`UPDATE nodes SET heartbeat_at = `+dbNow+` - $1 WHERE id = 'n1'`, NodeTTL.Milliseconds()+1000); err != nil {
 		t.Fatal(err)
 	}
-	if list, err := db.ListReplicas(ctx); err != nil || len(list) != 1 || list[0].Alive || list[0].NodeID != "n1" {
-		t.Fatalf("stale replica: %+v, %v", list, err)
+	if list, err := db.ListReplicas(ctx); err != nil || list[0].Alive || list[0].NodeID != "n1" {
+		t.Fatalf("replica of a stale node: %+v, %v", list, err)
 	}
 	r2, err := db.RegisterReplica(ctx, "r1", "http://b:1", "n2")
 	if err != nil {
@@ -75,13 +96,13 @@ func TestRegisterReplica(t *testing.T) {
 	if err := db.TouchReplica(ctx, "r1", "n1"); !errors.Is(err, ErrReplicaInUse) {
 		t.Fatalf("touch by the replaced node: %v", err)
 	}
-	if list, err := db.ListReplicas(ctx); err != nil || list[0].Alive {
+	if list, err := db.ListReplicas(ctx); err != nil || !list[0].LastSeen.Equal(time.UnixMilli(1)) {
 		t.Fatalf("the replaced node renewed the row: %+v, %v", list, err)
 	}
 	if err := db.TouchReplica(ctx, "r1", "n2"); err != nil {
 		t.Fatal(err)
 	}
-	if list, err := db.ListReplicas(ctx); err != nil || !list[0].Alive {
+	if list, err := db.ListReplicas(ctx); err != nil || !list[0].LastSeen.After(time.UnixMilli(1)) {
 		t.Fatalf("after touch: %+v, %v", list, err)
 	}
 	if err := db.TouchReplica(ctx, "nope", "n2"); !errors.Is(err, ErrNotFound) {
@@ -110,6 +131,74 @@ func TestRegisterReplicaKeepsState(t *testing.T) {
 	}
 	if err := db.SetReplicaState(ctx, "nope", ReplicaActive); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("state of an unknown replica: %v", err)
+	}
+}
+
+// A clean shutdown removes the node's row, so the next start of the same
+// data directory registers at once.
+func TestReplicaCleanRestart(t *testing.T) {
+	db := openTest(t)
+	m, err := db.Join(ctx, "n1", "host", "test", discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RegisterReplica(ctx, "r1", "http://a:1", "n1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RegisterReplica(ctx, "r1", "http://a:1", "n2"); !errors.Is(err, ErrReplicaInUse) {
+		t.Fatalf("while n1 is joined: %v", err)
+	}
+	m.Leave(ctx)
+	if r, err := db.RegisterReplica(ctx, "r1", "http://a:1", "n2"); err != nil || r.NodeID != "n2" {
+		t.Fatalf("after a clean shutdown: %+v, %v", r, err)
+	}
+}
+
+func TestReleaseReplica(t *testing.T) {
+	db := openTest(t)
+	liveNode(t, db, "n1")
+	if _, err := db.RegisterReplica(ctx, "r1", "http://a:1", "n1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ReleaseReplica(ctx, "r1", "stale"); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := db.ListReplicas(ctx); err != nil || list[0].NodeID != "n1" || !list[0].Alive {
+		t.Fatalf("release by another node changed the row: %+v, %v", list, err)
+	}
+	if err := db.ReleaseReplica(ctx, "r1", "n1"); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := db.ListReplicas(ctx); err != nil || list[0].NodeID != "" || list[0].Alive {
+		t.Fatalf("after release: %+v, %v", list, err)
+	}
+	if _, err := db.RegisterReplica(ctx, "r1", "http://a:1", "n2"); err != nil {
+		t.Fatalf("registration of a released replica: %v", err)
+	}
+}
+
+// An upgrade keeps a compat that was raised above schemaCompat.
+func TestUpgradeKeepsRaisedCompat(t *testing.T) {
+	target := metatest.URL(t, t.TempDir())
+	db, err := Open(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.RegisterReplica(ctx, "r1", "http://a:1", "n1"); err != nil {
+		t.Fatal(err)
+	}
+	// An older database of the same compat: Open upgrades it again.
+	if err := stampSchemaVersion(ctx, db.sql, schemaVersion-1, schemaReplicas); err != nil {
+		t.Fatal(err)
+	}
+	up, err := Open(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	if v, c, err := readSchema(ctx, up.sql); err != nil || v != schemaVersion || c != schemaReplicas {
+		t.Fatalf("after the upgrade: schema %d compat %d (%v); want %d compat %d", v, c, err, schemaVersion, schemaReplicas)
 	}
 }
 
