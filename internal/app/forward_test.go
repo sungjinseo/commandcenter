@@ -499,3 +499,44 @@ func TestForcedRefreshRateLimited(t *testing.T) {
 		t.Fatalf("%d forced refreshes for 50 calls within %s, want 1", n, forcedRefreshEvery)
 	}
 }
+
+// The list of a decommissioned replica's sessions is final, as for
+// sessionOwner: listing them forces no re-read of the replica list.
+func TestListMultipartUploadsDecommissionedNoRefresh(t *testing.T) {
+	nodes := forwardReplicas(t)
+	a, c := nodes[0], nodes[2]
+	id := a.s3Create(t, "a.bin")
+	if err := a.app.DB.SetReplicaState(context.Background(), a.app.repl.self, meta.ReplicaDecommissioned); err != nil {
+		t.Fatal(err)
+	}
+	refreshReplicas(t, c)
+	before := c.app.repl.forcedRefreshes.Load()
+	if st, body, _ := c.s3do(t, "GET", "/raw-hosted?uploads", nil, ""); st != 200 || strings.Contains(body, id) {
+		t.Fatalf("ListMultipartUploads on C: %d %s", st, body)
+	}
+	if n := c.app.repl.forcedRefreshes.Load() - before; n != 0 {
+		t.Fatalf("%d forced refreshes for a decommissioned replica's session", n)
+	}
+}
+
+// freshList returns what it read, and a caller waiting for another's read
+// gives up with its context.
+func TestFreshListReadAndCancel(t *testing.T) {
+	nodes := forwardReplicas(t)
+	r := nodes[1].app.repl
+	r.forcedAt = time.Time{}
+	if got := r.freshList(context.Background()); len(got) != 3 {
+		t.Fatalf("freshList: %d replicas, want 3", len(got))
+	}
+	r.force <- struct{}{} // another caller's read in progress
+	defer func() { <-r.force }()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if got := r.freshList(ctx); len(got) != 3 {
+		t.Fatalf("freshList with a cancelled wait: %d replicas, want the cached 3", len(got))
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("freshList waited %s past its context", d)
+	}
+}

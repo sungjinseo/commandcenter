@@ -127,30 +127,36 @@ func (r *repairer) lastCheck() (c repairCheck, ok bool) {
 // run drains the backlog every repairDrainEvery and runs the full check on
 // start, when the replica (re)turns joining, once recovery mode is turned
 // off, every cluster.repairEvery, and for a joining replica again once
-// repairJoinDelay passed.
+// repairJoinDelay passed. Only the checks every cluster.repairEvery remove
+// unreferenced local blobs; the others fill only. A database restored from
+// a backup references none of the blobs uploaded since, and the nodes start
+// on it before an operator can turn recovery mode on: the check at start
+// must not remove them. A failed check is retried as the same kind.
 func (r *repairer) run(ctx context.Context) {
 	tick := time.NewTicker(repairDrainEvery)
 	defer tick.Stop()
 	due := time.Now() // the next full check
+	remove := false   // whether it removes: only a scheduled one does
 	recovery := false
 	for {
 		if joining, seen := r.observeJoining(); joining && seen {
-			due = time.Now() // a replica that turned joining fills at once
+			due, remove = time.Now(), false // a replica that turned joining fills at once
 		}
 		if !time.Now().Before(due) {
 			start := time.Now()
-			_, _, _, err := r.fullCheck(ctx)
+			_, _, _, err := r.fullCheck(ctx, remove)
 			if ctx.Err() != nil {
 				return
 			}
-			due = start.Add(r.every)
 			if err != nil && r.every > repairRetry {
 				due = start.Add(repairRetry)
+			} else {
+				due, remove = start.Add(r.every), true
 			}
 			if !r.joinedAt().IsZero() && !r.isEligible() {
 				// Again once the join is old enough (it was seen before
 				// start), or not before repairJoinDelay after a failure.
-				due = start.Add(repairJoinDelay)
+				due, remove = start.Add(repairJoinDelay), false
 			}
 		}
 		if _, err := r.drainBacklog(ctx); err != nil && ctx.Err() == nil {
@@ -161,7 +167,7 @@ func (r *repairer) run(ctx context.Context) {
 		}
 		if rm, err := r.a.DB.LoadRecoveryMode(ctx); err == nil {
 			if recovery && !rm.Enabled {
-				due = time.Now() // what recovery mode kept is now checked
+				due, remove = time.Now(), false // what recovery mode kept is filled now, removed when scheduled
 			}
 			recovery = rm.Enabled
 		}
@@ -520,10 +526,10 @@ func (r *repairer) repairTargets() []repairTarget {
 // fullCheck checks every replicated store against the database: it fills
 // the referenced blobs missing here (or of the wrong size) from the active
 // peers, copies the meta objects the peers have and this node lacks, and
-// removes the local blobs GCStore would remove, from this node only. It
-// keeps the outcome for lastCheck. Then the backlog is drained and a joining
+// with remove, removes the local blobs GCStore would remove, from this node
+// only. It keeps the outcome for lastCheck. Then the backlog is drained and a joining
 // replica made active, when the check counts for that.
-func (r *repairer) fullCheck(ctx context.Context) (fetched, removed, missing int, err error) {
+func (r *repairer) fullCheck(ctx context.Context, remove bool) (fetched, removed, missing int, err error) {
 	r.observeJoining() // before start: a check counts only if it started after the join was seen
 	start := time.Now()
 	defer func() {
@@ -540,7 +546,7 @@ func (r *repairer) fullCheck(ctx context.Context) (fetched, removed, missing int
 			}
 			return
 		}
-		r.log.Info("checked this replica", "fetched", fetched, "removed", removed, "missing", missing, "duration", time.Since(start).Round(time.Millisecond).String())
+		r.log.Info("checked this replica", "fetched", fetched, "removed", removed, "missing", missing, "removals", remove, "duration", time.Since(start).Round(time.Millisecond).String())
 		if _, derr := r.drainBacklog(ctx); derr != nil {
 			r.log.Debug("backlog drain incomplete", "err", logsafe.Err(derr))
 		}
@@ -556,7 +562,7 @@ func (r *repairer) fullCheck(ctx context.Context) (fetched, removed, missing int
 	var errs []error
 	pass := r.newPass()
 	for _, t := range r.repairTargets() {
-		f, rm, ms, err := r.checkTarget(ctx, pass, t)
+		f, rm, ms, err := r.checkTarget(ctx, pass, t, remove)
 		fetched, removed, missing = fetched+f, removed+rm, missing+ms
 		if err != nil {
 			errs = append(errs, fmt.Errorf("blob store %s: %w", t.name, err))
@@ -569,7 +575,7 @@ func (r *repairer) fullCheck(ctx context.Context) (fetched, removed, missing int
 }
 
 // checkTarget is fullCheck for one top-level store.
-func (r *repairer) checkTarget(ctx context.Context, pass *repairPass, t repairTarget) (fetched, removed, missing int, err error) {
+func (r *repairer) checkTarget(ctx context.Context, pass *repairPass, t repairTarget, remove bool) (fetched, removed, missing int, err error) {
 	type member struct {
 		name string
 		bs   *blob.Store
@@ -635,7 +641,7 @@ func (r *repairer) checkTarget(ctx context.Context, pass *repairPass, t repairTa
 		}
 	}
 	// 3. The local blobs nothing references, by GCStore's rules.
-	if ctx.Err() == nil {
+	if remove && ctx.Err() == nil {
 		inUse, skip, err := r.a.gcInUse(ctx, t.name, repairMinAge)
 		switch {
 		case err != nil:

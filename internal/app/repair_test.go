@@ -192,7 +192,7 @@ func TestRepairFullCheckFillsWipedDisk(t *testing.T) {
 	a, c := nodes[0], nodes[2]
 	shas := uploadEverywhere(t, a, nodes, "one", "two", "three")
 	wipeBlobs(t, c)
-	fetched, removed, missing, err := c.app.repair.fullCheck(context.Background())
+	fetched, removed, missing, err := c.app.repair.fullCheck(context.Background(), true)
 	if err != nil || fetched != len(shas) || removed != 0 || missing != 0 {
 		t.Fatalf("full check: fetched %d, removed %d, missing %d, %v; want %d, 0, 0", fetched, removed, missing, err, len(shas))
 	}
@@ -217,7 +217,7 @@ func TestRepairFullCheckReplacesTruncated(t *testing.T) {
 	if err := os.WriteFile(p, []byte(body[:5]), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if fetched, _, _, err := c.app.repair.fullCheck(context.Background()); err != nil || fetched != 1 {
+	if fetched, _, _, err := c.app.repair.fullCheck(context.Background(), true); err != nil || fetched != 1 {
 		t.Fatalf("full check: fetched %d, %v; want 1", fetched, err)
 	}
 	if got, _ := os.ReadFile(p); string(got) != body {
@@ -232,7 +232,7 @@ func TestRepairFullCheckCopiesMeta(t *testing.T) {
 	if err := a.app.Store.StoreByName(repo.DefaultStore).LocalOnly().PutMeta("repair-test/x", []byte("record")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := c.app.repair.fullCheck(context.Background()); err != nil {
+	if _, _, _, err := c.app.repair.fullCheck(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	got, err := c.app.Store.StoreByName(repo.DefaultStore).LocalOnly().GetMeta("repair-test/x")
@@ -257,7 +257,7 @@ func TestRepairJoiningBecomesActive(t *testing.T) {
 	if st := replicaState(t, d); st != meta.ReplicaJoining {
 		t.Fatalf("D is %s, want joining", st)
 	}
-	fetched, _, _, err := d.app.repair.fullCheck(context.Background())
+	fetched, _, _, err := d.app.repair.fullCheck(context.Background(), true)
 	if err != nil || fetched != len(shas) {
 		t.Fatalf("D's full check: fetched %d, %v; want %d", fetched, err, len(shas))
 	}
@@ -287,7 +287,7 @@ func TestRepairJoiningWaitsForDelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := d.app.repair.fullCheck(context.Background()); err != nil {
+	if _, _, _, err := d.app.repair.fullCheck(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
 	if st := replicaState(t, d); st != meta.ReplicaJoining {
@@ -311,7 +311,7 @@ func TestRepairRemovesUnreferencedLocal(t *testing.T) {
 	ageBlob(t, c.cfg.DataDir, kept)
 	orphan := localOrphan(t, c, "nothing references this")
 	localOrphan(t, a, "nothing references this") // A's copy is A's full check's to remove
-	_, removed, _, err := c.app.repair.fullCheck(context.Background())
+	_, removed, _, err := c.app.repair.fullCheck(context.Background(), true)
 	if err != nil || removed != 1 {
 		t.Fatalf("full check: removed %d, %v; want 1", removed, err)
 	}
@@ -323,6 +323,49 @@ func TestRepairRemovesUnreferencedLocal(t *testing.T) {
 	}
 	if !hasLocalCopy(t, a, orphan) {
 		t.Fatal("C's full check removed A's copy")
+	}
+}
+
+// The full check at start fills but removes nothing: a database restored
+// from a backup references none of the blobs uploaded since, and recovery
+// mode is not on yet. The scheduled check after cluster.repairEvery removes.
+func TestRepairStartFillsOnly(t *testing.T) {
+	oldDrain := repairDrainEvery
+	repairDrainEvery = 20 * time.Millisecond
+	t.Cleanup(func() { repairDrainEvery = oldDrain })
+	nodes := threeReplicas(t)
+	a, c := nodes[0], nodes[2]
+	kept := uploadEverywhere(t, a, nodes, "referenced")[0]
+	if err := os.Remove(filepath.Join(c.cfg.DataDir, "blobs", "sha256", kept[:2], kept[2:4], kept)); err != nil {
+		t.Fatal(err)
+	}
+	orphan := localOrphan(t, c, "nothing references this")
+	c.app.repair.every = 500 * time.Millisecond
+	c.app.repair.start()
+	t.Cleanup(c.app.repair.close)
+	check := func(after time.Time) repairCheck {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			if last, ok := c.app.repair.lastCheck(); ok && last.Started.After(after) {
+				return last
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("no full check ran")
+			}
+		}
+	}
+	first := check(time.Time{})
+	if first.Err != nil || first.Fetched != 1 || first.Removed != 0 {
+		t.Fatalf("check at start: %+v, want 1 fetched and nothing removed", first)
+	}
+	if !hasLocalCopy(t, c, orphan) || !hasLocalCopy(t, c, kept) {
+		t.Fatalf("after the check at start: orphan %v, referenced %v; want both", hasLocalCopy(t, c, orphan), hasLocalCopy(t, c, kept))
+	}
+	if next := check(first.Started); next.Err != nil || next.Removed != 1 {
+		t.Fatalf("scheduled check: %+v, want 1 removed", next)
+	}
+	if hasLocalCopy(t, c, orphan) || !hasLocalCopy(t, c, kept) {
+		t.Fatal("the scheduled check kept the unreferenced blob or removed the referenced one")
 	}
 }
 
@@ -340,7 +383,7 @@ func TestRepairMissingEverywhere(t *testing.T) {
 	if err := os.Chtimes(blobFilePath(a.cfg.DataDir, kept), time.Now(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	fetched, removed, missing, err := a.app.repair.fullCheck(context.Background())
+	fetched, removed, missing, err := a.app.repair.fullCheck(context.Background(), true)
 	if err != nil || fetched != 0 || removed != 0 || missing != 1 {
 		t.Fatalf("full check: fetched %d, removed %d, missing %d, %v; want 0, 0, 1", fetched, removed, missing, err)
 	}
@@ -363,7 +406,7 @@ func TestRepairRecoveryModeNoDelete(t *testing.T) {
 	if err := a.app.DB.SetRecoveryMode(ctx, meta.RecoveryMode{Enabled: true, Since: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	fetched, removed, _, err := c.app.repair.fullCheck(ctx)
+	fetched, removed, _, err := c.app.repair.fullCheck(ctx, true)
 	if err != nil || fetched != len(shas) || removed != 0 {
 		t.Fatalf("full check: fetched %d, removed %d, %v; want %d, 0", fetched, removed, err, len(shas))
 	}
@@ -402,7 +445,7 @@ func TestRepairActivateOnlyFromJoining(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if _, _, _, err := d.app.repair.fullCheck(ctx); err != nil {
+	if _, _, _, err := d.app.repair.fullCheck(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	r := d.app.repair
@@ -472,7 +515,7 @@ func TestRepairSkipsUnreachablePeer(t *testing.T) {
 	wipeBlobs(t, c)
 	bad.gets.Store(0)
 	start := time.Now()
-	fetched, _, _, err := c.app.repair.fullCheck(ctx)
+	fetched, _, _, err := c.app.repair.fullCheck(ctx, true)
 	if err != nil || fetched != len(shas) {
 		t.Fatalf("full check: fetched %d, %v; want %d", fetched, err, len(shas))
 	}
