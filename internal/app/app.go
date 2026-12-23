@@ -1460,7 +1460,11 @@ func (a *App) gcInUse(ctx context.Context, storeName string, minAge time.Duratio
 }
 
 // gcWalk removes the blobs of bs that are older than cutoff and not inUse.
+// On a replicated store the walk and the re-check see this node's copy, and
+// the removal reaches every replica whose own copy is older than cutoff (one
+// a dedup upload refreshed since stays); the counts are this node's.
 func gcWalk(bs *blob.Store, inUse func(string) (bool, error), cutoff time.Time) (int, int64, error) {
+	local := bs.LocalOnly() // a replicated Stat may answer for a peer's copy
 	removed, freed := 0, int64(0)
 	err := bs.Walk(func(sha string, mod time.Time) error {
 		if mod.After(cutoff) {
@@ -1472,7 +1476,7 @@ func gcWalk(bs *blob.Store, inUse func(string) (bool, error), cutoff time.Time) 
 		}
 		// Re-check right before removal: a concurrent upload may have refreshed
 		// the blob or recorded an asset since the walk saw it.
-		info, err := bs.Stat(sha)
+		info, err := local.Stat(sha)
 		if errors.Is(err, blob.ErrNotFound) {
 			return nil
 		}
@@ -1486,7 +1490,7 @@ func gcWalk(bs *blob.Store, inUse func(string) (bool, error), cutoff time.Time) 
 		if err != nil || used {
 			return err
 		}
-		if err := bs.Remove(sha); err != nil {
+		if err := bs.RemoveIfOlder(sha, cutoff); err != nil {
 			return err
 		}
 		removed, freed = removed+1, freed+info.Size

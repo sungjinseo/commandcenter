@@ -639,3 +639,83 @@ func TestReplicationTakeoverStopsSelf(t *testing.T) {
 		t.Fatal("not active and writable once the replica is back")
 	}
 }
+
+// replicatedOrphan writes a blob no asset references to the default store
+// through n (so every replica has it) and ages each copy past an hour.
+func replicatedOrphan(t *testing.T, n *replicaNode, nodes []*replicaNode, body string) string {
+	t.Helper()
+	sums, err := n.app.Store.StoreByName(repo.DefaultStore).Write(strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range nodes {
+		// The write returns at the quorum: wait for the last copy.
+		for deadline := time.Now().Add(10 * time.Second); !hasLocalCopy(t, m, sums.SHA256); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("node %s never got the blob", m.app.repl.self)
+			}
+		}
+		ageBlob(t, m.cfg.DataDir, sums.SHA256)
+	}
+	return sums.SHA256
+}
+
+// Compaction on one node removes an old blob no asset references from
+// every replica.
+func TestReplicationGCRemovesEverywhere(t *testing.T) {
+	nodes := threeReplicas(t)
+	a := nodes[0]
+	sha := replicatedOrphan(t, a, nodes, "orphan on every node")
+	n, freed, err := a.app.GCStore(context.Background(), repo.DefaultStore, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || freed != int64(len("orphan on every node")) {
+		t.Fatalf("GC removed %d blobs, %d bytes; want 1, %d", n, freed, len("orphan on every node"))
+	}
+	for _, m := range nodes {
+		if hasLocalCopy(t, m, sha) {
+			t.Fatalf("node %s still has the blob", m.app.repl.self)
+		}
+	}
+}
+
+// A copy refreshed since the cutoff (a dedup upload to that node) stays
+// on that node; the old copies go.
+func TestReplicationGCKeepsRefreshedCopy(t *testing.T) {
+	nodes := threeReplicas(t)
+	a, b, c := nodes[0], nodes[1], nodes[2]
+	sha := replicatedOrphan(t, a, nodes, "refreshed on B")
+	now := time.Now()
+	if err := os.Chtimes(blobFilePath(b.cfg.DataDir, sha), now, now); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := a.app.GCStore(context.Background(), repo.DefaultStore, time.Hour); err != nil || n != 1 {
+		t.Fatalf("GC: %d, %v; want 1 removed", n, err)
+	}
+	if hasLocalCopy(t, a, sha) || hasLocalCopy(t, c, sha) {
+		t.Fatal("an old copy survived GC")
+	}
+	if !hasLocalCopy(t, b, sha) {
+		t.Fatal("GC removed B's refreshed copy")
+	}
+}
+
+// In recovery mode compaction deletes nothing on any replica.
+func TestReplicationGCRecoveryMode(t *testing.T) {
+	nodes := threeReplicas(t)
+	a := nodes[0]
+	ctx := context.Background()
+	sha := replicatedOrphan(t, a, nodes, "kept in recovery mode")
+	if err := a.app.DB.SetRecoveryMode(ctx, meta.RecoveryMode{Enabled: true, Since: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.app.GCStore(ctx, repo.DefaultStore, time.Hour); !errors.Is(err, errRecoveryGC) {
+		t.Fatalf("GC in recovery mode: %v, want %v", err, errRecoveryGC)
+	}
+	for _, m := range nodes {
+		if !hasLocalCopy(t, m, sha) {
+			t.Fatalf("node %s lost the blob in recovery mode", m.app.repl.self)
+		}
+	}
+}
