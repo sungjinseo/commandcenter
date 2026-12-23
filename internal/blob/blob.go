@@ -415,8 +415,18 @@ func (d dir) open(sha string) (File, error) {
 }
 
 // LocalPath is the file that holds blob sha in a filesystem store (to hard-link
-// it); ok is false for an S3 store.
+// it); ok is false for an S3 store, and for a replicated store whose copy
+// here is missing.
 func (s *Store) LocalPath(sha string) (path string, ok bool) {
+	if r, isRep := s.be.(*replicated); isRep {
+		if !validSHA(sha) {
+			return "", false
+		}
+		if _, err := r.d.stat(sha); err != nil {
+			return "", false
+		}
+		return r.d.path(sha), true
+	}
 	d, isDir := s.be.(dir)
 	if !isDir || !validSHA(sha) {
 		return "", false
@@ -430,6 +440,44 @@ func (s *Store) Remove(sha string) error {
 		return invalidf("invalid blob id %q", sha)
 	}
 	return s.be.remove(sha)
+}
+
+// Replicated reports whether s is a replicated store.
+func (s *Store) Replicated() bool {
+	_, ok := s.be.(*replicated)
+	return ok
+}
+
+// LocalOnly is s without its peers: a replicated store's local copy, which
+// reads, writes and removes on this node only; any other store is s itself.
+func (s *Store) LocalOnly() *Store {
+	if r, ok := s.be.(*replicated); ok {
+		return r.local
+	}
+	return s
+}
+
+// RemoveIfOlder removes blob sha from every replica whose copy was not
+// modified at or after cutoff; on a store that is not replicated it is
+// Remove. Only the local removal's error is returned: a peer that cannot be
+// reached keeps its copy for its own full check to remove.
+func (s *Store) RemoveIfOlder(sha string, cutoff time.Time) error {
+	if !validSHA(sha) {
+		return invalidf("invalid blob id %q", sha)
+	}
+	if r, ok := s.be.(*replicated); ok {
+		return r.removeIfOlder(sha, cutoff)
+	}
+	return s.be.remove(sha)
+}
+
+// Close stops a replicated store's peer uploads still running and waits for
+// them; for any other store it does nothing. Writes fail after Close.
+func (s *Store) Close() error {
+	if r, ok := s.be.(*replicated); ok {
+		r.close()
+	}
+	return nil
 }
 
 func (d dir) remove(sha string) error {

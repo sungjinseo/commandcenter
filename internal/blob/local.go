@@ -38,9 +38,11 @@ type LocalBackend interface {
 	RemoveMeta(key string) error
 }
 
-// LocalBackend returns the local copy of a directory store; ok is false for
-// an S3, Azure, GCS or group store.
+// LocalBackend returns the local copy of a directory or replicated store
+// (what this node serves its peers from); ok is false for an S3, Azure, GCS
+// or group store.
 func (s *Store) LocalBackend() (LocalBackend, bool) {
+	s = s.LocalOnly()
 	d, ok := s.be.(dir)
 	if !ok {
 		return nil, false
