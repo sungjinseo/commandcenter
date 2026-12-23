@@ -106,6 +106,11 @@ template:
             valueFrom:
               fieldRef:
                 fieldPath: metadata.name
+          # Replication and its port, whatever config.yaml (or config.existingSecret) says.
+          - name: COMMANDCENTER_CLUSTER_REPLICATION
+            value: "true"
+          - name: COMMANDCENTER_CLUSTER_LISTEN
+            value: {{ printf ":%v" .Values.replication.port | quote }}
           # Where the other pods reach this one: its name under the headless Service.
           - name: COMMANDCENTER_CLUSTER_ADVERTISE_URL
             value: {{ printf "%s://$(POD_NAME).%s.%s.svc:%v" (ternary "https" "http" (not (empty .Values.replication.tls.secretName))) (include "commandcenter.peerService" .) .Release.Namespace .Values.replication.port | quote }}

@@ -2,8 +2,10 @@
 {{- $fullname := include "commandcenter.fullname" . }}
 {{- $peers := include "commandcenter.peerService" . }}
 # Blob replication: every pod, by its stable name, takes writes (status/writable is 200 only while
-# a write quorum of active replicas is alive). The replica list itself (/-/api/replicas) needs an
-# admin, whose password the chart does not hold.
+# a write quorum of active replicas is alive). That shows replication is up only because the pods
+# get COMMANDCENTER_CLUSTER_REPLICATION; without replication it is 200 too. The replica list itself
+# (/-/api/replicas) needs an admin, whose password the chart does not hold, and the cluster port
+# answers signed requests only.
 apiVersion: v1
 kind: Pod
 metadata:

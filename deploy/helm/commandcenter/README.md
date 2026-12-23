@@ -215,13 +215,21 @@ from `persistence.size` and `storageClass`, that copy every blob to the others o
 `replication.port`. PostgreSQL stays shared, and every pod needs the same secret key
 (`secretKey.existingSecret`, required). The headless Service `<fullname>-replicas` gives the pods
 their stable names, which they advertise (`http://<pod>.<fullname>-replicas.<namespace>.svc:8082`);
-only it carries the cluster port, and a NetworkPolicy opens that port to the release's pods only.
+only it carries the cluster port, and a NetworkPolicy opens that port to the release's pods only
+(and the HTTP and S3 ports to every source, which matters in a namespace that denies by default).
 The readiness probe becomes `/-/api/status/ready`, so a pod keeps serving reads while a write
 quorum is missing. A PodDisruptionBudget lets a drain take one pod. Not with
-`persistence.existingClaim` or ReadWriteMany; with `config.existingSecret`, its config.yaml needs
-`cluster.replication: true` and `cluster.listen`. `replication.tls.secretName` (tls.crt, tls.key,
-ca.crt, a certificate for `*.<fullname>-replicas.<namespace>.svc`) makes the pods talk https.
+`persistence.existingClaim` or ReadWriteMany. Every pod gets `cluster.replication`,
+`cluster.listen` and its advertise URL from the environment (`COMMANDCENTER_CLUSTER_REPLICATION`,
+`COMMANDCENTER_CLUSTER_LISTEN`, `COMMANDCENTER_CLUSTER_ADVERTISE_URL`), so a `config.existingSecret`
+needs no cluster section. `replication.tls.secretName` (tls.crt, tls.key, ca.crt, a certificate
+for `*.<fullname>-replicas.<namespace>.svc`, mounted at `/etc/commandcenter-cluster-tls`; a
+`config.existingSecret` names those files in `cluster.tls`) makes the pods talk https.
 `helm test` checks that every pod takes writes.
+
+Replication is for new installs only. Switching an existing install, one pod or a Deployment on a
+ReadWriteMany claim, to replication (or back) is not supported: the StatefulSet's Service name and
+claims cannot change, and the blobs are not moved onto the pods' volumes.
 
 ```yaml
 replication:

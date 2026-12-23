@@ -18,16 +18,20 @@ replicaCount: 1
 # storageClass, one claim per pod) and copies them to the others; PostgreSQL stays shared. Renders
 # a StatefulSet of replicaCount pods (1, the default, means 3; 2 is refused), the headless Service
 # <fullname>-replicas for the pods' stable names, a PodDisruptionBudget of one pod and a
-# NetworkPolicy that opens the cluster port to these pods only. Needs secretKey.existingSecret, the
-# same for every pod. Not with persistence.existingClaim or ReadWriteMany. With
-# config.existingSecret, put cluster.replication: true and cluster.listen (":<port>") in its
-# config.yaml yourself. Fixed at install, like the claims.
+# NetworkPolicy that opens the cluster port to these pods only (and the HTTP and S3 ports to every
+# source, which matters in a namespace that denies by default). Every pod gets cluster.replication,
+# cluster.listen and its advertise URL from the environment, so a config.existingSecret needs no
+# cluster section (but cluster.tls, with tls.secretName below). Needs secretKey.existingSecret, the
+# same for every pod. Not with persistence.existingClaim or ReadWriteMany. For new installs only:
+# switching an existing install (one pod, or a Deployment on a ReadWriteMany claim) to replication,
+# or back, is not supported. Fixed at install, like the claims.
 replication:
   enabled: false
   # The port between the pods, on the headless Service only.
   port: 8082
   # A kubernetes.io/tls Secret with tls.crt, tls.key and ca.crt: the pods then talk https. The
-  # certificate must name every pod: *.<fullname>-replicas.<namespace>.svc.
+  # certificate must name every pod: *.<fullname>-replicas.<namespace>.svc. It is mounted at
+  # /etc/commandcenter-cluster-tls; a config.existingSecret names those files in cluster.tls.
   tls:
     secretName: ""
 

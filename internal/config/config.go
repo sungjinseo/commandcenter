@@ -11,6 +11,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -187,6 +188,15 @@ type S3 struct {
 // share one file (in Kubernetes, the URL is built from the Pod name). Parse
 // reads it, so that what it validates is the value in effect.
 const ClusterAdvertiseURLEnv = "COMMANDCENTER_CLUSTER_ADVERTISE_URL"
+
+// ClusterReplicationEnv (a bool: true, false, 1, 0, ...) and ClusterListenEnv
+// override cluster.replication and cluster.listen when set, so that an
+// installer (the Helm chart) can turn replication on whatever config file
+// the node reads.
+const (
+	ClusterReplicationEnv = "COMMANDCENTER_CLUSTER_REPLICATION"
+	ClusterListenEnv      = "COMMANDCENTER_CLUSTER_LISTEN"
+)
 
 // Cluster is blob replication between nodes. With Replication false the
 // other keys are ignored.
@@ -503,6 +513,9 @@ func Parse(b []byte) (*Config, error) {
 		c.RepositoriesErr = decodeRepositories(reposNode, &c.Repositories)
 	}
 	c.Present = topLevelKeys(b)
+	if err := c.applyClusterEnv(); err != nil {
+		return nil, err
+	}
 	c.applyDefaults()
 	if err := c.validate(); err != nil {
 		return nil, err
@@ -554,6 +567,22 @@ func decodeRepositories(n *yaml.Node, out *[]Repository) error {
 		return fmt.Errorf("repositories: %w", err)
 	}
 	*out = list
+	return nil
+}
+
+// applyClusterEnv applies ClusterReplicationEnv and ClusterListenEnv; the
+// advertise URL is applyDefaults'.
+func (c *Config) applyClusterEnv() error {
+	if v := os.Getenv(ClusterReplicationEnv); v != "" {
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("%s must be true or false", ClusterReplicationEnv)
+		}
+		c.Cluster.Replication = on
+	}
+	if v := os.Getenv(ClusterListenEnv); v != "" {
+		c.Cluster.Listen = v
+	}
 	return nil
 }
 

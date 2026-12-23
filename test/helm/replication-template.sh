@@ -94,6 +94,8 @@ has "the claim is ReadWriteOnce" "$work/sts.yaml" "- ReadWriteOnce"
 has "readiness reads" "$work/sts.yaml" "path: /-/api/status/ready"
 hasnt "readiness is not the write quorum" "$work/sts.yaml" "path: /service/rest/v1/status/writable"
 has "POD_NAME" "$work/sts.yaml" "fieldPath: metadata.name"
+has "replication from the environment" "$work/sts.yaml" "name: COMMANDCENTER_CLUSTER_REPLICATION"
+has "listen from the environment" "$work/sts.yaml" 'value: ":8082"'
 has "advertise URL" "$work/sts.yaml" 'value: "http://$(POD_NAME).cc-commandcenter-replicas.default.svc:8082"'
 has "cluster port on the pod" "$work/sts.yaml" "containerPort: 8082"
 has "secret key" "$work/sts.yaml" "name: COMMANDCENTER_SECRET_KEY"
@@ -135,9 +137,17 @@ doc Service cc-commandcenter "$work/full-rep.yaml" >"$work/svc-full.yaml"
 hasnt "full values: Service has no cluster port" "$work/svc-full.yaml" "8082"
 doc NetworkPolicy cc-commandcenter "$work/full-rep.yaml" >"$work/netpol-full.yaml"
 has "full values: NetworkPolicy s3 port" "$work/netpol-full.yaml" "port: s3"
-for f in "$work/full-rep.yaml"; do
-  if grep -q '^kind: Ingress$' "$f" && ! grep -A40 '^kind: Ingress$' "$f" | grep -q 8082; then pass "Ingress has no cluster port"; else fail "Ingress"; fi
-done
+doc Ingress cc-commandcenter "$work/full-rep.yaml" >"$work/ingress-full.yaml"
+has "full values: Ingress" "$work/ingress-full.yaml" "kind: Ingress"
+hasnt "full values: Ingress has no cluster port" "$work/ingress-full.yaml" "8082"
+hasnt "full values: Ingress goes to the Service only" "$work/ingress-full.yaml" "cc-commandcenter-replicas"
+doc HTTPRoute cc-commandcenter "$work/full-rep.yaml" >"$work/route-full.yaml"
+has "full values: HTTPRoute" "$work/route-full.yaml" "kind: HTTPRoute"
+hasnt "full values: HTTPRoute has no cluster port" "$work/route-full.yaml" "8082"
+render "$work/existing.yaml" --set config.existingSecret=commandcenter-config -f "$vals/replication.yaml"
+doc StatefulSet cc-commandcenter "$work/existing.yaml" >"$work/sts-existing.yaml"
+has "config.existingSecret: replication from the environment" "$work/sts-existing.yaml" "name: COMMANDCENTER_CLUSTER_REPLICATION"
+has "config.existingSecret: listen from the environment" "$work/sts-existing.yaml" "name: COMMANDCENTER_CLUSTER_LISTEN"
 
 echo "== refused"
 refused "replicaCount 2" "replication needs replicaCount >= 3" "${rep[@]}" --set replicaCount=2

@@ -672,6 +672,8 @@ func TestValidateDefinitionMergeMembers(t *testing.T) {
 
 func TestClusterConfig(t *testing.T) {
 	t.Setenv(ClusterAdvertiseURLEnv, "")
+	t.Setenv(ClusterReplicationEnv, "")
+	t.Setenv(ClusterListenEnv, "")
 
 	c, err := Parse([]byte("{}\n"))
 	if err != nil || c.Cluster.Replication {
@@ -751,5 +753,43 @@ cluster:
 	t.Setenv(ClusterAdvertiseURLEnv, "pod-0:8082")
 	if _, err := Parse([]byte(ok)); err == nil || !strings.Contains(err.Error(), "cluster.advertiseURL must be") {
 		t.Fatalf("bad env: %v", err)
+	}
+}
+
+// The Helm chart turns replication on through the environment, so that a
+// config.yaml of the user's own (config.existingSecret) needs no cluster
+// section: the variables win over the file, and are checked like it.
+func TestClusterEnv(t *testing.T) {
+	t.Setenv(ClusterAdvertiseURLEnv, "http://pod-0.cc:9100")
+	t.Setenv(ClusterReplicationEnv, "true")
+	t.Setenv(ClusterListenEnv, ":9100")
+	for _, y := range []string{"{}\n", "cluster: {replication: false, listen: \":9200\"}\n"} {
+		c, err := Parse([]byte(y))
+		if err != nil || !c.Cluster.Replication || c.Cluster.Listen != ":9100" {
+			t.Fatalf("env over %q: %+v %v", y, c, err)
+		}
+	}
+
+	t.Setenv(ClusterReplicationEnv, "false")
+	if c, err := Parse([]byte("cluster: {replication: true}\n")); err != nil || c.Cluster.Replication {
+		t.Fatalf("env false: %+v %v", c, err)
+	}
+
+	t.Setenv(ClusterReplicationEnv, "yes")
+	if _, err := Parse([]byte("{}\n")); err == nil || !strings.Contains(err.Error(), ClusterReplicationEnv) {
+		t.Fatalf("bad bool: %v", err)
+	}
+
+	t.Setenv(ClusterReplicationEnv, "1")
+	t.Setenv(ClusterListenEnv, ":8081")
+	if _, err := Parse([]byte("{}\n")); err == nil || !strings.Contains(err.Error(), "cluster.listen must differ") {
+		t.Fatalf("env listen on listen: %v", err)
+	}
+
+	// Unset (empty) variables leave the file alone.
+	t.Setenv(ClusterReplicationEnv, "")
+	t.Setenv(ClusterListenEnv, "")
+	if c, err := Parse([]byte("cluster: {replication: true, listen: \":9200\"}\n")); err != nil || !c.Cluster.Replication || c.Cluster.Listen != ":9200" {
+		t.Fatalf("unset: %+v %v", c, err)
 	}
 }
