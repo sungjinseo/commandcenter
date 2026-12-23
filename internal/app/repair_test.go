@@ -498,6 +498,31 @@ func TestRepairPeersAliveFirst(t *testing.T) {
 	}
 }
 
+// A read missing here falls back to the active peers whose node is live
+// first: Targets lists them before the others.
+func TestReplicationReadPeersAliveFirst(t *testing.T) {
+	nodes := threeReplicas(t)
+	a, b, c := nodes[0], nodes[1], nodes[2]
+	repl := c.app.repl
+	repl.mu.Lock()
+	list := append([]meta.Replica(nil), repl.replicas...)
+	for i := range list {
+		list[i].Alive = list[i].ID != a.app.repl.self
+	}
+	// a first in the list, as the oldest replica is.
+	for i := range list {
+		if list[i].ID == a.app.repl.self {
+			list[0], list[i] = list[i], list[0]
+		}
+	}
+	repl.replicas = list
+	repl.mu.Unlock()
+	active, _, n := repl.Targets()
+	if n != 3 || len(active) != 2 || active[0].ID != b.app.repl.self || active[1].ID != a.app.repl.self {
+		t.Fatalf("active targets %v (%d active), want B (live) then A", active, n)
+	}
+}
+
 // A peer that drops connections costs one try per pass, not one per blob:
 // the copies come from the other peer.
 func TestRepairSkipsUnreachablePeer(t *testing.T) {

@@ -527,7 +527,11 @@ func (r *replication) SelfActive() bool {
 	return false
 }
 
+// Targets lists the replicas whose node is live before the others, as
+// repairer.activePeers does: a read missing here falls back to them in
+// this order.
 func (r *replication) Targets() (active, joining []blob.PeerRef, activeCount int) {
+	var down []blob.PeerRef // active, their node not live
 	for _, x := range r.list() {
 		if x.State == meta.ReplicaActive {
 			activeCount++
@@ -536,14 +540,16 @@ func (r *replication) Targets() (active, joining []blob.PeerRef, activeCount int
 			continue
 		}
 		p := blob.PeerRef{ID: x.ID, URL: x.AdvertiseURL}
-		switch x.State {
-		case meta.ReplicaActive:
+		switch {
+		case x.State == meta.ReplicaActive && x.Alive:
 			active = append(active, p)
-		case meta.ReplicaJoining:
+		case x.State == meta.ReplicaActive:
+			down = append(down, p)
+		case x.State == meta.ReplicaJoining:
 			joining = append(joining, p)
 		}
 	}
-	return active, joining, activeCount
+	return append(active, down...), joining, activeCount
 }
 
 func peer(p blob.PeerRef) cluster.Peer { return cluster.Peer{ID: p.ID, URL: p.URL} }

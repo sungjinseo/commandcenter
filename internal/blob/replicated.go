@@ -33,7 +33,9 @@ type Peers interface {
 	// stores writes but does not count toward their quorum.
 	SelfActive() bool
 	// Targets are the replicas a write goes to: the active and joining ones
-	// but self. activeCount is the number of active replicas, self included.
+	// but self, those whose node is live first (reads fall back to the
+	// active ones in this order). activeCount is the number of active
+	// replicas, self included.
 	Targets() (active, joining []PeerRef, activeCount int)
 	// Put refreshes p's copy of blob sha, or sends it from open when p has none.
 	Put(ctx context.Context, p PeerRef, store, sha string, size int64, open func() (io.ReadCloser, error)) error
@@ -291,7 +293,8 @@ func (r *replicated) targets() []PeerRef {
 }
 
 // readPeers are the peers a read falls back to: the active ones (a joining
-// replica may be incomplete) in Targets order.
+// replica may be incomplete) in Targets order, which lists those whose node
+// is live first.
 func (r *replicated) readPeers() []PeerRef {
 	active, _, _ := r.peers.Targets()
 	return slices.Clone(active)
