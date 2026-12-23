@@ -250,7 +250,7 @@ func TestUploadSessions(t *testing.T) {
 	for _, s := range []UploadSession{
 		{ID: "u1", Kind: "docker", Repo: "d", Replica: "r1", Started: t0},
 		{ID: "u1", Kind: "s3", Repo: "b", Replica: "r2", Started: t0.Add(time.Hour)},
-		{ID: "u2", Kind: "s3", Repo: "b", Replica: "r1"}, // Started: the database's now
+		{ID: "u2", Kind: "s3", Repo: "b", Replica: "r1", Info: "+k"}, // Started: the database's now
 		{ID: "u3", Kind: "s3", Repo: "other", Replica: "r1", Started: t0},
 	} {
 		if err := db.StartUploadSession(ctx, s); err != nil {
@@ -274,17 +274,17 @@ func TestUploadSessions(t *testing.T) {
 			if s.Kind != kind || s.Repo != repo || s.Started.IsZero() {
 				t.Fatalf("session %+v", s)
 			}
-			out = append(out, s.ID+"@"+s.Replica)
+			out = append(out, s.ID+"@"+s.Replica+s.Info)
 		}
 		return strings.Join(out, " ")
 	}
-	if got := ids("s3", "b"); got != "u1@r2 u2@r1" {
+	if got := ids("s3", "b"); got != "u1@r2 u2@r1+k" {
 		t.Fatalf("s3/b: %q", got)
 	}
 	if err := db.EndUploadSession(ctx, "s3", "u1"); err != nil {
 		t.Fatal(err)
 	}
-	if got := ids("s3", "b"); got != "u2@r1" {
+	if got := ids("s3", "b"); got != "u2@r1+k" {
 		t.Fatalf("after end: %q", got)
 	}
 	if got := ids("docker", "d"); got != "u1@r1" {
@@ -294,7 +294,7 @@ func TestUploadSessions(t *testing.T) {
 	if n, err := db.ExpireUploadSessions(ctx, t0.Add(time.Minute)); err != nil || n != 2 {
 		t.Fatalf("expired %d, %v", n, err)
 	}
-	if got := ids("s3", "b") + ids("docker", "d") + ids("s3", "other"); got != "u2@r1" {
+	if got := ids("s3", "b") + ids("docker", "d") + ids("s3", "other"); got != "u2@r1+k" {
 		t.Fatalf("after expiry: %q", got)
 	}
 }

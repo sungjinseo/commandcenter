@@ -41,6 +41,9 @@ type Store struct {
 	// Peers, when not nil (cluster.replication), are the other replicas a
 	// file store opened by SyncStores or the UI writes to (OpenStoreWith).
 	Peers blob.Peers
+	// Sessions, when not nil (cluster.replication), records which replica
+	// holds each upload session (WatchSessions).
+	Sessions SessionRegistry
 
 	DB  *meta.DB
 	Now func() time.Time
@@ -341,6 +344,9 @@ func (s *Store) AddStore(name string, bs *blob.Store) {
 	s.Blobs[name] = bs
 	delete(s.unopened, name)
 	s.blobMu.Unlock()
+	if s.Sessions != nil {
+		bs.OnSessionSwept(s.sessionSwept)
+	}
 }
 
 // RemoveStore removes a live blob store and closes it (a replicated one
@@ -704,4 +710,62 @@ func (s *streamWriter) Write(p []byte) (int, error) {
 		s.err = err
 	}
 	return n, err
+}
+
+// Upload sessions: a Docker chunked upload or an S3 multipart upload keeps
+// its files in the tmp directory of its repository's blob store
+// (blob.Store.SessionPath). In replication mode that directory is the
+// node's own, and the database records which replica holds each session,
+// for the nodes that forward its requests there (cluster.Forwarder).
+
+// The kinds of upload sessions (meta.UploadSession.Kind).
+const (
+	SessionDocker = "docker"
+	SessionS3     = "s3"
+)
+
+// SessionRegistry records the upload sessions of this node's replica.
+type SessionRegistry interface {
+	// Start records a new session of repo; info is what the format lists it
+	// with (meta.UploadSession.Info).
+	Start(ctx context.Context, kind, id, repo, info string) error
+	End(ctx context.Context, kind, id string) error
+	List(ctx context.Context, kind, repo string) ([]meta.UploadSession, error) // S3 ListMultipartUploads
+}
+
+// WatchSessions sets Sessions, which the tmp sweep of every live store (and
+// of every store added later) tells about the sessions it removes. Call it
+// before the Store is shared.
+func (s *Store) WatchSessions(reg SessionRegistry) {
+	s.Sessions = reg
+	s.blobMu.RLock()
+	defer s.blobMu.RUnlock()
+	for _, bs := range s.Blobs {
+		bs.OnSessionSwept(s.sessionSwept)
+	}
+}
+
+// sessionSwept forgets the session the tmp sweep removed: ses-s3-<id>.json
+// is an S3 upload's sidecar (s3api), ses-<id>.json a Docker session's.
+func (s *Store) sessionSwept(name string) {
+	kind, id := SessionDocker, name
+	if rest, ok := strings.CutPrefix(name, "s3-"); ok {
+		kind, id = SessionS3, rest
+	}
+	s.EndSession(kind, id)
+}
+
+// EndSession forgets a session that ended (finished, cancelled, expired);
+// without Sessions it does nothing. A failure is logged: the row left
+// behind sends the session's later requests to this node, which answers
+// that it does not know the session, as it would have.
+func (s *Store) EndSession(kind, id string) {
+	if s.Sessions == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.Sessions.End(ctx, kind, id); err != nil {
+		slog.Warn("could not forget an upload session", "kind", kind, "id", id, "err", logsafe.Err(err))
+	}
 }

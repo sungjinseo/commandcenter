@@ -45,13 +45,14 @@ func NewServer(self string, sig *Signer, stores LocalStores, forward http.Handle
 	mux.HandleFunc("PUT "+metaPath+"/{key...}", s.putMeta)
 	mux.HandleFunc("GET "+metaPath+"/{key...}", s.getMeta)
 	mux.HandleFunc("DELETE "+metaPath+"/{key...}", s.removeMeta)
-	if forward != nil {
-		mux.Handle("/internal/v1/forward/", forward)
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, err := sig.Verify(r, time.Now(), self); err != nil {
 			slog.Warn("cluster: refused an internal request", "method", r.Method, "path", r.URL.Path, "remote", r.RemoteAddr, "err", err)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if forward != nil && isForward(r) { // past the mux, which would redirect an S3 key such as a//b
+			forward.ServeHTTP(w, r)
 			return
 		}
 		mux.ServeHTTP(w, r)

@@ -33,7 +33,10 @@ import (
 // blobstore.delete-temp-files task) removes session files not written for
 // blob.SessionMaxAge, so an abandoned upload goes 24 hours after its last
 // part (each part touches the sidecar); an upload must be completed within
-// 24 hours of its first part's write.
+// 24 hours of its first part's write. In replication mode tmp is each
+// node's own: the database records the node of each upload, with its
+// sidecar (repo.Store.Sessions), the other nodes forward the upload's
+// requests there (cluster.Forwarder), and ListMultipartUploads reads it.
 
 const (
 	maxParts    = 10000
@@ -102,6 +105,12 @@ func (u *upload) remove() {
 	os.Remove(u.sidecar())
 }
 
+// endUpload removes u and forgets it (repo.Store.EndSession).
+func (h *Handler) endUpload(u *upload) {
+	u.remove()
+	h.Store.EndSession(repo.SessionS3, u.id)
+}
+
 // openUpload loads the upload id of rp/key; NoSuchUpload when it is not
 // there, is another key's, or expired.
 func (h *Handler) openUpload(rp *repo.Repository, key, id string) (*upload, error) {
@@ -122,7 +131,7 @@ func (h *Handler) openUpload(rp *repo.Repository, key, id string) (*upload, erro
 		return nil, errNoSuchUpload
 	}
 	if info, err := os.Stat(u.sidecar()); err != nil || h.clock().Sub(info.ModTime()) > blob.SessionMaxAge {
-		u.remove()
+		h.endUpload(u)
 		return nil, errNoSuchUpload
 	}
 	return u, nil
@@ -153,6 +162,14 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request, p auth.Pr
 	js, _ := json.Marshal(u)
 	if err := writeNew(u.sidecar(), js); err != nil {
 		return err
+	}
+	// In replication mode the upload stays on this node, and the other
+	// nodes forward its requests here; the database lists it.
+	if reg := h.Store.Sessions; reg != nil {
+		if err := reg.Start(r.Context(), repo.SessionS3, u.id, rp.Name, string(js)); err != nil {
+			os.Remove(u.sidecar())
+			return err
+		}
 	}
 	if v := r.Header.Get("X-Amz-Checksum-Algorithm"); v != "" {
 		w.Header().Set("X-Amz-Checksum-Algorithm", v)
@@ -370,7 +387,7 @@ func (h *Handler) completeUpload(w http.ResponseWriter, r *http.Request, p auth.
 		if err != nil {
 			return nil, err
 		}
-		u.remove()
+		h.endUpload(u)
 		return struct {
 			XMLName  struct{} `xml:"http://s3.amazonaws.com/doc/2006-03-01/ CompleteMultipartUploadResult"`
 			Location string
@@ -433,7 +450,7 @@ func (h *Handler) abortUpload(w http.ResponseWriter, r *http.Request, p auth.Pri
 	if err != nil {
 		return err
 	}
-	u.remove()
+	h.endUpload(u)
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -496,18 +513,11 @@ func (h *Handler) listParts(w http.ResponseWriter, r *http.Request, p auth.Princ
 }
 
 // listUploads serves ListMultipartUploads: the bucket's uploads in
-// progress under the prefix, by key, at most 1000 (no paging).
+// progress under the prefix, by key, at most 1000 (no paging). In
+// replication mode each upload's files are on the node that started it,
+// and the database lists them all.
 func (h *Handler) listUploads(w http.ResponseWriter, r *http.Request, rp *repo.Repository) error {
-	bs, err := h.Store.BlobStore(rp.Name)
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(bs.SessionPath("x"))
 	prefix := r.URL.Query().Get("prefix")
-	entries, err := os.ReadDir(dir)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
 	type uploadXML struct {
 		Key          string
 		UploadID     string `xml:"UploadId"`
@@ -517,18 +527,39 @@ func (h *Handler) listUploads(w http.ResponseWriter, r *http.Request, rp *repo.R
 		Initiated    string
 	}
 	var list []uploadXML
-	pre := filepath.Base(bs.SessionPath("s3-"))
-	for _, e := range entries {
-		id, ok := strings.CutSuffix(strings.TrimPrefix(e.Name(), pre), ".json")
-		if !ok || !strings.HasPrefix(e.Name(), pre) || !uploadIDRE.MatchString(id) {
-			continue
-		}
+	add := func(id string, sidecar []byte) {
 		var u upload
-		if b, err := os.ReadFile(filepath.Join(dir, e.Name())); err != nil || json.Unmarshal(b, &u) != nil {
-			continue
-		}
-		if u.Repo == rp.Name && strings.HasPrefix(u.Key, prefix) {
+		if json.Unmarshal(sidecar, &u) == nil && u.Repo == rp.Name && strings.HasPrefix(u.Key, prefix) {
 			list = append(list, uploadXML{u.Key, id, owner{u.Owner, u.Owner}, owner{u.Owner, u.Owner}, "STANDARD", isoTime(u.Started)})
+		}
+	}
+	if reg := h.Store.Sessions; reg != nil {
+		sessions, err := reg.List(r.Context(), repo.SessionS3, rp.Name)
+		if err != nil {
+			return err
+		}
+		for _, s := range sessions {
+			add(s.ID, []byte(s.Info))
+		}
+	} else {
+		bs, err := h.Store.BlobStore(rp.Name)
+		if err != nil {
+			return err
+		}
+		dir := filepath.Dir(bs.SessionPath("x"))
+		entries, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		pre := filepath.Base(bs.SessionPath("s3-"))
+		for _, e := range entries {
+			id, ok := strings.CutSuffix(strings.TrimPrefix(e.Name(), pre), ".json")
+			if !ok || !strings.HasPrefix(e.Name(), pre) || !uploadIDRE.MatchString(id) {
+				continue
+			}
+			if b, err := os.ReadFile(filepath.Join(dir, e.Name())); err == nil {
+				add(id, b)
+			}
 		}
 	}
 	slices.SortFunc(list, func(a, b uploadXML) int { return strings.Compare(a.Key+"\x00"+a.Initiated, b.Key+"\x00"+b.Initiated) })

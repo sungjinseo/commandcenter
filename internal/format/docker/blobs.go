@@ -58,7 +58,7 @@ func (h *Handler) openSession(rp *repo.Repository, rt Route) (*session, error) {
 		return nil, errUploadUnknown(rt.UUID)
 	}
 	if h.now().After(s.Started.Add(blob.SessionMaxAge)) {
-		s.remove()
+		h.endSession(s)
 		return nil, errUploadUnknown(rt.UUID)
 	}
 	// The size from an open file: on NFS, open revalidates the attributes
@@ -66,7 +66,7 @@ func (h *Handler) openSession(rp *repo.Repository, rt Route) (*session, error) {
 	// stat could answer from the attribute cache.
 	f, err := os.Open(s.path)
 	if err != nil {
-		s.remove()
+		h.endSession(s)
 		return nil, errUploadUnknown(rt.UUID)
 	}
 	info, err := f.Stat()
@@ -81,6 +81,12 @@ func (h *Handler) openSession(rp *repo.Repository, rt Route) (*session, error) {
 func (s *session) remove() {
 	os.Remove(s.path)
 	os.Remove(s.path + ".json")
+}
+
+// endSession removes s and forgets it (repo.Store.EndSession).
+func (h *Handler) endSession(s *session) {
+	s.remove()
+	h.Store.EndSession(repo.SessionDocker, s.id)
 }
 
 // respond answers 202 with where the upload stands.
@@ -133,6 +139,14 @@ func (h *Handler) startUpload(w http.ResponseWriter, r *http.Request, rp *repo.R
 		return err
 	}
 	f.Close()
+	// In replication mode the session stays on this node, and the other
+	// nodes forward its requests here.
+	if reg := h.Store.Sessions; reg != nil {
+		if err := reg.Start(r.Context(), repo.SessionDocker, s.id, rp.Name, ""); err != nil {
+			s.remove()
+			return err
+		}
+	}
 	s.respond(w, rt.Name(), http.StatusAccepted)
 	return nil
 }
@@ -234,7 +248,9 @@ func uploadErr(err error) error {
 // upload serves the session routes: PATCH appends a chunk, PUT appends the
 // rest and completes, GET reports progress, DELETE cancels. The session's
 // lock is a cluster lock, so the steps of one upload are serialized
-// whichever nodes they reach (the session lives on the shared store).
+// whichever nodes they reach (the session lives on the shared store; in
+// replication mode on the node that started it, which the others forward
+// its requests to).
 func (h *Handler) upload(w http.ResponseWriter, r *http.Request, rp *repo.Repository, rt Route) error {
 	unlock, err := h.Store.Lock(r.Context(), "docker\x00upload\x00"+rt.UUID)
 	if err != nil {
@@ -250,7 +266,7 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, rp *repo.Reposi
 		s.respond(w, rt.Name(), http.StatusNoContent)
 		return nil
 	case http.MethodDelete:
-		s.remove()
+		h.endSession(s)
 		w.WriteHeader(http.StatusNoContent)
 		return nil
 	case http.MethodPatch:
@@ -285,6 +301,7 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, rp *repo.Reposi
 		}
 		os.Remove(s.path + ".json")
 		sums, err := bs.CommitFile(s.path) // removes the data file either way
+		h.Store.EndSession(repo.SessionDocker, s.id)
 		if err != nil {
 			return err
 		}
@@ -309,7 +326,7 @@ func (h *Handler) appendChunk(w http.ResponseWriter, r *http.Request, s *session
 	}
 	if limit > 0 {
 		if s.size >= limit {
-			s.remove()
+			h.endSession(s)
 			return Err(http.StatusRequestEntityTooLarge, CodeSizeInvalid, "upload is larger than the maxUploadMiB setting allows")
 		}
 		body = io.LimitReader(r.Body, limit-s.size+1)
@@ -328,7 +345,7 @@ func (h *Handler) appendChunk(w http.ResponseWriter, r *http.Request, s *session
 		return uploadErr(err)
 	}
 	if limit > 0 && s.size > limit {
-		s.remove()
+		h.endSession(s)
 		return Err(http.StatusRequestEntityTooLarge, CodeSizeInvalid, "upload is larger than the maxUploadMiB setting allows")
 	}
 	return nil

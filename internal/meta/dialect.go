@@ -419,5 +419,7 @@ CREATE TABLE IF NOT EXISTS replication_backlog(
 CREATE INDEX IF NOT EXISTS replication_backlog_queued ON replication_backlog(replica, queued_at);
 CREATE TABLE IF NOT EXISTS upload_sessions(
   kind TEXT COLLATE "C" NOT NULL, id TEXT COLLATE "C" NOT NULL, repo TEXT COLLATE "C" NOT NULL,
-  replica TEXT COLLATE "C" NOT NULL, started_at BIGINT NOT NULL, PRIMARY KEY(kind, id));
+  replica TEXT COLLATE "C" NOT NULL, started_at BIGINT NOT NULL, info TEXT COLLATE "C" NOT NULL DEFAULT '',
+  PRIMARY KEY(kind, id));
+ALTER TABLE upload_sessions ADD COLUMN IF NOT EXISTS info TEXT COLLATE "C" NOT NULL DEFAULT '';
 ` + usageSchema

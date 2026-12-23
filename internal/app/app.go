@@ -20,6 +20,7 @@ import (
 	"commandcenter/internal/auth"
 	"commandcenter/internal/blob"
 	"commandcenter/internal/cleanup"
+	"commandcenter/internal/cluster"
 	"commandcenter/internal/config"
 	"commandcenter/internal/events"
 	"commandcenter/internal/format/apt"
@@ -243,7 +244,15 @@ func New(cfg *config.Config, log *slog.Logger, opts ...Option) (*App, error) {
 	if repl != nil {
 		a.repl = repl
 		a.repair = newRepairer(a, repl)
-		a.Internal = repl.handler(a.Store)
+		// The requests of an upload session another replica holds go there,
+		// and the ones forwarded here reach the handler the client called.
+		a.Handler = repl.forwarder("public", cluster.DockerSessionOf, a.Handler)
+		apis := map[string]http.Handler{"public": a.Handler}
+		if a.S3 != nil {
+			a.S3 = repl.forwarder("s3", cluster.S3SessionOf, a.S3)
+			apis["s3"] = a.S3
+		}
+		a.Internal = repl.handler(a.Store, cluster.ForwardTarget(apis))
 		repl.start()
 	}
 	return a, nil
@@ -481,6 +490,7 @@ func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, r
 	store := &repo.Store{Blobs: blobs, DB: db, Now: time.Now}
 	if repl != nil {
 		store.Peers = repl // the file stores another node creates open replicated too
+		store.WatchSessions(sessionRegistry{repl})
 	}
 	// Every commit of content rows is journaled into its blob store, from
 	// the first write on (before anything that writes starts).

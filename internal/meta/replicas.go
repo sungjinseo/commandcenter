@@ -252,12 +252,15 @@ func (d *DB) BacklogLen(ctx context.Context) (map[string]int64, error) {
 type UploadSession struct {
 	ID, Kind, Repo, Replica string    // Kind: "docker", "s3"
 	Started                 time.Time // zero on start: the database's now
+	// Info is what the format lists the session with (S3: the upload's
+	// sidecar, for ListMultipartUploads); "" for none.
+	Info string
 }
 
 // StartUploadSession records which replica holds a new session.
 func (d *DB) StartUploadSession(ctx context.Context, s UploadSession) error {
-	_, err := d.sql.ExecContext(ctx, `INSERT INTO upload_sessions(kind, id, repo, replica, started_at)
-VALUES(?, ?, ?, ?, COALESCE(NULLIF(?::bigint, 0), `+dbNow+`))`, s.Kind, s.ID, s.Repo, s.Replica, toMs(s.Started))
+	_, err := d.sql.ExecContext(ctx, `INSERT INTO upload_sessions(kind, id, repo, replica, started_at, info)
+VALUES(?, ?, ?, ?, COALESCE(NULLIF(?::bigint, 0), `+dbNow+`), ?)`, s.Kind, s.ID, s.Repo, s.Replica, toMs(s.Started), s.Info)
 	return err
 }
 
@@ -278,7 +281,7 @@ func (d *DB) EndUploadSession(ctx context.Context, kind, id string) error {
 
 // ListUploadSessions returns repo's sessions of kind, oldest first.
 func (d *DB) ListUploadSessions(ctx context.Context, kind, repo string) ([]UploadSession, error) {
-	rows, err := d.sql.QueryContext(ctx, `SELECT id, kind, repo, replica, started_at FROM upload_sessions
+	rows, err := d.sql.QueryContext(ctx, `SELECT id, kind, repo, replica, started_at, info FROM upload_sessions
 WHERE kind = ? AND repo = ? ORDER BY started_at, id`, kind, repo)
 	if err != nil {
 		return nil, err
@@ -288,7 +291,7 @@ WHERE kind = ? AND repo = ? ORDER BY started_at, id`, kind, repo)
 	for rows.Next() {
 		var s UploadSession
 		var started int64
-		if err := rows.Scan(&s.ID, &s.Kind, &s.Repo, &s.Replica, &started); err != nil {
+		if err := rows.Scan(&s.ID, &s.Kind, &s.Repo, &s.Replica, &started, &s.Info); err != nil {
 			return nil, err
 		}
 		s.Started = fromMs(started)

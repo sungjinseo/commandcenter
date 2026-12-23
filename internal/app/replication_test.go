@@ -324,6 +324,7 @@ type replicaNode struct {
 	app      *App
 	cfg      *config.Config
 	url      string
+	s3url    string // the S3 API's, when the config has one
 	internal *httptest.Server
 	down     atomic.Bool  // the internal API answers 503 to everything
 	hang     atomic.Bool  // the internal API drops every connection unanswered
@@ -334,8 +335,14 @@ type replicaNode struct {
 // root (password pw) on a database of its own, with the secret key set.
 func replicationConfig(t *testing.T) *config.Config {
 	t.Helper()
+	return replicationConfigWith(t, "")
+}
+
+// replicationConfigWith is replicationConfig with the extra repositories.
+func replicationConfigWith(t *testing.T, extra string) *config.Config {
+	t.Helper()
 	t.Setenv(secretKeyEnv, base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)))
-	cfg := testConfig(t, "  - { name: raw-hosted, format: raw, type: hosted }\n")
+	cfg := testConfig(t, "  - { name: raw-hosted, format: raw, type: hosted }\n"+extra)
 	h, _ := bcrypt.GenerateFromPassword([]byte("pw"), bcrypt.MinCost)
 	cfg.Users = append(cfg.Users, config.User{Name: "root", PasswordHash: string(h), Roles: []string{"admin"}})
 	return cfg
@@ -376,8 +383,16 @@ func startReplica(t *testing.T, base *config.Config, dataDir string) (*replicaNo
 	h = a.Internal
 	its.Start()
 	ts := httptest.NewServer(a.Handler)
+	var s3ts *httptest.Server
+	if a.S3 != nil {
+		s3ts = httptest.NewServer(a.S3)
+		n.s3url = s3ts.URL
+	}
 	t.Cleanup(func() {
 		ts.Close()
+		if s3ts != nil {
+			s3ts.Close()
+		}
 		its.Close()
 		a.Close()
 	})
@@ -389,7 +404,12 @@ func startReplica(t *testing.T, base *config.Config, dataDir string) (*replicaNo
 // of its own, and makes their replicas active (Task 8 does that by itself).
 func threeReplicas(t *testing.T) []*replicaNode {
 	t.Helper()
-	base := replicationConfig(t)
+	return threeReplicasOf(t, replicationConfig(t))
+}
+
+// threeReplicasOf is threeReplicas on base's database and repositories.
+func threeReplicasOf(t *testing.T, base *config.Config) []*replicaNode {
+	t.Helper()
 	var nodes []*replicaNode
 	for range 3 {
 		n, err := startReplica(t, base, t.TempDir())
@@ -577,8 +597,8 @@ func TestReplicationOffUnchanged(t *testing.T) {
 	defer a.Close()
 	ts := httptest.NewServer(a.Handler)
 	defer ts.Close()
-	if a.Internal != nil || a.repl != nil {
-		t.Fatal("an internal API without replication")
+	if a.Internal != nil || a.repl != nil || a.Store.Sessions != nil {
+		t.Fatal("an internal API or upload session registry without replication")
 	}
 	for _, name := range a.Store.StoreNames() {
 		if a.Store.StoreByName(name).Replicated() {

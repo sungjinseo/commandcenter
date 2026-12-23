@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -158,6 +159,22 @@ func TestSweepTmpRemovesOnlyStaleTempFiles(t *testing.T) {
 	put("up-later", 2*time.Hour)
 	if n, err := s.SweepTmp(); n != 1 || err != nil {
 		t.Fatalf("SweepTmp = %d, %v; want 1, nil", n, err)
+	}
+
+	// The sessions it removes are told by their sidecar's name.
+	var swept []string
+	s.OnSessionSwept(func(name string) { swept = append(swept, name) })
+	put("ses-abc", 25*time.Hour)
+	put("ses-abc.json", 25*time.Hour)
+	put("ses-s3-def.json", 25*time.Hour)
+	put("ses-s3-def-00001-0123", 25*time.Hour)
+	put("ses-live.json", time.Hour)
+	if n, err := s.SweepTmp(); n != 4 || err != nil {
+		t.Fatalf("SweepTmp of sessions = %d, %v; want 4, nil", n, err)
+	}
+	slices.Sort(swept)
+	if !slices.Equal(swept, []string{"abc", "s3-def"}) {
+		t.Fatalf("swept sessions %q", swept)
 	}
 }
 

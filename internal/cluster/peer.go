@@ -61,6 +61,10 @@ func NewClient(self string, sig *Signer, tlsCfg *tls.Config) *Client {
 	return &Client{self: self, sig: sig, hc: &http.Client{Transport: tr}}
 }
 
+// HTTP is the client's transport without a time limit, for Forwarder: a
+// forwarded request lasts as long as its client's.
+func (c *Client) HTTP() *http.Client { return &http.Client{Transport: c.hc.Transport} }
+
 func storeURL(p Peer, store string) string {
 	return strings.TrimRight(p.URL, "/") + "/internal/v1/stores/" + url.PathEscape(store)
 }

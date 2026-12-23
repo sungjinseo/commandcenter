@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -43,6 +44,9 @@ type Store struct {
 	// replica: s is the local copy of a replicated store (LocalOnly), whose
 	// RemoveIfOlder keeps a copy refreshed at or after the cutoff.
 	replica bool
+	// swept, when set (OnSessionSwept), is told about each upload session
+	// SweepTmp removes.
+	swept atomic.Pointer[func(name string)]
 }
 
 // backend holds committed blobs. put stores the closed, synced temp file tmp
@@ -259,11 +263,30 @@ func (s *Store) SweepTmpOlderThan(age time.Duration) (int, error) {
 		}
 		if err := os.Remove(filepath.Join(dir, e.Name())); err == nil {
 			n++
+			if name, ok := sessionName(e.Name()); ok {
+				if fn := s.swept.Load(); fn != nil {
+					(*fn)(name)
+				}
+			}
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, err)
 		}
 	}
 	return n, errors.Join(errs...)
+}
+
+// OnSessionSwept has SweepTmp call fn with the name of each upload session
+// whose sidecar (SessionPath(name + ".json")) it removed. A sweep that ran
+// before (the one at open) told no one.
+func (s *Store) OnSessionSwept(fn func(name string)) { s.swept.Store(&fn) }
+
+// sessionName is the session a tmp file is the sidecar of.
+func sessionName(file string) (string, bool) {
+	name, ok := strings.CutPrefix(file, sessionPrefix)
+	if !ok {
+		return "", false
+	}
+	return strings.CutSuffix(name, ".json")
 }
 
 // SessionPath is the file an upload session id (hex, the caller's to

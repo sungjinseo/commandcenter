@@ -249,9 +249,53 @@ func (r *replication) listen(addr string) (net.Listener, error) {
 	return ln, nil
 }
 
-// handler is the internal API over the live stores of store.
-func (r *replication) handler(store *repo.Store) http.Handler {
-	return cluster.NewServer(r.self, r.sig, localStores{store}, nil)
+// handler is the internal API over the live stores of store; forward
+// serves the requests other nodes forward here (cluster.ForwardTarget).
+func (r *replication) handler(store *repo.Store, forward http.Handler) http.Handler {
+	return cluster.NewServer(r.self, r.sig, localStores{store}, forward)
+}
+
+// forwarder wraps h, the handler of api ("public" or "s3"), so that the
+// requests of an upload session another replica holds go there.
+func (r *replication) forwarder(api string, sessionOf func(*http.Request) (string, string, bool), h http.Handler) http.Handler {
+	return cluster.Forwarder(api, r.self, sessionOf, r.sessionOwner, r.sig, r.client.HTTP(), h)
+}
+
+// sessionOwner is the replica that holds a session, when it is another
+// one that is alive: a decommissioned replica, or one whose node is gone,
+// took the session with it, and this node answers that it is unknown.
+func (r *replication) sessionOwner(ctx context.Context, kind, id string) (cluster.Peer, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	owner, err := r.db.UploadSessionOwner(ctx, kind, id)
+	if errors.Is(err, meta.ErrNotFound) || err == nil && owner == r.self {
+		return cluster.Peer{}, false, nil
+	}
+	if err != nil {
+		return cluster.Peer{}, false, err
+	}
+	for _, x := range r.list() {
+		if x.ID == owner {
+			return cluster.Peer{ID: x.ID, URL: x.AdvertiseURL}, x.State != meta.ReplicaDecommissioned && x.Alive, nil
+		}
+	}
+	return cluster.Peer{}, false, nil // removed
+}
+
+// sessionRegistry records this replica's upload sessions in the database
+// (repo.SessionRegistry).
+type sessionRegistry struct{ r *replication }
+
+func (s sessionRegistry) Start(ctx context.Context, kind, id, repo, info string) error {
+	return s.r.db.StartUploadSession(ctx, meta.UploadSession{Kind: kind, ID: id, Repo: repo, Replica: s.r.self, Info: info})
+}
+
+func (s sessionRegistry) End(ctx context.Context, kind, id string) error {
+	return s.r.db.EndUploadSession(ctx, kind, id)
+}
+
+func (s sessionRegistry) List(ctx context.Context, kind, repo string) ([]meta.UploadSession, error) {
+	return s.r.db.ListUploadSessions(ctx, kind, repo)
 }
 
 // localStores gives the internal API the local copy of a live file store.
