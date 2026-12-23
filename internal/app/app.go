@@ -1383,15 +1383,12 @@ func (a *App) GCStore(ctx context.Context, storeName string, minAge time.Duratio
 	if g := a.Store.GroupOf(storeName); g != "" {
 		return 0, 0, fmt.Errorf("blob store %q is a member of the group %q: compact the group", storeName, g)
 	}
-	// Read now, not cached: another node may have just turned it on.
-	if rm, err := a.DB.LoadRecoveryMode(ctx); err != nil {
-		return 0, 0, err
-	} else if rm.Enabled {
-		return 0, 0, errRecoveryGC
-	}
-	keep, err := a.reconcileKeep(ctx, bs, minAge)
+	inUse, skip, err := a.gcInUse(ctx, storeName, minAge)
 	if err != nil {
 		return 0, 0, err
+	}
+	if skip {
+		return 0, 0, errRecoveryGC
 	}
 	defer a.pruneJournal(ctx, storeName, bs)
 	// The walk below sees only blobs; temp files a killed process left are swept here.
@@ -1399,20 +1396,6 @@ func (a *App) GCStore(ctx context.Context, storeName string, minAge time.Duratio
 		a.log.Warn("could not sweep stale temp files", "blobStore", storeName, "removed", n, "err", logsafe.Err(err))
 	} else if n > 0 {
 		a.log.Info("removed stale temp files", "blobStore", storeName, "removed", n)
-	}
-	inUse := func(sha string) (bool, error) { return a.DB.BlobInUse(ctx, sha) }
-	if storeName != repo.DefaultStore {
-		repos := a.gcScope(storeName)
-		inUse = func(sha string) (bool, error) { return a.DB.BlobInUseInRepos(ctx, sha, repos) }
-	}
-	if len(keep) > 0 { // what a reconcile plan may add
-		inDB := inUse
-		inUse = func(sha string) (bool, error) {
-			if keep[sha] {
-				return true, nil
-			}
-			return inDB(sha)
-		}
 	}
 	cutoff := time.Now().Add(-minAge)
 	cfg, isGroup := bs.Group()
@@ -1435,6 +1418,45 @@ func (a *App) GCStore(ctx context.Context, storeName string, minAge time.Duratio
 		}
 	}
 	return removed, freed, errors.Join(errs...)
+}
+
+// gcInUse decides what compaction of the store (a top-level store or a
+// group, not a member) keeps: inUse reports whether a blob is referenced
+// in the store's scope (gcScope; the default store keeps every blob any
+// asset references) or kept by the reconcile journal and pending reconcile
+// plans (reconcileKeep, over minAge plus gcJournalWindow). skip is true when
+// nothing may be deleted at all (recovery mode). Every path that deletes
+// blobs no asset references decides with it.
+func (a *App) gcInUse(ctx context.Context, storeName string, minAge time.Duration) (inUse func(sha string) (bool, error), skip bool, err error) {
+	bs := a.Store.StoreByName(storeName)
+	if bs == nil {
+		return nil, false, fmt.Errorf("unknown blob store %q", storeName)
+	}
+	// Read now, not cached: another node may have just turned it on.
+	if rm, err := a.DB.LoadRecoveryMode(ctx); err != nil {
+		return nil, false, err
+	} else if rm.Enabled {
+		return nil, true, nil
+	}
+	keep, err := a.reconcileKeep(ctx, bs, minAge)
+	if err != nil {
+		return nil, false, err
+	}
+	inUse = func(sha string) (bool, error) { return a.DB.BlobInUse(ctx, sha) }
+	if storeName != repo.DefaultStore {
+		repos := a.gcScope(storeName)
+		inUse = func(sha string) (bool, error) { return a.DB.BlobInUseInRepos(ctx, sha, repos) }
+	}
+	if len(keep) > 0 { // what a reconcile plan may add
+		inDB := inUse
+		inUse = func(sha string) (bool, error) {
+			if keep[sha] {
+				return true, nil
+			}
+			return inDB(sha)
+		}
+	}
+	return inUse, false, nil
 }
 
 // gcWalk removes the blobs of bs that are older than cutoff and not inUse.
