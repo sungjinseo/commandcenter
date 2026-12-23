@@ -998,6 +998,30 @@ func warnUnknownRoleRepos(log *slog.Logger, a *auth.Snapshot, s *repo.Snapshot) 
 	}
 }
 
+// recoveryAtStart turns recovery mode on (recovery.atStart), unless it is
+// on already: every node of a cluster does at start, so it is idempotent.
+// It never turns recovery mode off.
+func (a *App) recoveryAtStart(ctx context.Context) error {
+	rm, err := a.DB.LoadRecoveryMode(ctx)
+	if err != nil {
+		return fmt.Errorf("recovery.atStart: reading the recovery mode: %w", err)
+	}
+	if rm.Enabled {
+		a.log.Info("recovery mode is on (recovery.atStart)")
+		return nil
+	}
+	rm = meta.RecoveryMode{Enabled: true, Since: time.Now().UTC().Truncate(time.Second), By: events.System,
+		Message: "turned on at start (recovery.atStart)"}
+	if err := a.DB.SetRecoveryMode(ctx, rm); err != nil {
+		return fmt.Errorf("recovery.atStart: turning recovery mode on: %w", err)
+	}
+	if a.Tasks != nil && a.Tasks.Events != nil {
+		repo.EmitContext(ctx, a.Tasks.Events, "settings.update", events.System, "", "recoveryMode", "on")
+	}
+	a.log.Warn("recovery mode turned on at start", "by", "recovery.atStart")
+	return nil
+}
+
 // shutdownTimeout bounds how long Serve drains requests once ctx is cancelled.
 // docker-compose.yml's stop_grace_period must be longer, or Docker kills the
 // process mid-drain (TestComposeStopGracePeriod).
@@ -1023,6 +1047,13 @@ func (a *App) Serve(ctx context.Context) error {
 		a.member = m
 	}
 	defer a.member.Leave(context.Background())
+	if a.Config.Recovery.AtStart {
+		// Before the scheduler and the repair: a restored database's compact
+		// is due at the first tick.
+		if err := a.recoveryAtStart(ctx); err != nil {
+			return err
+		}
+	}
 	if a.repl != nil {
 		if err := a.repl.register(ctx); err != nil { // New did not join
 			return err

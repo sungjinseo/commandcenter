@@ -793,3 +793,27 @@ func TestClusterEnv(t *testing.T) {
 		t.Fatalf("unset: %+v %v", c, err)
 	}
 }
+
+// recovery.atStart, and RecoveryAtStartEnv over it, as for the cluster
+// variables: false unless set, and the variable wins either way.
+func TestRecoveryAtStart(t *testing.T) {
+	t.Setenv(RecoveryAtStartEnv, "")
+	if c, err := Parse([]byte("{}\n")); err != nil || c.Recovery.AtStart {
+		t.Fatalf("default: %+v %v", c.Recovery, err)
+	}
+	if c, err := Parse([]byte("recovery: {atStart: true}\n")); err != nil || !c.Recovery.AtStart {
+		t.Fatalf("file: %+v %v", c.Recovery, err)
+	}
+	t.Setenv(RecoveryAtStartEnv, "true")
+	if c, err := Parse([]byte("{}\n")); err != nil || !c.Recovery.AtStart {
+		t.Fatalf("env true: %+v %v", c.Recovery, err)
+	}
+	t.Setenv(RecoveryAtStartEnv, "false")
+	if c, err := Parse([]byte("recovery: {atStart: true}\n")); err != nil || c.Recovery.AtStart {
+		t.Fatalf("env false over the file: %+v %v", c.Recovery, err)
+	}
+	t.Setenv(RecoveryAtStartEnv, "maybe")
+	if _, err := Parse([]byte("{}\n")); err == nil || !strings.Contains(err.Error(), RecoveryAtStartEnv) {
+		t.Fatalf("bad bool: %v", err)
+	}
+}

@@ -155,6 +155,9 @@ type Config struct {
 	// a dataDir of their own; off unless Cluster.Replication.
 	Cluster Cluster `yaml:"cluster"`
 
+	// Recovery is how the server starts after a database restore.
+	Recovery Recovery `yaml:"recovery"`
+
 	// Present names the top-level keys the file sets, so the app can warn
 	// about keys that the database has superseded.
 	Present map[string]bool `yaml:"-"`
@@ -197,6 +200,20 @@ const (
 	ClusterReplicationEnv = "COMMANDCENTER_CLUSTER_REPLICATION"
 	ClusterListenEnv      = "COMMANDCENTER_CLUSTER_LISTEN"
 )
+
+// RecoveryAtStartEnv (a bool) overrides recovery.atStart when set, so that
+// an operator can start the nodes on a restored database without editing
+// their config file.
+const RecoveryAtStartEnv = "COMMANDCENTER_RECOVERY_AT_START"
+
+// Recovery is how the server starts after a database restore.
+type Recovery struct {
+	// AtStart turns recovery mode on in the database at start, before the
+	// scheduled tasks and the blob repair run, so that neither removes the
+	// blobs a restored database does not reference. It never turns
+	// recovery mode off; remove it once the restore is reconciled.
+	AtStart bool `yaml:"atStart"`
+}
 
 // Cluster is blob replication between nodes. With Replication false the
 // other keys are ignored.
@@ -570,8 +587,8 @@ func decodeRepositories(n *yaml.Node, out *[]Repository) error {
 	return nil
 }
 
-// applyClusterEnv applies ClusterReplicationEnv and ClusterListenEnv; the
-// advertise URL is applyDefaults'.
+// applyClusterEnv applies ClusterReplicationEnv, ClusterListenEnv and
+// RecoveryAtStartEnv; the advertise URL is applyDefaults'.
 func (c *Config) applyClusterEnv() error {
 	if v := os.Getenv(ClusterReplicationEnv); v != "" {
 		on, err := strconv.ParseBool(v)
@@ -582,6 +599,13 @@ func (c *Config) applyClusterEnv() error {
 	}
 	if v := os.Getenv(ClusterListenEnv); v != "" {
 		c.Cluster.Listen = v
+	}
+	if v := os.Getenv(RecoveryAtStartEnv); v != "" {
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("%s must be true or false", RecoveryAtStartEnv)
+		}
+		c.Recovery.AtStart = on
 	}
 	return nil
 }
