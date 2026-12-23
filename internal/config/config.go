@@ -694,6 +694,9 @@ func (c *Config) validate() error {
 	}
 	if c.Cluster.Replication {
 		errs = append(errs, c.Cluster.validate())
+		if c.Cluster.Listen == c.Listen || c.Cluster.Listen == c.S3.Listen {
+			add("cluster.listen must differ from listen and s3.listen")
+		}
 	}
 	// baseURL and maxUploadMiB are import-only (plan 12): a problem is
 	// reported in SettingsErr and only matters before the first import.
@@ -724,14 +727,15 @@ func (c *Config) validate() error {
 	return errors.Join(errs...)
 }
 
-// validate checks a section with replication on. The error does not repeat
-// the advertiseURL: it may hold a password.
+// validate checks a section with replication on. advertiseURL follows the
+// rules of baseURL (peers' URLs are built by appending paths to it) and names
+// a host. The error does not repeat it: it may hold a password.
 func (c Cluster) validate() error {
 	var errs []error
 	if c.AdvertiseURL == "" {
 		errs = append(errs, errors.New("cluster.advertiseURL is required with cluster.replication"))
-	} else if u, err := url.Parse(c.AdvertiseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		errs = append(errs, errors.New("cluster.advertiseURL must be an absolute http(s) URL"))
+	} else if u, err := url.Parse(c.AdvertiseURL); err != nil || u.Hostname() == "" || ValidateBaseURL(c.AdvertiseURL) != nil {
+		errs = append(errs, errors.New("cluster.advertiseURL must be an absolute http(s) URL with a host name, without user info, query or fragment"))
 	}
 	if (c.TLS.CertFile == "") != (c.TLS.KeyFile == "") {
 		errs = append(errs, errors.New("cluster.tls.certFile and cluster.tls.keyFile must be set together"))

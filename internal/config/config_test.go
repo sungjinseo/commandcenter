@@ -681,6 +681,9 @@ func TestClusterConfig(t *testing.T) {
 		t.Fatalf("defaults = %+v", c.Cluster)
 	}
 	// With replication off the other keys are not checked.
+	if _, err := Parse([]byte("cluster: {listen: \":8081\"}\n")); err != nil {
+		t.Fatalf("off, same port: %v", err)
+	}
 	if _, err := Parse([]byte("cluster: {advertiseURL: nope, repairRateMiB: -1, tls: {certFile: c.pem}}\n")); err != nil {
 		t.Fatalf("off: %v", err)
 	}
@@ -712,14 +715,25 @@ cluster:
 		"path only":    {on + "  advertiseURL: /cc\n", "cluster.advertiseURL must be"},
 		"other scheme": {on + "  advertiseURL: ftp://cc-1\n", "cluster.advertiseURL must be"},
 		"no host":      {on + "  advertiseURL: \"http://\"\n", "cluster.advertiseURL must be"},
+		"no hostname":  {on + "  advertiseURL: http://:8082\n", "cluster.advertiseURL must be"},
+		"user info":    {on + "  advertiseURL: http://u:hunter2@cc-1:8082\n", "cluster.advertiseURL must be"},
+		"query":        {on + "  advertiseURL: http://cc-1:8082?a=1\n", "cluster.advertiseURL must be"},
+		"empty query":  {on + "  advertiseURL: http://cc-1:8082?\n", "cluster.advertiseURL must be"},
+		"fragment":     {on + "  advertiseURL: \"http://cc-1:8082#x\"\n", "cluster.advertiseURL must be"},
+		"on listen":    {ok + "  listen: \":8081\"\n", "cluster.listen must differ from listen and s3.listen"},
+		"set listen":   {ok + "listen: \":8082\"\n", "cluster.listen must differ from listen and s3.listen"},
+		"on s3.listen": {ok + "s3: {listen: \":8082\"}\n", "cluster.listen must differ from listen and s3.listen"},
 		"cert only":    {ok + "  tls: {certFile: c.pem}\n", "cluster.tls.certFile and cluster.tls.keyFile"},
 		"key only":     {ok + "  tls: {keyFile: k.pem}\n", "cluster.tls.certFile and cluster.tls.keyFile"},
 		"repair off":   {ok + "  repairEvery: 0s\n", "cluster.repairEvery"},
 		"repair never": {ok + "  repairEvery: \"-1\"\n", "cluster.repairEvery"},
 		"rate":         {ok + "  repairRateMiB: -1\n", "cluster.repairRateMiB"},
 	} {
-		if _, err := Parse([]byte(bad.yaml)); err == nil || !strings.Contains(err.Error(), bad.want) {
+		_, err := Parse([]byte(bad.yaml))
+		if err == nil || !strings.Contains(err.Error(), bad.want) {
 			t.Errorf("%s: %v, want %q", name, err, bad.want)
+		} else if strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), "cc-1") {
+			t.Errorf("%s: error repeats the URL: %v", name, err)
 		}
 	}
 
@@ -729,6 +743,10 @@ cluster:
 		if c, err := Parse([]byte(y)); err != nil || c.Cluster.AdvertiseURL != "http://pod-0.cc:8082" {
 			t.Fatalf("env: %+v %v", c, err)
 		}
+	}
+	t.Setenv(ClusterAdvertiseURLEnv, "http://pod-0.cc:8082/")
+	if c, err := Parse([]byte(on)); err != nil || c.Cluster.AdvertiseURL != "http://pod-0.cc:8082" {
+		t.Fatalf("env trailing slash: %+v %v", c, err)
 	}
 	t.Setenv(ClusterAdvertiseURLEnv, "pod-0:8082")
 	if _, err := Parse([]byte(ok)); err == nil || !strings.Contains(err.Error(), "cluster.advertiseURL must be") {
