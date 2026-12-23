@@ -2693,7 +2693,7 @@ s3:
 
 ### 클라이언트 설정 예
 
-다음 예에서 서버는 `http://cc.example:9000`, 버킷은 `s3-data`입니다. 검증한 클라이언트는 aws-cli 2.41, boto3 1.44, s3cmd 2.4, rclone 1.76, restic 0.19, Terraform 1.17입니다(`test/smoke/s3-smoke.sh`). mc(MinIO Client)는 MinIO 프로젝트가 보관 처리되어 검증하지 못했습니다.
+다음 예에서 서버는 `http://cc.example:9000`, 버킷은 `s3-data`입니다. 검증한 클라이언트는 aws-cli 2.41, boto3 1.44, s3cmd 2.4, rclone 1.76, restic 0.19, Terraform 1.17입니다(`test/smoke/s3-smoke.sh`). 백업 도구는 barman-cloud 3.20(CloudNativePG의 백업. 베이스 백업, WAL 보관, 복원, 백업 삭제)과 Velero 1.19(`velero-plugin-for-aws` 1.14. 백업, 복원, 백업 삭제. 볼륨 스냅샷과 파일 시스템 백업은 확인하지 않았습니다)를 확인했습니다(`test/smoke/s3-backup-tools.sh`). mc(MinIO Client)는 MinIO 프로젝트가 보관 처리되어 검증하지 못했습니다.
 
 aws cli:
 
@@ -2740,6 +2740,22 @@ restic:
 export AWS_ACCESS_KEY_ID=<액세스 키 ID> AWS_SECRET_ACCESS_KEY=<비밀 키>
 restic -r s3:http://cc.example:9000/s3-data/restic init
 ```
+
+Velero(`velero-plugin-for-aws`). `s3Url`은 클러스터의 파드가 접속할 수 있는 주소여야 하고, `velero backup logs` 등이 쓰는 미리 서명된 URL 때문에 `velero`를 실행하는 곳에서도 접속할 수 있어야 합니다:
+
+```sh
+velero install --provider aws --plugins velero/velero-plugin-for-aws:v1.14.5 \
+  --bucket s3-data --prefix velero --secret-file ./credentials --use-volume-snapshots=false \
+  --backup-location-config region=us-east-1,s3ForcePathStyle=true,s3Url=http://cc.example:9000
+```
+
+barman-cloud(CloudNativePG는 `endpointURL`과 `destinationPath: s3://s3-data/barman`):
+
+```sh
+barman-cloud-backup --cloud-provider aws-s3 --endpoint-url http://cc.example:9000 s3://s3-data/barman <서버 이름>
+```
+
+덮어쓰고 지우는 도구이므로 버킷의 writePolicy는 `allow`, 키 사용자에게는 편집·삭제 권한이 필요합니다.
 
 Terraform S3 backend(상태 잠금은 `use_lockfile`):
 
@@ -3256,6 +3272,7 @@ test/smoke/terraform-smoke.sh # terraform, tofu
 test/smoke/import-config-smoke.sh # import-nexus -config: 두 서버의 설정이 같아지는지
 test/smoke/import-content-smoke.sh # import-nexus: 포맷마다 두 서버 사이에 복사한 뒤 실제 클라이언트로 설치
 test/smoke/s3-smoke.sh        # S3 호환 API: aws cli, boto3, s3cmd, rclone, restic, Terraform S3 backend
+test/smoke/s3-backup-tools.sh # S3 호환 API: barman-cloud(PostgreSQL), Velero(k3s, --privileged)
 test/smoke/purge-smoke.sh     # repository.purge-unused: npm, pip, go, 공개 레지스트리
 test/compat/jenkins.sh        # 실제 도구: Jenkins, Gradle, sbt, nexus3-cli
 test/compat/gradle.sh
