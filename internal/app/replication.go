@@ -253,8 +253,10 @@ func (r *replication) expireSessions(ctx context.Context) error {
 }
 
 // touch renews the replica's row; a row a restored database lacks is
-// registered again. While another node holds the replica, this one is
-// lost: it stops counting itself and reporting a quorum.
+// registered again, and so is one another node holds, which RegisterReplica
+// takes back only once that node is no longer alive. While another live
+// node holds the replica, this one is lost: it stops counting itself and
+// reporting a quorum.
 func (r *replication) touch(ctx context.Context) error {
 	r.regMu.Lock()
 	registered := r.registered
@@ -263,8 +265,10 @@ func (r *replication) touch(ctx context.Context) error {
 		return nil
 	}
 	err := r.db.TouchReplica(ctx, r.self, r.node, r.diskFree())
-	if errors.Is(err, meta.ErrNotFound) {
-		_, err = r.db.RegisterReplica(ctx, r.self, r.advertise, r.node)
+	if errors.Is(err, meta.ErrNotFound) || errors.Is(err, meta.ErrReplicaInUse) {
+		if _, rerr := r.db.RegisterReplica(ctx, r.self, r.advertise, r.node); rerr == nil || errors.Is(err, meta.ErrNotFound) {
+			err = rerr
+		}
 	}
 	switch {
 	case errors.Is(err, meta.ErrReplicaInUse):

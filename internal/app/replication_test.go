@@ -640,8 +640,9 @@ func TestReplicationServeReleasesReplica(t *testing.T) {
 	}
 }
 
-// A node whose replica another node took over stops counting itself and is
-// not writable, until it holds the replica again.
+// A node whose replica another live node took over stops counting itself
+// and is not writable while that node lives; once it is gone, the node
+// takes its replica back.
 func TestReplicationTakeoverStopsSelf(t *testing.T) {
 	nodes := threeReplicas(t)
 	a := nodes[0]
@@ -651,19 +652,26 @@ func TestReplicationTakeoverStopsSelf(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	setOwner := func(node string) {
+	exec := func(q string, args ...any) {
 		t.Helper()
-		if _, err := db.ExecContext(ctx, `UPDATE replicas SET node_id = $1 WHERE id = $2`, node, a.app.repl.self); err != nil {
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
+	const intruder = "intruder-0000"
+	// The intruder is a live node: a copy of a's row.
+	exec(`INSERT INTO nodes(id, hostname, version, schema, started_at, heartbeat_at)
+SELECT $1, hostname, version, schema, started_at, heartbeat_at FROM nodes WHERE id = $2`, intruder, a.app.repl.node)
+	t.Cleanup(func() { db.ExecContext(context.Background(), `DELETE FROM nodes WHERE id = $1`, intruder) })
 	writable := a.url + "/service/rest/v1/status/writable"
 	if !a.app.repl.SelfActive() || !a.app.repl.HasQuorum() || getStatus(t, writable) != http.StatusOK {
 		t.Fatal("not active and writable before the takeover")
 	}
-	setOwner("intruder-0000")
-	if err := a.app.repl.touch(ctx); !errors.Is(err, meta.ErrReplicaInUse) {
-		t.Fatalf("touch after the takeover: %v, want %v", err, meta.ErrReplicaInUse)
+	exec(`UPDATE replicas SET node_id = $1 WHERE id = $2`, intruder, a.app.repl.self)
+	for range 2 { // the holder lives: no taking it back
+		if err := a.app.repl.touch(ctx); !errors.Is(err, meta.ErrReplicaInUse) {
+			t.Fatalf("touch after the takeover: %v, want %v", err, meta.ErrReplicaInUse)
+		}
 	}
 	refreshReplicas(t, a)
 	if a.app.repl.SelfActive() || a.app.repl.HasQuorum() {
@@ -672,12 +680,16 @@ func TestReplicationTakeoverStopsSelf(t *testing.T) {
 	if st := getStatus(t, writable); st != http.StatusServiceUnavailable {
 		t.Fatalf("writable after the takeover: %d, want 503", st)
 	}
-	setOwner(a.app.repl.node)
+	exec(`DELETE FROM nodes WHERE id = $1`, intruder) // the holder is gone
 	if err := a.app.repl.touch(ctx); err != nil {
-		t.Fatal(err)
+		t.Fatalf("touch once the holder is gone: %v", err)
 	}
+	refreshReplicas(t, a)
 	if !a.app.repl.SelfActive() || !a.app.repl.HasQuorum() || getStatus(t, writable) != http.StatusOK {
 		t.Fatal("not active and writable once the replica is back")
+	}
+	if st := replicaState(t, a); st != meta.ReplicaActive {
+		t.Fatalf("the replica is %s after it was taken back, want active", st)
 	}
 }
 
