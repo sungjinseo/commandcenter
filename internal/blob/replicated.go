@@ -29,6 +29,9 @@ type PeerRef struct{ ID, URL string }
 type Peers interface {
 	// Self is this replica, for queueing its own copy for repair.
 	Self() PeerRef
+	// SelfActive reports whether this replica is active: a joining one
+	// stores writes but does not count toward their quorum.
+	SelfActive() bool
 	// Targets are the replicas a write goes to: the active and joining ones
 	// but self. activeCount is the number of active replicas, self included.
 	Targets() (active, joining []PeerRef, activeCount int)
@@ -126,7 +129,7 @@ func (r *replicated) removeIfOlder(sha string, cutoff time.Time) error {
 }
 
 // fanOut runs send for every write target in the background and returns once
-// the active replicas that stored the write, self when selfOK, make the
+// the active replicas that stored the write, self when selfOK and active, make the
 // quorum (missing: the targets not known to have it, and self when not
 // selfOK), or once they no longer can (ErrNoQuorum, the uploads cancelled).
 // Uploads still running on return go on until they end or close; then done
@@ -167,7 +170,7 @@ func (r *replicated) fanOut(selfOK bool, send func(ctx context.Context, p PeerRe
 	stored := make([]bool, len(targets))
 	finished := 0
 	count, pending := 0, len(active)
-	if selfOK {
+	if selfOK && r.peers.SelfActive() {
 		count = 1
 	}
 	var errs []error
@@ -333,14 +336,17 @@ func (r *replicated) open(sha string) (File, error) {
 // the peer for a byte range. A stream from the start is hashed as it goes and
 // copied to a temp file, which becomes the local copy once the whole blob
 // matched its sha256 (read repair); a mismatch fails the read. A blob not
-// repaired by Close is queued for the repair to fill. Not for concurrent use
-// but ReadAt.
+// repaired by Close is queued for the repair to fill. Its methods may be
+// called concurrently (ReadAt alongside Read).
 type peerFile struct {
-	r     *replicated
-	sha   string
-	cands []PeerRef // the peers to fall back to
-	peer  PeerRef   // the peer read from
-	size  int64
+	r   *replicated
+	sha string
+
+	mu    sync.Mutex // guards everything below
+	cands []PeerRef  // the peers to fall back to
+	peer  PeerRef    // the peer read from
+	size  int64      // fixed once the first peer gave it: Seek has exposed it
+	sized bool
 
 	pos     int64
 	body    io.ReadCloser // the current stream, nil when none
@@ -368,11 +374,17 @@ func (f *peerFile) next() error {
 			body.Close()
 			err = fmt.Errorf("replica %s sent no length", p.ID)
 		}
+		if err == nil && f.sized && n != f.size {
+			// The caller may already rely on the size first served (a
+			// Content-Length sent): a copy of another size cannot replace it.
+			body.Close()
+			err = fmt.Errorf("replica %s has %d bytes of blob %s, not the %d already served", p.ID, n, f.sha, f.size)
+		}
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		f.peer, f.size, f.pos = p, n, 0
+		f.peer, f.size, f.sized, f.pos = p, n, true, 0
 		f.startBody(body, 0)
 		return nil
 	}
@@ -410,6 +422,8 @@ func (f *peerFile) dropSpool() {
 }
 
 func (f *peerFile) Read(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.closed {
 		return 0, os.ErrClosed
 	}
@@ -524,6 +538,8 @@ func (f *peerFile) finish() error {
 }
 
 func (f *peerFile) Seek(offset int64, whence int) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	switch whence {
 	case io.SeekStart:
 	case io.SeekCurrent:
@@ -545,18 +561,24 @@ func (f *peerFile) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, errors.New("readat: negative offset")
 	}
-	if off >= f.size {
+	f.mu.Lock()
+	peer, size, closed := f.peer, f.size, f.closed
+	f.mu.Unlock()
+	if closed {
+		return 0, os.ErrClosed
+	}
+	if off >= size {
 		return 0, io.EOF
 	}
-	end := min(off+int64(len(p)), f.size)
+	end := min(off+int64(len(p)), size)
 	rng := fmt.Sprintf("bytes=%d-%d", off, end-1)
-	body, n, err := f.r.peers.Get(f.r.ctx, f.peer, f.r.name, f.sha, rng)
+	body, n, err := f.r.peers.Get(f.r.ctx, peer, f.r.name, f.sha, rng)
 	if err != nil {
 		return 0, err
 	}
 	defer body.Close()
 	if n != end-off {
-		return 0, fmt.Errorf("replica %s sent %d bytes for range %s", f.peer.ID, n, rng)
+		return 0, fmt.Errorf("replica %s sent %d bytes for range %s", peer.ID, n, rng)
 	}
 	m, err := io.ReadFull(body, p[:end-off])
 	if err == nil && end-off < int64(len(p)) {
@@ -566,6 +588,8 @@ func (f *peerFile) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (f *peerFile) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.closed {
 		return nil
 	}

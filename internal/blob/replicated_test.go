@@ -24,6 +24,7 @@ type fakePeers struct {
 	active      []blob.PeerRef
 	joining     []blob.PeerRef
 	activeCount int
+	selfJoining bool
 	blobs       map[string]map[string]*fakeBlob // peer ID -> sha -> copy
 	meta        map[string]map[string][]byte    // peer ID -> key -> data
 	putErr      map[string]error                // peer ID -> what Put fails with
@@ -70,6 +71,12 @@ func newFakePeers(active []string, joining ...string) *fakePeers {
 }
 
 func (f *fakePeers) Self() blob.PeerRef { return self }
+
+func (f *fakePeers) SelfActive() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.selfJoining
+}
 
 func (f *fakePeers) Targets() ([]blob.PeerRef, []blob.PeerRef, int) {
 	f.mu.Lock()
@@ -309,6 +316,25 @@ func TestReplicatedPutSingleActive(t *testing.T) {
 	_, err := s.Write(strings.NewReader("alone"))
 	if !errors.Is(err, blob.ErrNoQuorum) {
 		t.Fatalf("Write with self the only active replica = %v, want ErrNoQuorum", err)
+	}
+}
+
+// A joining self stores the write but does not count toward the quorum.
+func TestReplicatedPutSelfJoining(t *testing.T) {
+	f := newFakePeers([]string{"a", "b"})
+	f.selfJoining, f.activeCount = true, 2
+	f.set(f.putErr, "b", errors.New("down"))
+	s, _ := replicatedOf(t, f)
+	if _, err := s.Write(strings.NewReader("joining self")); !errors.Is(err, blob.ErrNoQuorum) {
+		t.Fatalf("Write with one active copy = %v, want ErrNoQuorum", err)
+	}
+	f.set(f.putErr, "b", nil)
+	sums, err := s.Write(strings.NewReader("joining self, both up"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !localHas(t, s, sums.SHA256) || !f.has("a", sums.SHA256) || !f.has("b", sums.SHA256) {
+		t.Error("want copies here, on a and on b")
 	}
 }
 
@@ -581,6 +607,62 @@ func TestReplicatedOpenSmallCorruptFallsBack(t *testing.T) {
 	if !localHas(t, s, sha) {
 		t.Error("the good copy was not stored locally")
 	}
+}
+
+// A fallback copy of another size than the one first served cannot replace
+// it: the caller may have sent that size as Content-Length.
+func TestReplicatedOpenFallbackKeepsSize(t *testing.T) {
+	f := newFakePeers([]string{"b", "c"})
+	s, _ := replicatedOf(t, f)
+	sha := sha256Hex("small")
+	f.seed("b", sha, []byte("smal"), time.Now())
+	f.seed("c", sha, []byte("small"), time.Now())
+	if info, err := s.Stat(sha); err != nil || info.Size != 4 {
+		t.Fatalf("Stat = %+v, %v; want b's size", info, err)
+	}
+	rf, err := s.Open(sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end, _ := rf.Seek(0, io.SeekEnd); end != 4 {
+		t.Fatalf("size served = %d, want b's 4", end)
+	}
+	rf.Seek(0, io.SeekStart)
+	got, err := io.ReadAll(rf)
+	rf.Close()
+	if !errors.Is(err, blob.ErrDigestMismatch) || len(got) != 0 {
+		t.Fatalf("read = %q, %v; want ErrDigestMismatch and nothing", got, err)
+	}
+	if localHas(t, s, sha) {
+		t.Fatal("a copy was stored locally")
+	}
+	rf, err = s.Open(sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = io.ReadAll(rf)
+	rf.Close()
+	if err != nil || string(got) != "small" {
+		t.Fatalf("second read = %q, %v", got, err)
+	}
+}
+
+// ReadAt may run alongside Read, which may switch peers.
+func TestReplicatedPeerFileConcurrentReadAt(t *testing.T) {
+	f := newFakePeers([]string{"b", "c"})
+	s, _ := replicatedOf(t, f)
+	sha := sha256Hex("small")
+	f.seed("b", sha, []byte("SMALL"), time.Now())
+	f.seed("c", sha, []byte("small"), time.Now())
+	rf, err := s.Open(sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rf.Close()
+	var wg sync.WaitGroup
+	wg.Go(func() { io.ReadAll(rf) })
+	wg.Go(func() { rf.ReadAt(make([]byte, 2), 1) })
+	wg.Wait()
 }
 
 func TestReplicatedRemoveIfOlder(t *testing.T) {
