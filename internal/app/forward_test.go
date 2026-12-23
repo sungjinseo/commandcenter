@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -448,5 +449,53 @@ func TestForwardOwnerNotAlive(t *testing.T) {
 	}
 	if st, body, _ := b.s3do(t, "GET", "/raw-hosted?uploads", nil, ""); st != 200 || strings.Contains(body, id) {
 		t.Errorf("ListMultipartUploads lists a dead node's upload: %d %s", st, body)
+	}
+}
+
+// A session of a node that came back (its node row joined again) is
+// forwarded although another node's cached replica list, at most
+// replicaListMaxAge old, still says the node is gone: the cache is re-read
+// before a session is given up.
+func TestForwardOwnerBackStaleCache(t *testing.T) {
+	nodes := forwardReplicas(t)
+	a, b := nodes[0], nodes[1]
+	_, _, h := a.node().do(t, "root", "POST", "/v2/docker-h/img/blobs/uploads/", nil)
+	loc := h.Get("Location")
+	id := a.s3Create(t, "back.bin")
+
+	a.app.member.Leave(context.Background()) // A's node row goes, as in a restart
+	refreshReplicas(t, b)
+	m, err := a.app.DB.Join(context.Background(), a.app.repl.node, "a", Version, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Leave(context.Background()) })
+	for _, x := range b.app.repl.list() {
+		if x.ID == a.app.repl.self && x.Alive {
+			t.Fatalf("B's cache already has A alive: %+v", x)
+		}
+	}
+	if st, body, _ := b.node().do(t, "root", "PATCH", loc, []byte("x"), "Content-Range", "0-0"); st != 202 {
+		t.Errorf("PATCH on B of A's session: %d %s", st, body)
+	}
+	if st, body, _ := b.s3do(t, "PUT", "/raw-hosted/back.bin?partNumber=1&uploadId="+id, []byte("x"), ""); st != 200 {
+		t.Errorf("UploadPart on B of A's upload: %d %s", st, body)
+	}
+	if st, body, _ := b.s3do(t, "GET", "/raw-hosted?uploads", nil, ""); st != 200 || !strings.Contains(body, id) {
+		t.Errorf("ListMultipartUploads on B leaves out A's upload: %d %s", st, body)
+	}
+}
+
+// A flood of requests for sessions of a gone replica re-reads the replica
+// list at most once per forcedRefreshEvery.
+func TestForcedRefreshRateLimited(t *testing.T) {
+	nodes := forwardReplicas(t)
+	r := nodes[1].app.repl
+	before := r.forcedRefreshes.Load()
+	for range 50 {
+		r.freshList(context.Background())
+	}
+	if n := r.forcedRefreshes.Load() - before; n != 1 {
+		t.Fatalf("%d forced refreshes for 50 calls within %s, want 1", n, forcedRefreshEvery)
 	}
 }

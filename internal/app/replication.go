@@ -29,6 +29,11 @@ import (
 // is this node's replica: its registration, the replica list the stores
 // write to (blob.Peers) and the quorum the readiness checks.
 
+// forcedRefreshEvery bounds how often freshList re-reads the replica list
+// before its time: requests for the sessions of a gone replica, however
+// many, cost the database one read a second at most.
+var forcedRefreshEvery = time.Second
+
 // replicaListMaxAge bounds how stale the cached replica list gets: the
 // list is re-read this often, and the replica's row renewed every
 // meta.HeartbeatEvery, with the node's. A var for tests.
@@ -47,6 +52,12 @@ type replication struct {
 
 	mu       sync.RWMutex
 	replicas []meta.Replica // every replica, by the last refresh
+
+	// forceMu serializes the refreshes freshList forces, at most one per
+	// forcedRefreshEvery; forcedAt is the last one's start.
+	forceMu         sync.Mutex
+	forcedAt        time.Time
+	forcedRefreshes atomic.Int64 // for tests
 
 	regMu      sync.Mutex
 	registered bool
@@ -317,7 +328,9 @@ func (r *replication) forwarder(api string, sessionOf func(*http.Request) (strin
 
 // sessionOwner is the replica that holds a session, when it is another
 // one that is alive: a decommissioned replica, or one whose node is gone,
-// took the session with it, and this node answers that it is unknown.
+// took the session with it, and this node answers that it is unknown. A
+// replica the cached list has gone or not at all is looked up again in a
+// fresh list first: its node may have started since the last refresh.
 func (r *replication) sessionOwner(ctx context.Context, kind, id string) (cluster.Peer, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -328,12 +341,25 @@ func (r *replication) sessionOwner(ctx context.Context, kind, id string) (cluste
 	if err != nil {
 		return cluster.Peer{}, false, err
 	}
-	for _, x := range r.list() {
-		if x.ID == owner {
-			return cluster.Peer{ID: x.ID, URL: x.AdvertiseURL}, x.State != meta.ReplicaDecommissioned && x.Alive, nil
+	p, live, known := ownerIn(r.list(), owner)
+	if !live && !(known && p.State == meta.ReplicaDecommissioned) {
+		p, live, _ = ownerIn(r.freshList(ctx), owner)
+	}
+	if p.ID == "" {
+		return cluster.Peer{}, false, nil // removed
+	}
+	return cluster.Peer{ID: p.ID, URL: p.AdvertiseURL}, live, nil
+}
+
+// ownerIn finds replica id in list: live when it is not decommissioned and
+// its node is alive.
+func ownerIn(list []meta.Replica, id string) (x meta.Replica, live, found bool) {
+	for _, x := range list {
+		if x.ID == id {
+			return x, x.State != meta.ReplicaDecommissioned && x.Alive, true
 		}
 	}
-	return cluster.Peer{}, false, nil // removed
+	return meta.Replica{}, false, false
 }
 
 // sessionRegistry records this replica's upload sessions in the database
@@ -350,15 +376,19 @@ func (s sessionRegistry) End(ctx context.Context, kind, id string) error {
 
 // List leaves out the sessions of a replica that is gone as sessionOwner
 // sees it (decommissioned, its node not alive, or no longer in the replica
-// list): their requests are answered as unknown.
+// list, by a fresh list if the cached one has it so): their requests are
+// answered as unknown.
 func (s sessionRegistry) List(ctx context.Context, kind, repo string) ([]meta.UploadSession, error) {
 	all, err := s.r.db.ListUploadSessions(ctx, kind, repo)
 	if err != nil {
 		return nil, err
 	}
-	live := map[string]bool{}
-	for _, x := range s.r.list() {
-		live[x.ID] = x.State != meta.ReplicaDecommissioned && x.Alive
+	live := liveReplicas(s.r.list())
+	for _, x := range all {
+		if !live[x.Replica] {
+			live = liveReplicas(s.r.freshList(ctx))
+			break
+		}
 	}
 	out := all[:0]
 	for _, x := range all {
@@ -367,6 +397,16 @@ func (s sessionRegistry) List(ctx context.Context, kind, repo string) ([]meta.Up
 		}
 	}
 	return out, nil
+}
+
+// liveReplicas are the replicas of list that are not decommissioned and
+// whose node is alive.
+func liveReplicas(list []meta.Replica) map[string]bool {
+	live := map[string]bool{}
+	for _, x := range list {
+		live[x.ID] = x.State != meta.ReplicaDecommissioned && x.Alive
+	}
+	return live
 }
 
 // localStores gives the internal API the local copy of a live file store.
@@ -378,6 +418,23 @@ func (l localStores) Local(name string) (blob.LocalBackend, bool) {
 		return nil, false
 	}
 	return bs.LocalBackend()
+}
+
+// freshList is the replica list read again now, unless another caller did
+// within forcedRefreshEvery (then that read's list): for a decision the
+// cache could get wrong, such as a replica that seems gone because its node
+// restarted since the last refresh. A failed read leaves the cached list.
+func (r *replication) freshList(ctx context.Context) []meta.Replica {
+	r.forceMu.Lock()
+	defer r.forceMu.Unlock()
+	if time.Since(r.forcedAt) >= forcedRefreshEvery {
+		r.forcedAt = time.Now()
+		r.forcedRefreshes.Add(1)
+		if err := r.refresh(ctx); err != nil {
+			r.log.Debug("could not re-read the replica list", "err", logsafe.Err(err))
+		}
+	}
+	return r.list()
 }
 
 // list is the cached replica list.
