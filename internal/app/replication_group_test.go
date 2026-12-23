@@ -260,3 +260,16 @@ func TestReplicationHourlySweepsTmp(t *testing.T) {
 		}
 	}
 }
+
+// An upload the peers refuse with 404 (they do not know the store yet) is
+// refused for lack of a quorum: 503, never 404.
+func TestReplicationNoQuorumIsNot404(t *testing.T) {
+	nodes := threeReplicas(t) // not following: B and C never open the new store
+	a := nodes[0]
+	replicaAPI(t, a, "POST", "/-/api/blobstores", `{"name":"only-a"}`, 201)
+	replicaAPI(t, a, "POST", "/-/api/repositories", `{"name":"raw-a","format":"raw","type":"hosted","blobStore":"only-a"}`, 201)
+	st, out := do(t, "PUT", a.url+"/repository/raw-a/f.txt", "root", "no quorum", false)
+	if st != http.StatusServiceUnavailable || strings.Contains(out, "unknown store") {
+		t.Fatalf("upload: %d %s, want 503 without the peers' answers", st, out)
+	}
+}

@@ -215,6 +215,8 @@ func StatusOf(err error) int {
 	var ve *ValidationError
 	var tooBig *http.MaxBytesError
 	switch {
+	case errors.Is(err, blob.ErrNoQuorum): // first: never a 404 or 507 of a cause it carries
+		return http.StatusServiceUnavailable
 	case errors.As(err, &e):
 		return e.Status
 	case errors.As(err, &ve):
@@ -227,8 +229,6 @@ func StatusOf(err error) int {
 		return http.StatusRequestEntityTooLarge
 	case errors.Is(err, os.ErrDeadlineExceeded): // the request body stalled (IdleBody)
 		return http.StatusRequestTimeout
-	case errors.Is(err, blob.ErrNoQuorum): // before ErrDiskFull: a full local disk may be why
-		return http.StatusServiceUnavailable
 	case errors.Is(err, blob.ErrDiskFull):
 		return http.StatusInsufficientStorage
 	}

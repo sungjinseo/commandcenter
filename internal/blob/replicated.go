@@ -204,7 +204,9 @@ func (r *replicated) fanOut(selfOK bool, send func(ctx context.Context, p PeerRe
 		if o, ok := r.peers.(QuorumObserver); ok {
 			o.NoQuorum(r.name)
 		}
-		return nil, fmt.Errorf("%w: %d of the %d copies needed are stored: %w", ErrNoQuorum, count, need, errors.Join(errs...))
+		// The peers' errors as text only: a peer's 404 (ErrNotFound) must
+		// not make the refused write look like a missing blob.
+		return nil, fmt.Errorf("%w: %d of the %d copies needed are stored: %v", ErrNoQuorum, count, need, errors.Join(errs...))
 	}
 	// The results already in are not missing.
 	for drained := false; !drained && finished < len(targets); {

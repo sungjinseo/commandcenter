@@ -2,6 +2,8 @@ package repo
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -33,5 +35,14 @@ func TestAddStoreClosesReplaced(t *testing.T) {
 	s.AddStore("y", open("y"))
 	if _, err := kept.Write(strings.NewReader("w")); errors.Is(err, blob.ErrClosed) {
 		t.Fatal("a store still live under another name was closed")
+	}
+}
+
+// A write refused for lack of a quorum is 503 even when the peers' answers
+// it carries were 404.
+func TestStatusOfNoQuorumOverNotFound(t *testing.T) {
+	err := fmt.Errorf("%w: 1 of the 2 copies needed are stored: %w", blob.ErrNoQuorum, blob.ErrNotFound)
+	if s := StatusOf(err); s != http.StatusServiceUnavailable {
+		t.Fatalf("StatusOf = %d, want 503", s)
 	}
 }
