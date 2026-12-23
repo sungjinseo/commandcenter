@@ -77,9 +77,12 @@ type repairer struct {
 	joinSeen time.Time           // when this replica was first seen joining; zero while active
 	eligible bool                // a full check without error started repairJoinDelay after joinSeen
 	backoff  map[string]rowRetry // backlog rows whose fetch failed, by store/sha
-	loop     sync.Once
-	stop     context.CancelFunc
-	done     chan struct{}
+	// lastActive is the number of active replicas activeDropped last saw;
+	// -1 before it looked.
+	lastActive int
+	loop       sync.Once
+	stop       context.CancelFunc
+	done       chan struct{}
 }
 
 type rowRetry struct {
@@ -89,7 +92,7 @@ type rowRetry struct {
 
 func newRepairer(a *App, repl *replication) *repairer {
 	r := &repairer{a: a, repl: repl, log: repl.log, every: time.Duration(a.Config.Cluster.RepairEvery),
-		backoff: map[string]rowRetry{}, done: make(chan struct{})}
+		backoff: map[string]rowRetry{}, lastActive: -1, done: make(chan struct{})}
 	if mib := a.Config.Cluster.RepairRateMiB; mib > 0 {
 		r.rate = newTokenBucket(float64(mib) * (1 << 20))
 	}
@@ -126,7 +129,9 @@ func (r *repairer) lastCheck() (c repairCheck, ok bool) {
 
 // run drains the backlog every repairDrainEvery and runs the full check on
 // start, when the replica (re)turns joining, once recovery mode is turned
-// off, every cluster.repairEvery, and for a joining replica again once
+// off, when fewer replicas are active than before (a decommission: a blob
+// whose write quorum counted the removed replica may lack a copy here),
+// every cluster.repairEvery, and for a joining replica again once
 // repairJoinDelay passed. Only the checks every cluster.repairEvery remove
 // unreferenced local blobs; the others fill only. A database restored from
 // a backup references none of the blobs uploaded since, and the nodes start
@@ -141,6 +146,9 @@ func (r *repairer) run(ctx context.Context) {
 	for {
 		if joining, seen := r.observeJoining(); joining && seen {
 			due, remove = time.Now(), false // a replica that turned joining fills at once
+		}
+		if r.activeDropped() {
+			due, remove = time.Now(), false // the copies the removed replica counted for are filled now
 		}
 		if !time.Now().Before(due) {
 			start := time.Now()
@@ -207,6 +215,22 @@ func (r *repairer) observeJoining() (joining, seen bool) {
 		r.joinSeen, r.eligible = time.Time{}, false
 	}
 	return joining, seen
+}
+
+// activeDropped reports whether the cached replica list has fewer active
+// replicas than when it last looked (not on its first look).
+func (r *repairer) activeDropped() bool {
+	n := 0
+	for _, x := range r.repl.list() {
+		if x.State == meta.ReplicaActive {
+			n++
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	dropped := r.lastActive >= 0 && n < r.lastActive
+	r.lastActive = n
+	return dropped
 }
 
 func (r *repairer) joinedAt() time.Time {

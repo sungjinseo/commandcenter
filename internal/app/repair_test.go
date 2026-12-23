@@ -523,6 +523,30 @@ func TestReplicationReadPeersAliveFirst(t *testing.T) {
 	}
 }
 
+// A decommission that leaves fewer active replicas has the others fill at
+// once: blobs whose quorum counted the removed replica may lack a copy.
+func TestRepairActiveDropTriggersFill(t *testing.T) {
+	nodes := threeReplicas(t)
+	a, c := nodes[0], nodes[2]
+	r := c.app.repair
+	if r.activeDropped() {
+		t.Fatal("the first look reports a drop")
+	}
+	if r.activeDropped() {
+		t.Fatal("a drop without a change")
+	}
+	if _, _, err := c.app.DB.DecommissionReplica(context.Background(), a.app.repl.self); err != nil {
+		t.Fatal(err)
+	}
+	refreshReplicas(t, c)
+	if !r.activeDropped() {
+		t.Fatal("the decommission is not seen as a drop")
+	}
+	if r.activeDropped() {
+		t.Fatal("one drop reported twice")
+	}
+}
+
 // A peer that drops connections costs one try per pass, not one per blob:
 // the copies come from the other peer.
 func TestRepairSkipsUnreachablePeer(t *testing.T) {
