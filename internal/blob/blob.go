@@ -462,8 +462,9 @@ func (s *Store) LocalOnly() *Store {
 
 // RemoveIfOlder removes blob sha from every replica whose copy was not
 // modified at or after cutoff; on a replicated store's LocalOnly, from this
-// node only, on the same condition; on any other store it is Remove. Only the local removal's error is returned: a peer that cannot be
-// reached keeps its copy for its own full check to remove.
+// node only, on the same condition; on any other store it is Remove. Only
+// the local removal's error is returned: a peer that cannot be reached
+// keeps its copy for its own full check to remove.
 func (s *Store) RemoveIfOlder(sha string, cutoff time.Time) error {
 	if !validSHA(sha) {
 		return invalidf("invalid blob id %q", sha)

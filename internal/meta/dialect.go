@@ -416,6 +416,7 @@ CREATE TABLE IF NOT EXISTS replicas(
 CREATE TABLE IF NOT EXISTS replication_backlog(
   store TEXT COLLATE "C" NOT NULL, sha256 TEXT COLLATE "C" NOT NULL, replica TEXT COLLATE "C" NOT NULL,
   queued_at BIGINT NOT NULL, PRIMARY KEY(replica, store, sha256));
+CREATE INDEX IF NOT EXISTS replication_backlog_queued ON replication_backlog(replica, queued_at);
 CREATE TABLE IF NOT EXISTS upload_sessions(
   kind TEXT COLLATE "C" NOT NULL, id TEXT COLLATE "C" NOT NULL, repo TEXT COLLATE "C" NOT NULL,
   replica TEXT COLLATE "C" NOT NULL, started_at BIGINT NOT NULL, PRIMARY KEY(kind, id));

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"commandcenter/internal/blob"
+	"commandcenter/internal/cluster"
 	"commandcenter/internal/logsafe"
 	"commandcenter/internal/meta"
 	"commandcenter/internal/repo"
@@ -228,17 +229,73 @@ func (r *repairer) maybeActivate(ctx context.Context) error {
 	if backlog[r.repl.self] > 0 {
 		return nil
 	}
-	if err := r.a.DB.SetReplicaState(ctx, r.repl.self, meta.ReplicaActive); err != nil {
+	// Only from joining and while this node holds it: the cached list may
+	// be seconds old, and the replica decommissioned or taken over since.
+	ok, err := r.a.DB.ActivateReplica(ctx, r.repl.self, r.repl.node)
+	if err != nil {
 		return err
+	}
+	if !ok {
+		r.log.Warn("this replica is not joining any more (removed, or held by another node): it is not made active")
+		return r.repl.refresh(ctx)
 	}
 	r.log.Info("this replica holds every referenced blob: it is active and counts toward the write quorum")
 	return r.repl.refresh(ctx)
 }
 
-// activePeers are the peers repair reads from.
+// activePeers are the peers repair reads from: the active ones, those whose
+// node is live first.
 func (r *repairer) activePeers() []blob.PeerRef {
-	active, _, _ := r.repl.Targets()
-	return active
+	var alive, rest []blob.PeerRef
+	for _, x := range r.repl.list() {
+		if x.State != meta.ReplicaActive || x.ID == r.repl.self {
+			continue
+		}
+		p := blob.PeerRef{ID: x.ID, URL: x.AdvertiseURL}
+		if x.Alive {
+			alive = append(alive, p)
+		} else {
+			rest = append(rest, p)
+		}
+	}
+	return append(alive, rest...)
+}
+
+// repairPass is the peers one drain or full check reads from. A peer that
+// could not be reached (no answer: refused, reset, timed out) is skipped
+// for the rest of the pass, so that a powered-off or hung peer costs one
+// timeout, not one per blob.
+type repairPass struct {
+	peers []blob.PeerRef
+	mu    sync.Mutex
+	gone  map[string]bool
+}
+
+func (r *repairer) newPass() *repairPass {
+	return &repairPass{peers: r.activePeers(), gone: map[string]bool{}}
+}
+
+// live are the pass's peers not skipped yet.
+func (p *repairPass) live() []blob.PeerRef {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []blob.PeerRef
+	for _, x := range p.peers {
+		if !p.gone[x.ID] {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// failed skips peer for the rest of the pass when err says it did not
+// answer; ctx done is the caller's, not the peer's, doing.
+func (p *repairPass) failed(ctx context.Context, peer blob.PeerRef, err error) {
+	if ctx.Err() == nil && cluster.Unreachable(err) {
+		p.mu.Lock()
+		p.gone[peer.ID] = true
+		p.mu.Unlock()
+	}
 }
 
 // drainBacklog fills the copies the backlog names for this replica and
@@ -252,6 +309,7 @@ func (r *repairer) drainBacklog(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	now := time.Now()
+	pass := r.newPass()
 	var done []meta.BacklogItem
 	var errs []error
 	for _, it := range items {
@@ -262,7 +320,7 @@ func (r *repairer) drainBacklog(ctx context.Context) (int, error) {
 		if waiting && now.Before(retry.next) {
 			continue
 		}
-		settled, err := r.drainItem(ctx, it, now)
+		settled, err := r.drainItem(ctx, pass, it, now)
 		if ctx.Err() != nil {
 			break
 		}
@@ -300,7 +358,7 @@ func (r *repairer) drainBacklog(ctx context.Context) (int, error) {
 }
 
 // drainItem settles one backlog row (settled: it can go).
-func (r *repairer) drainItem(ctx context.Context, it meta.BacklogItem, now time.Time) (settled bool, err error) {
+func (r *repairer) drainItem(ctx context.Context, pass *repairPass, it meta.BacklogItem, now time.Time) (settled bool, err error) {
 	bs := r.a.Store.StoreByName(it.Store)
 	if bs == nil || !bs.Replicated() {
 		return true, nil
@@ -309,17 +367,22 @@ func (r *repairer) drainItem(ctx context.Context, it meta.BacklogItem, now time.
 	if !ok {
 		return true, nil
 	}
-	if _, err := lb.Stat(it.SHA256); err == nil {
+	if info, err := lb.Stat(it.SHA256); err == nil {
 		// A row for a copy that is here: the write's answer was lost, or a
-		// peer read this copy and found it corrupt. Check it; a bad one
-		// goes (the same size would dedup a fetched copy against it).
-		good, err := localMatches(lb, it.SHA256)
+		// peer read this copy and found it corrupt. Check it.
+		good, n, err := localMatches(lb, it.SHA256)
 		if err != nil || good {
 			return err == nil, err
 		}
 		r.log.Warn("this replica's copy of a blob does not match its digest: replacing it from a peer", "blobStore", it.Store, "sha256", it.SHA256)
-		if _, err := lb.RemoveIfOlder(it.SHA256, time.Now().Add(time.Hour)); err != nil {
-			return false, err
+		// A copy of the size hashed goes (a fetched copy of the same size
+		// would dedup against it), unless refreshed or replaced since it
+		// was hashed: a peer's write may have put a good copy in its place.
+		// Of another size, PutVerified replaces it.
+		if n == info.Size {
+			if _, err := lb.RemoveIfOlder(it.SHA256, info.ModTime.Add(time.Nanosecond)); err != nil {
+				return false, err
+			}
 		}
 	} else if !errors.Is(err, blob.ErrNotFound) {
 		return false, err
@@ -334,28 +397,28 @@ func (r *repairer) drainItem(ctx context.Context, it meta.BacklogItem, now time.
 		}
 	}
 	// Fetched, or no peer has it: the full check counts it missing.
-	if _, err := r.fetch(ctx, it.Store, lb, it.SHA256, -1); err != nil {
+	if _, err := r.fetch(ctx, pass, it.Store, lb, it.SHA256, -1); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// localMatches reports whether the local copy of blob sha hashes to sha; a
-// copy gone meanwhile does not.
-func localMatches(lb blob.LocalBackend, sha string) (bool, error) {
+// localMatches reports whether the local copy of blob sha hashes to sha,
+// and the bytes it read; a copy gone meanwhile does not match.
+func localMatches(lb blob.LocalBackend, sha string) (good bool, n int64, err error) {
 	f, err := lb.Open(sha)
 	if errors.Is(err, blob.ErrNotFound) {
-		return false, nil
+		return false, -1, nil
 	}
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return false, err
+	if n, err = io.Copy(h, f); err != nil {
+		return false, 0, err
 	}
-	return hex.EncodeToString(h.Sum(nil)) == sha, nil
+	return hex.EncodeToString(h.Sum(nil)) == sha, n, nil
 }
 
 // referenced reports whether an asset in the scope of store (its group's,
@@ -379,10 +442,10 @@ func (r *repairer) referenced(ctx context.Context, store, sha string) (bool, err
 // A local copy of another size is replaced. A local copy of the right size
 // is not read back and hashed: the full check finds missing and truncated
 // copies, not bit rot.
-func (r *repairer) fetch(ctx context.Context, store string, lb blob.LocalBackend, sha string, size int64) (found bool, err error) {
-	peers := r.activePeers()
+func (r *repairer) fetch(ctx context.Context, pass *repairPass, store string, lb blob.LocalBackend, sha string, size int64) (found bool, err error) {
+	peers := pass.live()
 	if len(peers) == 0 {
-		return false, errors.New("no active peer to copy from")
+		return false, errors.New("no reachable active peer to copy from")
 	}
 	var errs []error
 	for _, p := range peers {
@@ -390,6 +453,7 @@ func (r *repairer) fetch(ctx context.Context, store string, lb blob.LocalBackend
 		if errors.Is(err, blob.ErrNotFound) {
 			continue
 		}
+		pass.failed(ctx, p, err)
 		if err == nil && size >= 0 && n != size {
 			body.Close()
 			err = fmt.Errorf("replica %s has %d bytes of blob %s, not %d", p.ID, n, sha, size)
@@ -406,6 +470,7 @@ func (r *repairer) fetch(ctx context.Context, store string, lb blob.LocalBackend
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
+		pass.failed(ctx, p, err) // went quiet mid-body
 		errs = append(errs, fmt.Errorf("replica %s: %w", p.ID, err))
 	}
 	if len(errs) > 0 {
@@ -487,8 +552,9 @@ func (r *repairer) fullCheck(ctx context.Context) (fetched, removed, missing int
 		return 0, 0, 0, err
 	}
 	var errs []error
+	pass := r.newPass()
 	for _, t := range r.repairTargets() {
-		f, rm, ms, err := r.checkTarget(ctx, t)
+		f, rm, ms, err := r.checkTarget(ctx, pass, t)
 		fetched, removed, missing = fetched+f, removed+rm, missing+ms
 		if err != nil {
 			errs = append(errs, fmt.Errorf("blob store %s: %w", t.name, err))
@@ -501,7 +567,7 @@ func (r *repairer) fullCheck(ctx context.Context) (fetched, removed, missing int
 }
 
 // checkTarget is fullCheck for one top-level store.
-func (r *repairer) checkTarget(ctx context.Context, t repairTarget) (fetched, removed, missing int, err error) {
+func (r *repairer) checkTarget(ctx context.Context, pass *repairPass, t repairTarget) (fetched, removed, missing int, err error) {
 	type member struct {
 		name string
 		bs   *blob.Store
@@ -529,7 +595,7 @@ func (r *repairer) checkTarget(ctx context.Context, t repairTarget) (fetched, re
 		found := false
 		var ferrs []error
 		for _, m := range members {
-			ok, err := r.fetch(ctx, m.name, m.lb, sha, size)
+			ok, err := r.fetch(ctx, pass, m.name, m.lb, sha, size)
 			if err != nil {
 				ferrs = append(ferrs, err)
 			}
@@ -562,7 +628,7 @@ func (r *repairer) checkTarget(ctx context.Context, t repairTarget) (fetched, re
 	}
 	// 2. The meta objects the peers have.
 	for _, m := range members {
-		if err := r.copyMeta(ctx, m.name, m.lb); err != nil {
+		if err := r.copyMeta(ctx, pass, m.name, m.lb); err != nil {
 			errs = append(errs, fmt.Errorf("meta objects of %s: %w", m.name, err))
 		}
 	}
@@ -589,15 +655,16 @@ func (r *repairer) checkTarget(ctx context.Context, t repairTarget) (fetched, re
 // copyMeta copies the meta objects of store that an active peer lists and
 // this node lacks (a meta write that missed this node is not queued). Only
 // a listing that ended without error counts.
-func (r *repairer) copyMeta(ctx context.Context, store string, lb blob.LocalBackend) error {
+func (r *repairer) copyMeta(ctx context.Context, pass *repairPass, store string, lb blob.LocalBackend) error {
 	have := map[string]bool{}
 	if err := lb.ListMeta("", func(k string) error { have[k] = true; return nil }); err != nil {
 		return err
 	}
 	var errs []error
-	for _, p := range r.activePeers() {
+	for _, p := range pass.live() {
 		var keys []string
 		if err := r.repl.ListMeta(ctx, p, store, "", func(k string) error { keys = append(keys, k); return nil }); err != nil {
+			pass.failed(ctx, p, err)
 			errs = append(errs, fmt.Errorf("replica %s: %w", p.ID, err))
 			continue
 		}
@@ -609,11 +676,15 @@ func (r *repairer) copyMeta(ctx context.Context, store string, lb blob.LocalBack
 			if errors.Is(err, blob.ErrNotFound) {
 				continue // removed since the listing
 			}
+			pass.failed(ctx, p, err)
 			if err == nil {
 				err = lb.PutMeta(k, data)
 			}
 			if err != nil {
 				errs = append(errs, fmt.Errorf("replica %s, %s: %w", p.ID, k, err))
+				if cluster.Unreachable(err) {
+					break // the next peers may have the rest
+				}
 				continue
 			}
 			have[k] = true

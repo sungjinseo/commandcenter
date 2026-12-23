@@ -143,6 +143,18 @@ func (d *DB) ListReplicas(ctx context.Context) ([]Replica, error) {
 	return out, rows.Err()
 }
 
+// ActivateReplica makes the replica active if it is still joining and held
+// by node nodeID; false when it is not (decommissioned or taken over since).
+func (d *DB) ActivateReplica(ctx context.Context, id, nodeID string) (bool, error) {
+	res, err := d.sql.ExecContext(ctx, `UPDATE replicas SET state = ? WHERE id = ? AND state = ? AND node_id = ?`,
+		string(ReplicaActive), id, string(ReplicaJoining), nodeID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // SetReplicaState sets a replica's state, or returns ErrNotFound.
 func (d *DB) SetReplicaState(ctx context.Context, id string, s ReplicaState) error {
 	res, err := d.sql.ExecContext(ctx, `UPDATE replicas SET state = ? WHERE id = ?`, string(s), id)

@@ -333,3 +333,39 @@ func TestStreamBlobsInRepos(t *testing.T) {
 		t.Fatalf("an error from fn: %v after %d calls", err, calls)
 	}
 }
+
+// ActivateReplica flips only a joining replica held by the given node.
+func TestActivateReplica(t *testing.T) {
+	db := openTest(t)
+	for _, id := range []string{"r1", "r2"} {
+		if _, err := db.RegisterReplica(ctx, id, "http://"+id, "n1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ok, err := db.ActivateReplica(ctx, "r1", "other"); err != nil || ok {
+		t.Fatalf("activate held by another node: %v, %v; want false", ok, err)
+	}
+	if ok, err := db.ActivateReplica(ctx, "r1", "n1"); err != nil || !ok {
+		t.Fatalf("activate: %v, %v; want true", ok, err)
+	}
+	if ok, err := db.ActivateReplica(ctx, "r1", "n1"); err != nil || ok {
+		t.Fatalf("activate an active replica: %v, %v; want false", ok, err)
+	}
+	if err := db.SetReplicaState(ctx, "r2", ReplicaDecommissioned); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.ActivateReplica(ctx, "r2", "n1"); err != nil || ok {
+		t.Fatalf("activate a decommissioned replica: %v, %v; want false", ok, err)
+	}
+	list, err := db.ListReplicas(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]ReplicaState{}
+	for _, r := range list {
+		got[r.ID] = r.State
+	}
+	if got["r1"] != ReplicaActive || got["r2"] != ReplicaDecommissioned {
+		t.Fatalf("states %v", got)
+	}
+}

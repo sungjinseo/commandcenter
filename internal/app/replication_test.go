@@ -325,7 +325,9 @@ type replicaNode struct {
 	cfg      *config.Config
 	url      string
 	internal *httptest.Server
-	down     atomic.Bool // the internal API answers 503 to everything
+	down     atomic.Bool  // the internal API answers 503 to everything
+	hang     atomic.Bool  // the internal API drops every connection unanswered
+	gets     atomic.Int64 // blob reads (GET) on the internal API
 }
 
 // replicationConfig is a config with a raw hosted repository and an admin
@@ -347,6 +349,15 @@ func startReplica(t *testing.T, base *config.Config, dataDir string) (*replicaNo
 	var h http.Handler = http.NotFoundHandler()
 	n := &replicaNode{}
 	its := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/blobs/") {
+			n.gets.Add(1)
+		}
+		if n.hang.Load() {
+			if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+				conn.Close()
+			}
+			return
+		}
 		if n.down.Load() {
 			http.Error(w, "down", http.StatusServiceUnavailable)
 			return

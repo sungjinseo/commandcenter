@@ -389,3 +389,135 @@ func TestRepairRateLimit(t *testing.T) {
 		t.Fatal("a nil bucket limits")
 	}
 }
+
+// A replica decommissioned, or held by another node, after the cached list
+// was read is not flipped to active.
+func TestRepairActivateOnlyFromJoining(t *testing.T) {
+	old := repairJoinDelay
+	repairJoinDelay = time.Hour // the full check does not activate by itself
+	t.Cleanup(func() { repairJoinDelay = old })
+	nodes := threeReplicas(t)
+	d, err := startReplica(t, nodes[0].cfg, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, _, _, err := d.app.repair.fullCheck(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r := d.app.repair
+	eligible := func() {
+		r.mu.Lock()
+		r.eligible = true
+		r.mu.Unlock()
+	}
+
+	// Held by another node by now: no flip.
+	eligible()
+	node := d.app.repl.node
+	d.app.repl.node = "another-node"
+	if err := r.maybeActivate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d.app.repl.node = node
+	if st := replicaState(t, d); st != meta.ReplicaJoining {
+		t.Fatalf("D is %s after activation by another node id, want joining", st)
+	}
+
+	// Decommissioned while the cached list still says joining.
+	if err := d.app.DB.SetReplicaState(ctx, d.app.repl.self, meta.ReplicaDecommissioned); err != nil {
+		t.Fatal(err)
+	}
+	eligible()
+	if err := r.maybeActivate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := replicaState(t, d); st != meta.ReplicaDecommissioned {
+		t.Fatalf("D is %s, want decommissioned", st)
+	}
+}
+
+// Repair reads from the peers whose node is live first.
+func TestRepairPeersAliveFirst(t *testing.T) {
+	nodes := threeReplicas(t)
+	a, b, c := nodes[0], nodes[1], nodes[2]
+	repl := c.app.repl
+	repl.mu.Lock()
+	list := append([]meta.Replica(nil), repl.replicas...)
+	for i := range list {
+		list[i].Alive = list[i].ID != a.app.repl.self
+	}
+	repl.replicas = list
+	repl.mu.Unlock()
+	got := c.app.repair.activePeers()
+	if len(got) != 2 || got[0].ID != b.app.repl.self || got[1].ID != a.app.repl.self {
+		t.Fatalf("peers %v, want B (live) then A", got)
+	}
+}
+
+// A peer that drops connections costs one try per pass, not one per blob:
+// the copies come from the other peer.
+func TestRepairSkipsUnreachablePeer(t *testing.T) {
+	nodes := threeReplicas(t)
+	a, b, c := nodes[0], nodes[1], nodes[2]
+	ctx := context.Background()
+	shas := uploadEverywhere(t, b, nodes, "p1", "p2", "p3", "p4", "p5")
+	first := c.app.repair.activePeers()[0].ID
+	bad := a
+	if first == b.app.repl.self {
+		bad = b
+	}
+	bad.hang.Store(true)
+
+	wipeBlobs(t, c)
+	bad.gets.Store(0)
+	start := time.Now()
+	fetched, _, _, err := c.app.repair.fullCheck(ctx)
+	if err != nil || fetched != len(shas) {
+		t.Fatalf("full check: fetched %d, %v; want %d", fetched, err, len(shas))
+	}
+	// One request; the transport retries it once on a reused connection.
+	if n := bad.gets.Load(); n > 2 {
+		t.Fatalf("the dropping peer was asked for %d blobs in one full check, want one request", n)
+	}
+
+	wipeBlobs(t, c)
+	var rows []meta.BacklogItem
+	for _, sha := range shas {
+		rows = append(rows, meta.BacklogItem{Store: repo.DefaultStore, SHA256: sha, Replica: c.app.repl.self})
+	}
+	if err := c.app.DB.QueueReplication(ctx, rows); err != nil {
+		t.Fatal(err)
+	}
+	bad.gets.Store(0)
+	if n, err := c.app.repair.drainBacklog(ctx); err != nil || n != len(shas) {
+		t.Fatalf("drain: %d, %v; want %d", n, err, len(shas))
+	}
+	if n := bad.gets.Load(); n > 2 {
+		t.Fatalf("the dropping peer was asked for %d blobs in one drain, want one request", n)
+	}
+	if d := time.Since(start); d > 20*time.Second {
+		t.Fatalf("repair with a dropping peer took %v", d)
+	}
+}
+
+// A queued copy of the wrong size is replaced without being removed first.
+func TestRepairBacklogReplacesWrongSize(t *testing.T) {
+	nodes := threeReplicas(t)
+	a, c := nodes[0], nodes[2]
+	const body = "the full content"
+	sha := uploadEverywhere(t, a, nodes, body)[0]
+	p := blobFilePath(c.cfg.DataDir, sha)
+	if err := os.WriteFile(p, []byte(body[:4]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.app.DB.QueueReplication(context.Background(), []meta.BacklogItem{{Store: repo.DefaultStore, SHA256: sha, Replica: c.app.repl.self}}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := c.app.repair.drainBacklog(context.Background()); err != nil || n != 1 {
+		t.Fatalf("drain: %d, %v", n, err)
+	}
+	if got, _ := os.ReadFile(p); string(got) != body {
+		t.Fatalf("C's copy %q, want %q", got, body)
+	}
+}

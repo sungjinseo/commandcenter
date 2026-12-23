@@ -544,3 +544,35 @@ func TestUnauthorizedBodyIsGeneric(t *testing.T) {
 		t.Fatalf("unsigned = %d %q", resp.StatusCode, body)
 	}
 }
+
+// Unreachable tells a peer that gave no answer from one that answered.
+func TestUnreachable(t *testing.T) {
+	setTimeouts(t, 200*time.Millisecond, time.Second)
+	c := newClient(t, "a")
+	sha := hexSHA([]byte("x"))
+
+	down := httptest.NewServer(http.NotFoundHandler())
+	down.Close()
+	_, _, err := c.GetBlob(t.Context(), Peer{ID: "down", URL: down.URL}, "default", sha, "")
+	if err == nil || !Unreachable(err) {
+		t.Fatalf("refused: %v, Unreachable %v", err, Unreachable(err))
+	}
+
+	hung := make(chan struct{})
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-hung }))
+	t.Cleanup(hang.Close)
+	t.Cleanup(func() { close(hung) })
+	_, _, err = c.GetBlob(t.Context(), Peer{ID: "hung", URL: hang.URL}, "default", sha, "")
+	if err == nil || !Unreachable(err) {
+		t.Fatalf("hung: %v, Unreachable %v", err, Unreachable(err))
+	}
+
+	n := newNode(t, "b")
+	_, _, err = c.GetBlob(t.Context(), n.peer, "default", sha, "")
+	if !errors.Is(err, blob.ErrNotFound) || Unreachable(err) {
+		t.Fatalf("an answer (404): %v, Unreachable %v", err, Unreachable(err))
+	}
+	if Unreachable(nil) {
+		t.Fatal("nil is unreachable")
+	}
+}

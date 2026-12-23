@@ -229,6 +229,14 @@ var idleTimeout = 30 * time.Second
 // errPeerTimeout is why GetBlob gave up on a peer that went quiet.
 var errPeerTimeout = errors.New("cluster: replica stopped sending")
 
+// Unreachable reports whether err is a request's failure to get an answer
+// from the peer at all (refused, reset, timed out, gone quiet), not an
+// answer the peer gave.
+func Unreachable(err error) bool {
+	var ue *url.Error
+	return errors.Is(err, errPeerTimeout) || errors.As(err, &ue)
+}
+
 // idleBody is a response body whose every Read must make progress within
 // idleTimeout: the timer runs only while a Read waits on the peer, never
 // while the caller is busy elsewhere.
