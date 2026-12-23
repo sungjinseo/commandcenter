@@ -53,9 +53,9 @@ type replication struct {
 	mu       sync.RWMutex
 	replicas []meta.Replica // every replica, by the last refresh
 
-	// forceMu serializes the refreshes freshList forces, at most one per
-	// forcedRefreshEvery; forcedAt is the last one's start.
-	forceMu         sync.Mutex
+	// force (a semaphore of one) serializes the refreshes freshList forces,
+	// at most one per forcedRefreshEvery; forcedAt is the last one's start.
+	force           chan struct{}
 	forcedAt        time.Time
 	forcedRefreshes atomic.Int64 // for tests
 
@@ -96,7 +96,7 @@ func newReplication(cfg *config.Config, db *meta.DB, nodeID string, key []byte, 
 	}
 	return &replication{self: self, node: nodeID, advertise: cfg.Cluster.AdvertiseURL, dataDir: cfg.DataDir, db: db,
 		client: cluster.NewClient(self, sig, clientTLS), sig: sig, serverTLS: serverTLS,
-		log: log.With("replica", self), done: make(chan struct{})}, nil
+		log: log.With("replica", self), done: make(chan struct{}), force: make(chan struct{}, 1)}, nil
 }
 
 // clusterTLS builds the TLS of the internal port from cluster.tls: the
@@ -255,16 +255,22 @@ func (r *replication) touch(ctx context.Context) error {
 
 // refresh re-reads the replica list.
 func (r *replication) refresh(ctx context.Context) error {
+	_, err := r.reread(ctx)
+	return err
+}
+
+// reread reads the replica list, caches it and returns it.
+func (r *replication) reread(ctx context.Context) ([]meta.Replica, error) {
 	ctx, cancel := context.WithTimeout(ctx, replicaListMaxAge)
 	defer cancel()
 	list, err := r.db.ListReplicas(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	r.mu.Lock()
 	r.replicas = list
 	r.mu.Unlock()
-	return nil
+	return list, nil
 }
 
 // close stops the loop, closes every blob store of store (they wait for
@@ -383,9 +389,11 @@ func (s sessionRegistry) List(ctx context.Context, kind, repo string) ([]meta.Up
 	if err != nil {
 		return nil, err
 	}
-	live := liveReplicas(s.r.list())
+	cached := s.r.list()
+	live := liveReplicas(cached)
 	for _, x := range all {
-		if !live[x.Replica] {
+		// As sessionOwner: a decommissioned replica is final.
+		if p, _, known := ownerIn(cached, x.Replica); !live[x.Replica] && !(known && p.State == meta.ReplicaDecommissioned) {
 			live = liveReplicas(s.r.freshList(ctx))
 			break
 		}
@@ -421,20 +429,29 @@ func (l localStores) Local(name string) (blob.LocalBackend, bool) {
 }
 
 // freshList is the replica list read again now, unless another caller did
-// within forcedRefreshEvery (then that read's list): for a decision the
-// cache could get wrong, such as a replica that seems gone because its node
-// restarted since the last refresh. A failed read leaves the cached list.
+// within forcedRefreshEvery (then the cached list, which that read left):
+// for a decision the cache could get wrong, such as a replica that seems
+// gone because its node restarted since the last refresh. A caller waiting
+// for another's read gives up with ctx and gets the cached list, and so
+// does one whose read failed.
 func (r *replication) freshList(ctx context.Context) []meta.Replica {
-	r.forceMu.Lock()
-	defer r.forceMu.Unlock()
-	if time.Since(r.forcedAt) >= forcedRefreshEvery {
-		r.forcedAt = time.Now()
-		r.forcedRefreshes.Add(1)
-		if err := r.refresh(ctx); err != nil {
-			r.log.Debug("could not re-read the replica list", "err", logsafe.Err(err))
-		}
+	select {
+	case r.force <- struct{}{}:
+	case <-ctx.Done():
+		return r.list()
 	}
-	return r.list()
+	defer func() { <-r.force }()
+	if time.Since(r.forcedAt) < forcedRefreshEvery {
+		return r.list()
+	}
+	r.forcedAt = time.Now()
+	r.forcedRefreshes.Add(1)
+	list, err := r.reread(ctx)
+	if err != nil {
+		r.log.Debug("could not re-read the replica list", "err", logsafe.Err(err))
+		return r.list()
+	}
+	return list
 }
 
 // list is the cached replica list.
