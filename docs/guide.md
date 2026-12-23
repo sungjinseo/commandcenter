@@ -523,7 +523,7 @@ Docker의 기본 중지 대기 시간은 10초라서, 그 안에 끝나지 않�
   - `joining`: 새 디스크로 들어온 복제본입니다. 쓰기를 받지만 정족수에 세지 않습니다. 들어오고 1분이 지난 뒤 시작한 전체 점검(아래)을 마치면 스스로 `active`가 됩니다. 빈 새 설치라면 1분 남짓입니다.
   - `active`: 정족수에 셉니다.
   - `decommissioned`: 관리자가 제거한 복제본입니다. 쓰기 대상과 정족수에서 빠지고, 그 디스크로는 다시 시작하지 못합니다(`start it with an empty data directory`).
-- **복구**: 노드마다 자기 디스크를 스스로 채웁니다. 대기열은 2초마다 처리합니다. **전체 점검**은 시작할 때, 복제본이 `joining`일 때, 복구 모드를 끌 때, 복제본을 폐기해 `active` 수가 줄었을 때, 그리고 `cluster.repairEvery`(기본 하루)마다 돌며, DB가 참조하는 모든 blob과 로컬 디스크를 비교해 빠진 것을 받고, 다른 노드에만 있는 `meta/` 객체를 받습니다. 아무것도 참조하지 않고 1시간이 지난 로컬 blob은 `cluster.repairEvery`마다 도는 점검만 지웁니다. 시작할 때, `joining`일 때, 복구 모드를 끌 때, `active` 수가 줄었을 때의 점검은 채우기만 합니다(백업에서 복원한 DB로 노드가 뜨면 복구 모드를 켜기 전에 백업 뒤의 blob을 지우지 않도록). 지우는 조건은 compact 작업과 같습니다(복구 모드에서는 지우지 않고, reconcile 저널이 남기는 blob, store의 GC 범위, 진행 중인 Blob Store 이동을 똑같이 지킵니다). 다른 노드에서 받는 속도는 `cluster.repairRateMiB`(기본 100 MiB/s)로 제한합니다. 실패한 전체 점검은 1시간 뒤 다시 돕니다. `cluster.repairEvery`보다 자주 재시작하는 노드는 지우는 점검을 한 번도 돌리지 않습니다. 안전한 쪽이며, 참조 없는 blob은 다음 정기 점검까지 남아 있을 뿐입니다.
+- **복구**: 노드마다 자기 디스크를 스스로 채웁니다. 대기열은 2초마다 처리합니다. **전체 점검**은 시작할 때, 복제본이 `joining`일 때, 복구 모드를 끌 때, 복제본을 폐기해 `active` 수가 줄었을 때, 그리고 `cluster.repairEvery`(기본 하루)마다 돌며, DB가 참조하는 모든 blob과 로컬 디스크를 비교해 빠진 것을 받고, 다른 노드에만 있는 `meta/` 객체를 받습니다. 아무것도 참조하지 않고 1시간이 지난 로컬 blob은 `cluster.repairEvery`마다 도는 점검만 지웁니다. 시작할 때, `joining`일 때, 복구 모드를 끌 때, `active` 수가 줄었을 때의 점검은 채우기만 합니다(백업에서 복원한 DB로 노드가 뜨면 복구 모드를 켜기 전에 백업 뒤의 blob을 지우지 않도록). 지우는 조건은 compact 작업과 같습니다(복구 모드에서는 지우지 않고, reconcile 저널이 남기는 blob, store의 GC 범위, 진행 중인 Blob Store 이동을 똑같이 지킵니다). 다른 노드에서 받는 속도는 `cluster.repairRateMiB`(기본 100 MiB/s, `0`이면 제한 없음)로 제한합니다. 실패한 전체 점검은 1시간 뒤 다시 돕니다. `cluster.repairEvery`보다 자주 재시작하는 노드는 지우는 점검을 한 번도 돌리지 않습니다. 안전한 쪽이며, 참조 없는 blob은 다음 정기 점검까지 남아 있을 뿐입니다.
 - **compact**: 지금처럼 클러스터 전체에서 하나만 돌고, 지울 blob을 모든 복제본에서 "그 시각보다 오래됐으면" 지웁니다. 그사이 같은 내용이 다시 올라와 갱신된 사본은 남습니다.
 
 **장애 때 동작**(3대 기준)
@@ -639,7 +639,7 @@ Docker의 기본 중지 대기 시간은 10초라서, 그 안에 끝나지 않�
 | `cluster.advertiseURL` | 없음(복제 모드에서 필수) | 다른 노드가 이 노드의 내부 포트에 닿는 주소(`http(s)://호스트:포트`). 호스트 이름이 있어야 하고 사용자 정보, 쿼리, 조각은 안 됩니다. |
 | `cluster.tls.certFile`, `keyFile`, `caFile` | 없음 | 위의 cluster TLS |
 | `cluster.repairEvery` | `24h` | 전체 점검 주기 |
-| `cluster.repairRateMiB` | `100` | 복구가 다른 노드에서 받는 속도의 상한(MiB/s) |
+| `cluster.repairRateMiB` | `100` | 복구가 다른 노드에서 받는 속도의 상한(MiB/s). `0`은 제한 없음 |
 
 환경 변수 `COMMANDCENTER_CLUSTER_REPLICATION`(`true`, `false`, `1`, `0` 등), `COMMANDCENTER_CLUSTER_LISTEN`, `COMMANDCENTER_CLUSTER_ADVERTISE_URL`이 있으면 파일의 `cluster.replication`, `cluster.listen`, `cluster.advertiseURL`보다 우선합니다. `COMMANDCENTER_CLUSTER_REPLICATION=false`이면 파일에 `replication: true`가 있어도 복제 모드가 꺼집니다. 모든 노드에 같은 값을 주세요(Helm 차트는 이 변수들로 복제 모드를 켭니다).
 
@@ -1243,7 +1243,7 @@ commandcenter config apply -config /etc/commandcenter/config.yaml -f cc.yaml -pr
 | `secretKeyFile` | 경로 | 없음 | 저장된 비밀값(SMTP 비밀번호, LDAP bind 비밀번호, OIDC client secret, Crowd 애플리케이션 비밀번호, SAML SP 개인키, proxy `remoteAuth`, S3 blob store의 `secretAccessKey`, Azure blob store의 `accountKey`·`sasToken`·`clientSecret`, google blob store의 `accountKey` 등)을 암호화하는 키가 든 파일. 환경변수 `COMMANDCENTER_SECRET_KEY`로 줄 수도 있으며, 둘 다 주면 시작하지 않습니다. 없으면 비밀값을 평문으로 저장합니다. "저장된 비밀값 암호화" 참고. |
 | `exportRoot` | 경로 | 없음 | 저장소 내보내기·가져오기 작업이 읽고 쓰는 디렉터리(절대 경로). 환경변수 `COMMANDCENTER_EXPORT_ROOT`로 줄 수도 있으며, 둘 다 주면 시작하지 않습니다. 비우면 두 작업을 쓸 수 없습니다("저장소 내보내기와 가져오기" 참고). |
 | `recovery.atStart` | 불리언 | `false` | 시작할 때 작업 스케줄러보다 먼저 복구 모드를 켭니다(끄지는 않습니다). DB를 백업에서 복원한 뒤에 씁니다. 환경 변수 `COMMANDCENTER_RECOVERY_AT_START`가 파일보다 우선합니다("DB 복원 뒤 blob store와 맞추기" 참고). |
-| `cluster.*` | 맵 | 꺼짐 | 노드 간 blob 복제(복제 모드): `replication`, `listen`(`":8082"`), `advertiseURL`, `tls`, `repairEvery`(`24h`), `repairRateMiB`(`100`). 환경 변수 `COMMANDCENTER_CLUSTER_REPLICATION`, `COMMANDCENTER_CLUSTER_LISTEN`, `COMMANDCENTER_CLUSTER_ADVERTISE_URL`이 파일보다 우선합니다("공유 스토리지 없이(복제 모드)" 참고). |
+| `cluster.*` | 맵 | 꺼짐 | 노드 간 blob 복제(복제 모드): `replication`, `listen`(`":8082"`), `advertiseURL`, `tls`, `repairEvery`(`24h`), `repairRateMiB`(`100`, `0`은 제한 없음). 환경 변수 `COMMANDCENTER_CLUSTER_REPLICATION`, `COMMANDCENTER_CLUSTER_LISTEN`, `COMMANDCENTER_CLUSTER_ADVERTISE_URL`이 파일보다 우선합니다("공유 스토리지 없이(복제 모드)" 참고). |
 | `users` | 목록 | 없음 | (첫 시작 가져오기 전용) 사용자: `name`, `passwordHash`(bcrypt), `roles`. 가져온 사용자는 로컬 사용자가 됩니다. bcrypt 해시가 아닌 값(예: `config.example.yaml`의 `<commandcenter hash-password 출력값>`)은 비밀번호가 없는 것으로 봅니다. 그 사용자는 비밀번호로 로그인할 수 없고, 사용자 API의 `hasPassword`는 `false`이며, 서버가 시작할 때마다 그런 활성 사용자마다 WARN 로그(`local user cannot sign in with a password`)가 남습니다. 웹 UI나 `user reset-password`로 비밀번호를 정하세요. |
 | `roles` | 맵 | 없음 | (첫 시작 가져오기 전용) 역할 이름 → `write: [저장소 이름…]`. `"*"`는 모든 저장소. 가져올 때 항목마다 `repo:<이름>`(또는 `*`) 대상에 browse·read·add·edit·delete 전부를 주는 권한이 됩니다(예전의 쓰기는 삭제를 포함했습니다). |
 | `repositories` | 목록 | 없음 | 저장소 정의(아래 표). **첫 시작 때만** 읽어 DB로 가져옵니다. 이후에는 무시되므로 UI에서 관리합니다("저장소 관리" 참고). |

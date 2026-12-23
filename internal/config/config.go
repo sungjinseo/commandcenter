@@ -223,7 +223,7 @@ type Cluster struct {
 	AdvertiseURL  string     `yaml:"advertiseURL"` // where the other nodes reach this one; see ClusterAdvertiseURLEnv
 	TLS           ClusterTLS `yaml:"tls"`
 	RepairEvery   Duration   `yaml:"repairEvery"`   // how often every blob is checked (default 24h)
-	RepairRateMiB int        `yaml:"repairRateMiB"` // cap on receiving repaired blobs (default 100)
+	RepairRateMiB int        `yaml:"repairRateMiB"` // cap on receiving repaired blobs in MiB/s (default 100; 0: unlimited)
 }
 
 // ClusterTLS are the files of optional TLS between nodes.
@@ -522,7 +522,9 @@ func Parse(b []byte) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	var c Config
+	// Defaults a key's absence sets, where its zero value means something
+	// of its own: decoding leaves them unless the key is there.
+	c := Config{Cluster: Cluster{RepairRateMiB: 100}}
 	if err := decodeStrict(rest, &c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
@@ -642,9 +644,6 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Cluster.RepairEvery == 0 {
 		c.Cluster.RepairEvery = Duration(24 * time.Hour)
-	}
-	if c.Cluster.RepairRateMiB == 0 {
-		c.Cluster.RepairRateMiB = 100
 	}
 	for i := range c.Repositories {
 		ApplyRepositoryDefaults(&c.Repositories[i])

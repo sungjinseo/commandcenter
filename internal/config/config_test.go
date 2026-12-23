@@ -682,6 +682,12 @@ func TestClusterConfig(t *testing.T) {
 	if c.Cluster.Listen != ":8082" || c.Cluster.RepairEvery != Duration(24*time.Hour) || c.Cluster.RepairRateMiB != 100 {
 		t.Fatalf("defaults = %+v", c.Cluster)
 	}
+	// repairRateMiB defaults to 100 only when absent: 0 is unlimited.
+	for doc, want := range map[string]int{"cluster: {listen: \":8081\"}\n": 100, "cluster: {repairRateMiB: 0}\n": 0} {
+		if c, err := Parse([]byte(doc)); err != nil || c.Cluster.RepairRateMiB != want {
+			t.Fatalf("%q: repairRateMiB %d (%v), want %d", doc, c.Cluster.RepairRateMiB, err, want)
+		}
+	}
 	// With replication off the other keys are not checked.
 	if _, err := Parse([]byte("cluster: {listen: \":8081\"}\n")); err != nil {
 		t.Fatalf("off, same port: %v", err)
