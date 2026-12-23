@@ -3,7 +3,10 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -213,6 +216,47 @@ func TestReplicationConvertToGroup(t *testing.T) {
 			if st, out := do(t, "GET", n.url+"/repository/raw-o/"+p, "root", "", false); st != http.StatusOK || out != want {
 				t.Fatalf("node %s GET %s: %d %q", n.app.repl.self, p, st, out)
 			}
+		}
+	}
+}
+
+// Every node sweeps the stale temp files and upload sessions of its own
+// disk in the replication loop's hourly pass, not only the leader's tasks.
+func TestReplicationHourlySweepsTmp(t *testing.T) {
+	nodes := threeReplicas(t)
+	ctx := context.Background()
+	old := time.Now().Add(-48 * time.Hour)
+	var files []string
+	for _, n := range nodes {
+		tmp := filepath.Join(n.cfg.DataDir, "tmp")
+		for _, name := range []string{"up-stale", "ses-stale", "ses-stale.json"} {
+			p := filepath.Join(tmp, name)
+			if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(p, old, old); err != nil {
+				t.Fatal(err)
+			}
+			files = append(files, p)
+		}
+		fresh := filepath.Join(tmp, "up-fresh")
+		if err := os.WriteFile(fresh, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := os.Stat(fresh); err != nil {
+				t.Errorf("a fresh temp file went: %v", err)
+			}
+		})
+	}
+	for _, n := range nodes {
+		if err := n.app.repl.hourly(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range files {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s is still there: %v", p, err)
 		}
 	}
 }

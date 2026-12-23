@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -45,6 +46,7 @@ type replication struct {
 	advertise string
 	dataDir   string
 	db        *meta.DB
+	store     *repo.Store // the live blob stores, whose tmp/ the hourly pass sweeps; nil in tests that set none
 	client    *cluster.Client
 	sig       *cluster.Signer
 	serverTLS *tls.Config // nil: plain HTTP on the internal port
@@ -192,15 +194,16 @@ func (r *replication) run(ctx context.Context) {
 	}
 }
 
-// sessionExpireEvery is how often each node forgets the upload session rows
-// older than blob.SessionMaxAge and the backlog of decommissioned replicas
-// (hourly).
+// sessionExpireEvery is how often each node sweeps its stores' tmp/ and
+// forgets the upload session rows older than blob.SessionMaxAge and the
+// backlog of decommissioned replicas (hourly).
 const sessionExpireEvery = time.Hour
 
-// hourly is the loop's hourly cleanup: expireSessions, then the backlog
-// rows queued for a decommissioned replica (no node drains them) that a
-// write added while the decommission committed.
+// hourly is the loop's hourly cleanup: sweepTmp, expireSessions, then the
+// backlog rows queued for a decommissioned replica (no node drains them)
+// that a write added while the decommission committed.
 func (r *replication) hourly(ctx context.Context) error {
+	r.sweepTmp()
 	err := r.expireSessions(ctx)
 	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -209,6 +212,29 @@ func (r *replication) hourly(ctx context.Context) error {
 		r.log.Info("dropped the backlog of decommissioned replicas", "rows", n)
 	}
 	return errors.Join(err, perr)
+}
+
+// sweepTmp removes the stale temp files and upload sessions of every
+// store's tmp/ (blob.Store.SweepTmp). With replication each node's data
+// directory is its own, and so are its stores' tmp/ directories: the
+// leader's compaction and delete-temp-files tasks sweep only the leader's.
+// A failure is logged; the next pass retries.
+func (r *replication) sweepTmp() {
+	if r.store == nil {
+		return
+	}
+	for _, name := range r.store.StoreNames() {
+		bs := r.store.StoreByName(name)
+		if bs == nil {
+			continue
+		}
+		n, err := bs.SweepTmp()
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			r.log.Warn("could not sweep stale temp files", "blobStore", name, "removed", n, "err", logsafe.Err(err))
+		} else if n > 0 {
+			r.log.Info("removed stale temp files and upload sessions", "blobStore", name, "removed", n)
+		}
+	}
 }
 
 // expireSessions forgets the upload sessions started more than

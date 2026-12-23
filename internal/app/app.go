@@ -493,6 +493,7 @@ func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, r
 	store := &repo.Store{Blobs: blobs, DB: db, Now: time.Now}
 	if repl != nil {
 		store.Peers = repl // the file stores another node creates open replicated too
+		repl.store = store // its hourly pass sweeps their tmp/
 		store.WatchSessions(sessionRegistry{repl})
 	}
 	// Every commit of content rows is journaled into its blob store, from
