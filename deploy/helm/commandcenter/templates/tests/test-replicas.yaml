@@ -1,0 +1,40 @@
+{{- if include "commandcenter.replication" . }}
+{{- $fullname := include "commandcenter.fullname" . }}
+{{- $peers := include "commandcenter.peerService" . }}
+# Blob replication: every pod, by its stable name, takes writes (status/writable is 200 only while
+# a write quorum of active replicas is alive). The replica list itself (/-/api/replicas) needs an
+# admin, whose password the chart does not hold.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ $fullname }}-test-replicas
+  labels:
+    {{- include "commandcenter.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  containers:
+    {{- range $i := until (int (include "commandcenter.replicas" .)) }}
+    - name: writable-{{ $i }}
+      image: {{ include "commandcenter.image" $ | quote }}
+      imagePullPolicy: {{ $.Values.image.pullPolicy }}
+      args: ["healthcheck", "-url", "http://{{ $fullname }}-{{ $i }}.{{ $peers }}.{{ $.Release.Namespace }}.svc:8081/service/rest/v1/status/writable"]
+      securityContext:
+        {{- toYaml $.Values.securityContext | nindent 8 }}
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 32Mi
+    {{- end }}
+{{- end }}

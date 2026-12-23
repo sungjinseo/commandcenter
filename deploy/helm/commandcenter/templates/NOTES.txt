@@ -31,6 +31,12 @@ They need the same config and secret key, and clocks in sync (NTP). The admin UI
 The shared claim uses the cluster's default StorageClass. It must provide ReadWriteMany (NFS, CephFS, EFS).
 {{- end }}
 {{- end }}
+{{- if include "commandcenter.replication" . }}
+
+Blob replication (for testing; VMs are the production layout): {{ include "commandcenter.replicas" . }} pods, each with a volume of its own,
+copy the blobs to each other over port {{ .Values.replication.port }} of {{ include "commandcenter.peerService" . }}. The admin UI's System status
+(Cluster) and GET /-/api/replicas list the replicas; helm test checks that every pod takes writes.
+{{- end }}
 {{- if include "commandcenter.postgresql" . }}
 
 The metadata is in the bundled PostgreSQL {{ include "commandcenter.postgresql.fullname" . }} (one pod). Back it up with pg_dump:

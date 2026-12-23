@@ -94,65 +94,30 @@ jobs:
           tar -xzf kubeconform.tgz -C bin kubeconform
           echo "$PWD/bin" >>"$GITHUB_PATH"
       - name: helm lint, helm template, kubeconform
-        # Test values: the required ones (with the bundled PostgreSQL), the same with every optional
-        # value set, config.yaml from an existing Secret, and both of the first with several pods
-        # (high availability) on an external PostgreSQL, and several pods on the bundled one.
+        # Test values (test/helm/values): the required ones (with the bundled PostgreSQL), the same
+        # with every optional value set, config.yaml from an existing Secret, and both of the first
+        # with several pods (high availability) on an external PostgreSQL, several pods on the
+        # bundled one, and blob replication (a StatefulSet with a volume per pod).
         # -strict fails on unknown and duplicate fields.
         run: |
-          chart=deploy/helm/commandcenter out="$RUNNER_TEMP/rendered.yaml"
-          cat >"$RUNNER_TEMP/required.yaml" <<'EOF'
-          config:
-            baseURL: https://repo.example.com
-            adminPasswordHash: '$2a$10$7EqJtq98hPqEX7fNZaFWoO5bSrV1DmUFq3mvUvVeUoNhLKq0L5k1e'   # well-formed bcrypt test value; the schema checks the shape
-          EOF
-          cat >"$RUNNER_TEMP/full.yaml" <<'EOF'
-          imagePullSecrets: [{name: registry-login}]
-          config:
-            repositories: [{name: maven-central, format: maven, type: proxy, remote: "https://repo1.maven.org/maven2/"}]
-            extra: {maxUploadMiB: 2048}
-          secretKey: {existingSecret: commandcenter-secret-key}
-          proxy: {http: "http://proxy.example.com:3128", https: "http://proxy.example.com:3128", noProxy: ".svc,.cluster.local"}
-          extraEnv: [{name: TZ, value: Asia/Seoul}]
-          persistence: {storageClass: "-", annotations: {example.com/backup: "true"}}
-          service: {annotations: {example.com/owner: platform}}
-          s3: {enabled: true, port: 9000, region: eu-west-1, httpRoute: {enabled: true, hostnames: [s3.repo.example.com]}}
-          httpRoute: {enabled: true, parentRefs: [{name: traefik-gateway, namespace: traefik}], hostnames: [repo.example.com]}
-          ingress:
-            enabled: true
-            className: nginx
-            annotations: {nginx.ingress.kubernetes.io/proxy-body-size: "0"}
-            tls: [{secretName: repo-example-com-tls, hosts: [repo.example.com]}]
-          serviceAccount: {annotations: {example.com/owner: platform}}
-          podAnnotations: {example.com/owner: platform}
-          podLabels: {example.com/team: platform}
-          nodeSelector: {kubernetes.io/os: linux}
-          tolerations: [{key: dedicated, operator: Equal, value: registry, effect: NoSchedule}]
-          affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchExpressions: [{key: kubernetes.io/arch, operator: In, values: [amd64, arm64]}]}]}}}
-          priorityClassName: registry
-          extraVolumes: [{name: blobs, persistentVolumeClaim: {claimName: commandcenter-blobs}}]
-          extraVolumeMounts: [{name: blobs, mountPath: /blobs}]
-          postgresql:
-            networkPolicy: {enabled: true, allowFrom: [{podSelector: {matchLabels: {app: backup}}}]}
-            image: {digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"}
-            persistence: {storageClass: "-", size: 20Gi, annotations: {example.com/backup: "true"}}
-          EOF
-          cat >"$RUNNER_TEMP/ha.yaml" <<'EOF'
-          replicaCount: 3
-          database: {existingSecret: commandcenter-database}
-          persistence: {accessModes: [ReadWriteMany]}
-          EOF
+          chart=deploy/helm/commandcenter out="$RUNNER_TEMP/rendered.yaml" v=test/helm/values
           check() { # check <helm flags>: lint and render the chart with these values
             helm lint --strict "$chart" "$@"
             helm template cc "$chart" "$@" >>"$out"
           }
-          check -f "$RUNNER_TEMP/required.yaml"
-          check -f "$RUNNER_TEMP/required.yaml" -f "$RUNNER_TEMP/full.yaml"
+          check -f "$v/required.yaml"
+          check -f "$v/required.yaml" -f "$v/full.yaml"
           check --set config.existingSecret=commandcenter-config --set serviceAccount.create=false --set persistence.storageClass=fast
-          check -f "$RUNNER_TEMP/required.yaml" -f "$RUNNER_TEMP/ha.yaml"
-          check -f "$RUNNER_TEMP/required.yaml" -f "$RUNNER_TEMP/full.yaml" -f "$RUNNER_TEMP/ha.yaml"
-          check -f "$RUNNER_TEMP/required.yaml" --set replicaCount=3 --set "persistence.accessModes={ReadWriteMany}"
+          check -f "$v/required.yaml" -f "$v/ha.yaml"
+          check -f "$v/required.yaml" -f "$v/full.yaml" -f "$v/ha.yaml"
+          check -f "$v/required.yaml" --set replicaCount=3 --set "persistence.accessModes={ReadWriteMany}"
+          check -f "$v/required.yaml" -f "$v/replication.yaml"
+          check -f "$v/required.yaml" -f "$v/full.yaml" -f "$v/replication.yaml" --set replication.tls.secretName=cluster-tls
           # HTTPRoute is a Gateway API CRD, which kubeconform's built-in schemas do not hold; helm lint
           # and helm template above still render it.
           for k8s in $KUBERNETES_VERSIONS; do
             kubeconform -strict -summary -skip HTTPRoute -kubernetes-version "$k8s" "$out" deploy/kubernetes/commandcenter.yaml
           done
+      - name: Chart checks of blob replication
+        # Greps the replication render (StatefulSet, headless Service, probes, refused settings).
+        run: bash test/helm/replication-template.sh

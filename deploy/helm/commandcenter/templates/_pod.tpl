@@ -1,6 +1,7 @@
 {{/*
-The pod template of the StatefulSet (replicaCount 1) and of the Deployment (more): the same pod,
-whose data volume is the StatefulSet's claim template or the one claim all pods share.
+The pod template of the StatefulSet (replicaCount 1, or replication) and of the Deployment (more):
+the same pod, whose data volume is the StatefulSet's claim template or the one claim all pods share.
+With replication the pod also listens on the cluster port and advertises its stable name.
 */}}
 {{- define "commandcenter.podTemplate" -}}
 template:
@@ -59,6 +60,10 @@ template:
           - name: s3
             containerPort: {{ .Values.s3.port }}
           {{- end }}
+          {{- if include "commandcenter.replication" . }}
+          - name: cluster
+            containerPort: {{ .Values.replication.port }}
+          {{- end }}
         env:
           {{- with .Values.goMemLimit }}
           - name: GOMEMLIMIT
@@ -96,6 +101,15 @@ template:
                 name: {{ include "commandcenter.postgresql.fullname" . }}
                 key: url
           {{- end }}
+          {{- if include "commandcenter.replication" . }}
+          - name: POD_NAME
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.name
+          # Where the other pods reach this one: its name under the headless Service.
+          - name: COMMANDCENTER_CLUSTER_ADVERTISE_URL
+            value: {{ printf "%s://$(POD_NAME).%s.%s.svc:%v" (ternary "https" "http" (not (empty .Values.replication.tls.secretName))) (include "commandcenter.peerService" .) .Release.Namespace .Values.replication.port | quote }}
+          {{- end }}
           {{- with .Values.extraEnv }}
           {{- toYaml . | nindent 10 }}
           {{- end }}
@@ -107,9 +121,9 @@ template:
         startupProbe:
           {{- toYaml . | nindent 10 }}
         {{- end }}
-        {{- with .Values.readinessProbe }}
+        {{- with include "commandcenter.readinessProbe" . }}
         readinessProbe:
-          {{- toYaml . | nindent 10 }}
+          {{- . | nindent 10 }}
         {{- end }}
         {{- with .Values.livenessProbe }}
         livenessProbe:
@@ -124,6 +138,11 @@ template:
           # Temporary files; the root filesystem is read-only. Never a blob store.
           - name: tmp
             mountPath: /tmp
+          {{- if and (include "commandcenter.replication" .) .Values.replication.tls.secretName }}
+          - name: cluster-tls
+            mountPath: {{ include "commandcenter.clusterTLSDir" . }}
+            readOnly: true
+          {{- end }}
           {{- with .Values.extraVolumeMounts }}
           {{- toYaml . | nindent 10 }}
           {{- end }}
@@ -141,6 +160,11 @@ template:
               path: config.yaml
       - name: tmp
         emptyDir: {}
+      {{- if and (include "commandcenter.replication" .) .Values.replication.tls.secretName }}
+      - name: cluster-tls
+        secret:
+          secretName: {{ .Values.replication.tls.secretName }}
+      {{- end }}
       {{- with .Values.extraVolumes }}
       {{- toYaml . | nindent 6 }}
       {{- end }}
@@ -156,4 +180,20 @@ template:
     tolerations:
       {{- toYaml . | nindent 6 }}
     {{- end }}
+{{- end }}
+
+{{/*
+readinessProbe. With replication a node keeps serving reads without a write quorum, so the default
+path (status/writable, 503 without the quorum) becomes the read readiness /-/api/status/ready: two
+pods down must not take the third out of the Service. Another path set in values stays.
+*/}}
+{{- define "commandcenter.readinessProbe" -}}
+{{- with .Values.readinessProbe }}
+{{- $p := . }}
+{{- if and (include "commandcenter.replication" $) (eq (dig "httpGet" "path" "" .) "/service/rest/v1/status/writable") }}
+{{- $p = deepCopy . }}
+{{- $_ := set $p.httpGet "path" "/-/api/status/ready" }}
+{{- end }}
+{{- toYaml $p }}
+{{- end }}
 {{- end }}

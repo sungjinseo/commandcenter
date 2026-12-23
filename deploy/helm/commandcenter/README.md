@@ -4,7 +4,8 @@ Runs [Command Center](https://github.com/sungjinseo/commandcenter), a self-hoste
 Maven, npm, PyPI, Go modules and Cargo. By default as one pod: a StatefulSet with one replica and
 a ReadWriteOnce volume for `/data`, beside a bundled single-pod PostgreSQL that holds the metadata
 ([Database](#database)). With `replicaCount` above 1 the pods run active-active on that database
-and one ReadWriteMany volume: see [High availability](#high-availability).
+and one ReadWriteMany volume: see [High availability](#high-availability). `replication.enabled`
+gives every pod a volume of its own instead: see [Blob replication](#blob-replication-testing).
 
 The operations guide is [docs/guide.md](https://github.com/sungjinseo/commandcenter/blob/main/docs/guide.md)
 (Korean); its "Kubernetes" section explains the choices made here.
@@ -113,6 +114,7 @@ kubectl -n registry exec commandcenter-postgresql-0 -- pg_dump -U commandcenter 
 | `secretKey.existingSecret` | `""` | Secret with the key that encrypts stored SMTP, LDAP and remoteAuth passwords. Never remove or replace it without `commandcenter secret-key rotate` |
 | `image.tag`, `image.digest` | appVersion, `""` | Pin a version; add the digest cosign verified |
 | `replicaCount` | `1` | Above 1: active-active pods on PostgreSQL and a ReadWriteMany volume ([High availability](#high-availability)) |
+| `replication.enabled`, `port`, `tls.secretName` | `false`, `8082`, `""` | Blob replication between pods with a volume each, for testing ([Blob replication](#blob-replication-testing)) |
 | `database.existingSecret` | `""` | Secret with the URL of an external PostgreSQL (key `url`); empty uses the bundled one ([Database](#database)) |
 | `postgresql.enabled` | `true` | The bundled single-pod PostgreSQL, while `database.existingSecret` is empty |
 | `postgresql.networkPolicy.enabled`, `allowFrom` | `false`, `[]` | Lets only the server pods and these NetworkPolicy peers reach the bundled PostgreSQL. Needs a CNI that enforces NetworkPolicy; host-network pods are not stopped by one |
@@ -203,6 +205,35 @@ A one-time maintenance window:
 
 Back to one pod: `replicaCount: 1` renders the StatefulSet again, with a claim template of its own
 (or `persistence.existingClaim`), on the same PostgreSQL database.
+
+## Blob replication (testing)
+
+`replication.enabled: true` is for testing on Kubernetes; VMs, each with a disk of its own, are
+the recommended layout for production (the guide describes it). The chart renders a StatefulSet
+of `replicaCount` pods (`1`, the default, means 3; 2 is refused), each with a ReadWriteOnce claim
+from `persistence.size` and `storageClass`, that copy every blob to the others over
+`replication.port`. PostgreSQL stays shared, and every pod needs the same secret key
+(`secretKey.existingSecret`, required). The headless Service `<fullname>-replicas` gives the pods
+their stable names, which they advertise (`http://<pod>.<fullname>-replicas.<namespace>.svc:8082`);
+only it carries the cluster port, and a NetworkPolicy opens that port to the release's pods only.
+The readiness probe becomes `/-/api/status/ready`, so a pod keeps serving reads while a write
+quorum is missing. A PodDisruptionBudget lets a drain take one pod. Not with
+`persistence.existingClaim` or ReadWriteMany; with `config.existingSecret`, its config.yaml needs
+`cluster.replication: true` and `cluster.listen`. `replication.tls.secretName` (tls.crt, tls.key,
+ca.crt, a certificate for `*.<fullname>-replicas.<namespace>.svc`) makes the pods talk https.
+`helm test` checks that every pod takes writes.
+
+```yaml
+replication:
+  enabled: true
+secretKey:
+  existingSecret: commandcenter-secret-key
+database:
+  existingSecret: commandcenter-database   # or the bundled PostgreSQL
+persistence:
+  storageClass: <block storage class>
+  size: 100Gi
+```
 
 ## Coming from the Nexus Repository chart
 

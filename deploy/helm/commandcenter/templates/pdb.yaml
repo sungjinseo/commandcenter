@@ -1,4 +1,4 @@
-{{- if include "commandcenter.ha" . }}
+{{- if or (include "commandcenter.ha" .) (include "commandcenter.replication" .) }}
 # A node drain or cluster upgrade takes one pod at a time; the others keep serving.
 apiVersion: policy/v1
 kind: PodDisruptionBudget

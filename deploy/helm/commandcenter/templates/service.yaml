@@ -21,3 +21,24 @@ spec:
       port: {{ .Values.s3.port }}
       targetPort: s3
     {{- end }}
+{{- if include "commandcenter.replication" . }}
+---
+# Blob replication: the pods' stable names (<pod>.<this name>) and the cluster port, which only
+# the pods use; the Service above, the Ingress and the HTTPRoute never carry it. Unready pods are
+# listed too: a pod that is starting must reach the others to join.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "commandcenter.peerService" . }}
+  labels:
+    {{- include "commandcenter.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "commandcenter.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: cluster
+      port: {{ .Values.replication.port }}
+      targetPort: cluster
+{{- end }}

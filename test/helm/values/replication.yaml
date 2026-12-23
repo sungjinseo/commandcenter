@@ -1,0 +1,4 @@
+# Blob replication (testing on Kubernetes): replicaCount 1 (the default) means 3 pods.
+replication:
+  enabled: true
+secretKey: {existingSecret: commandcenter-secret-key}

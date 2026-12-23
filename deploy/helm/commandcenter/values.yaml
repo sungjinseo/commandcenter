@@ -12,6 +12,25 @@
 # window: docs/guide.md, "고가용성(여러 노드)" (한 대에서 여러 대로).
 replicaCount: 1
 
+# Blob replication between the pods, for testing on Kubernetes: VMs are the recommended layout
+# for production, and for S3 backups of a cluster (a store inside the cluster it backs up fails
+# with it). Every pod keeps the blobs on a ReadWriteOnce volume of its own (persistence.size and
+# storageClass, one claim per pod) and copies them to the others; PostgreSQL stays shared. Renders
+# a StatefulSet of replicaCount pods (1, the default, means 3; 2 is refused), the headless Service
+# <fullname>-replicas for the pods' stable names, a PodDisruptionBudget of one pod and a
+# NetworkPolicy that opens the cluster port to these pods only. Needs secretKey.existingSecret, the
+# same for every pod. Not with persistence.existingClaim or ReadWriteMany. With
+# config.existingSecret, put cluster.replication: true and cluster.listen (":<port>") in its
+# config.yaml yourself. Fixed at install, like the claims.
+replication:
+  enabled: false
+  # The port between the pods, on the headless Service only.
+  port: 8082
+  # A kubernetes.io/tls Secret with tls.crt, tls.key and ca.crt: the pods then talk https. The
+  # certificate must name every pod: *.<fullname>-replicas.<namespace>.svc.
+  tls:
+    secretName: ""
+
 image:
   repository: ghcr.io/sungjinseo/commandcenter
   # Defaults to the chart's appVersion. Pin a version; never use latest. Quote it ("1.10").
@@ -253,6 +272,8 @@ startupProbe:
 # its schema is compatible and its lock connection and change listener are up. Keep
 # it on status/writable with replicaCount above 1: the Service then drops a pod that lost the
 # database or is draining while the others serve.
+# With replication.enabled this default path becomes /-/api/status/ready (status/writable also
+# needs a write quorum of replicas, and two pods down must not take the third out of the Service).
 readinessProbe:
   httpGet:
     path: /service/rest/v1/status/writable
