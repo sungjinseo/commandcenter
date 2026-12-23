@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -774,5 +775,60 @@ func TestLocalOnly(t *testing.T) {
 	}
 	if _, err := plain.Stat(sums.SHA256); !errors.Is(err, blob.ErrNotFound) {
 		t.Errorf("RemoveIfOlder on a plain store is Remove: Stat = %v", err)
+	}
+}
+
+// RemoveIfOlder on a replicated store's local copy removes that copy only,
+// and keeps it when refreshed at or after the cutoff.
+func TestReplicatedLocalOnlyRemoveIfOlder(t *testing.T) {
+	f := newFakePeers([]string{"a", "b"})
+	s, root := replicatedOf(t, f)
+	sums, err := s.LocalOnly().Write(strings.NewReader("only here"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.seed("a", sums.SHA256, []byte("only here"), time.Now().Add(-2*time.Hour))
+	cutoff := time.Now().Add(-time.Hour)
+	if err := s.LocalOnly().RemoveIfOlder(sums.SHA256, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	if !localHas(t, s, sums.SHA256) {
+		t.Fatal("RemoveIfOlder removed a copy refreshed after the cutoff")
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	p := filepath.Join(root, "blobs", "sha256", sums.SHA256[:2], sums.SHA256[2:4], sums.SHA256)
+	if err := os.Chtimes(p, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LocalOnly().RemoveIfOlder(sums.SHA256, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	if localHas(t, s, sums.SHA256) {
+		t.Fatal("RemoveIfOlder kept an old copy")
+	}
+	if !f.has("a", sums.SHA256) {
+		t.Fatal("RemoveIfOlder on the local copy reached a peer")
+	}
+}
+
+// PutVerified replaces a local copy of another size (a truncated one).
+func TestLocalPutVerifiedReplacesWrongSize(t *testing.T) {
+	f := newFakePeers([]string{"a", "b"})
+	s, root := replicatedOf(t, f)
+	const body = "the whole content"
+	sha := sha256Hex(body)
+	p := filepath.Join(root, "blobs", "sha256", sha[:2], sha[2:4], sha)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("the whole"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lb, _ := s.LocalBackend()
+	if err := lb.PutVerified(strings.NewReader(body), sha, int64(len(body))); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(p); err != nil || string(got) != body {
+		t.Fatalf("local copy %q, %v; want %q", got, err, body)
 	}
 }

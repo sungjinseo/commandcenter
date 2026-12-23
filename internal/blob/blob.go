@@ -40,6 +40,9 @@ type Sums struct {
 type Store struct {
 	root string
 	be   backend
+	// replica: s is the local copy of a replicated store (LocalOnly), whose
+	// RemoveIfOlder keeps a copy refreshed at or after the cutoff.
+	replica bool
 }
 
 // backend holds committed blobs. put stores the closed, synced temp file tmp
@@ -458,8 +461,8 @@ func (s *Store) LocalOnly() *Store {
 }
 
 // RemoveIfOlder removes blob sha from every replica whose copy was not
-// modified at or after cutoff; on a store that is not replicated it is
-// Remove. Only the local removal's error is returned: a peer that cannot be
+// modified at or after cutoff; on a replicated store's LocalOnly, from this
+// node only, on the same condition; on any other store it is Remove. Only the local removal's error is returned: a peer that cannot be
 // reached keeps its copy for its own full check to remove.
 func (s *Store) RemoveIfOlder(sha string, cutoff time.Time) error {
 	if !validSHA(sha) {
@@ -467,6 +470,10 @@ func (s *Store) RemoveIfOlder(sha string, cutoff time.Time) error {
 	}
 	if r, ok := s.be.(*replicated); ok {
 		return r.removeIfOlder(sha, cutoff)
+	}
+	if d, ok := s.be.(dir); ok && s.replica {
+		_, err := local{s, d}.RemoveIfOlder(sha, cutoff)
+		return err
 	}
 	return s.be.remove(sha)
 }

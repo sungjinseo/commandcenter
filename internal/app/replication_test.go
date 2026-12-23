@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -324,6 +325,7 @@ type replicaNode struct {
 	cfg      *config.Config
 	url      string
 	internal *httptest.Server
+	down     atomic.Bool // the internal API answers 503 to everything
 }
 
 // replicationConfig is a config with a raw hosted repository and an admin
@@ -343,7 +345,14 @@ func replicationConfig(t *testing.T) *config.Config {
 func startReplica(t *testing.T, base *config.Config, dataDir string) (*replicaNode, error) {
 	t.Helper()
 	var h http.Handler = http.NotFoundHandler()
-	its := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { h.ServeHTTP(w, r) }))
+	n := &replicaNode{}
+	its := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n.down.Load() {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
 	cfg := *base
 	cfg.DataDir = dataDir
 	cfg.Cluster = config.Cluster{Replication: true, Listen: "127.0.0.1:0", AdvertiseURL: "http://" + its.Listener.Addr().String(),
@@ -361,7 +370,8 @@ func startReplica(t *testing.T, base *config.Config, dataDir string) (*replicaNo
 		its.Close()
 		a.Close()
 	})
-	return &replicaNode{app: a, cfg: &cfg, url: ts.URL, internal: its}, nil
+	n.app, n.cfg, n.url, n.internal = a, &cfg, ts.URL, its
+	return n, nil
 }
 
 // threeReplicas starts three nodes on one database, each on a data directory

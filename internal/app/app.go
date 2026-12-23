@@ -91,6 +91,7 @@ type App struct {
 	Node   string
 	member *meta.Member // the node's registration: Join (AsServer, or Serve) until Serve returns
 	repl   *replication // this node's replica of the file blob stores; nil without cluster.replication
+	repair *repairer    // fills and cleans repl's disk while Serve runs; nil without cluster.replication
 	log    *slog.Logger
 
 	// syncNodes's requests waiting for answers, by id, and answerSync's
@@ -241,6 +242,7 @@ func New(cfg *config.Config, log *slog.Logger, opts ...Option) (*App, error) {
 	a.member = member
 	if repl != nil {
 		a.repl = repl
+		a.repair = newRepairer(a, repl)
 		a.Internal = repl.handler(a.Store)
 		repl.start()
 	}
@@ -1017,6 +1019,9 @@ func (a *App) Serve(ctx context.Context) error {
 		// After the listeners and the tasks stopped, before the node leaves:
 		// the stores finish their peer uploads, then the replica is free.
 		defer a.repl.close(a.Store)
+		// The repair stops before the stores close.
+		a.repair.start()
+		defer a.repair.close()
 	}
 	srv := newHTTPServer(a.Handler)
 	// The counters are flushed periodically; the final flush runs on every way

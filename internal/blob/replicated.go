@@ -91,7 +91,7 @@ func OpenReplicated(root, storeName string, peers Peers) (*Store, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &replicated{d: dir{root}, local: &Store{root: root, be: dir{root}}, name: storeName, peers: peers, ctx: ctx, cancel: cancel, bad: map[string]bool{}}
+	r := &replicated{d: dir{root}, local: &Store{root: root, be: dir{root}, replica: true}, name: storeName, peers: peers, ctx: ctx, cancel: cancel, bad: map[string]bool{}}
 	s, err := open(root, r)
 	if err != nil {
 		cancel()
