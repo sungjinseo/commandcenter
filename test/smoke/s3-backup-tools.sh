@@ -17,7 +17,7 @@
 # the container HOST on the docker network NETWORK (port 9000) instead: the
 # bucket "backups" must exist there and SMOKE_S3_KEY ("<access key id>
 # <secret>") be a key that may write and delete in it. replication-smoke.sh
-# runs it so against its three nodes behind nginx.
+# runs it so against its three nodes behind HAProxy.
 #   SMOKE_BARMAN_IMAGE  PostgreSQL with barman-cloud
 #   SMOKE_K3S_IMAGE     the cluster
 #   SMOKE_VELERO_IMAGE, SMOKE_VELERO_PLUGIN_IMAGE

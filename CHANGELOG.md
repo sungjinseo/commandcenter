@@ -30,8 +30,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     on it. Installs that do not turn replication on are unchanged.
   - Helm chart: `replication.enabled` runs a StatefulSet of three pods, each with a ReadWriteOnce volume, for
     testing; VMs are the layout for production.
-  - The internal port takes as many connections as the public one: give a replicated node about twice the memory
+  - The internal port takes as many connections as the HTTP port: give a replicated node about twice the memory
     headroom above `GOMEMLIMIT` of a single node.
+  - Each node checks its disk against the database at start, on joining, when recovery mode is turned off and
+    every `cluster.repairEvery` (default 24h). Only the checks every `cluster.repairEvery` remove unreferenced
+    local blobs; the others only fill. After restoring PostgreSQL from a backup, turn recovery mode on before the
+    first of these checks and before the next compact task run, as the guide's restore steps say.
 
 ### Security
 
