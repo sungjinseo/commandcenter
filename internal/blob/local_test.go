@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -160,5 +161,58 @@ func TestLocalBackendOnlyForDirectories(t *testing.T) {
 	g := groupOf(t, blob.GroupConfig{Members: members("a")}, map[string]*blob.Store{"a": a})
 	if _, ok := g.LocalBackend(); ok {
 		t.Error("a group store has no local backend")
+	}
+}
+
+// A touch that reports the blob present is never undone by a concurrent
+// RemoveIfOlder whose cutoff precedes it.
+func TestLocalRemoveIfOlderRacesTouch(t *testing.T) {
+	s, lb, _ := localOf(t)
+	const data = "raced"
+	sha := sha256Hex(data)
+	old := time.Now().Add(-2 * time.Hour)
+	for i := range 200 {
+		if err := lb.PutVerified(strings.NewReader(data), sha, int64(len(data))); err != nil {
+			t.Fatal(err)
+		}
+		p, _ := s.LocalPath(sha)
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+		cutoff := time.Now().Add(-time.Hour)
+		var touched bool
+		var touchErr, removeErr error
+		var wg sync.WaitGroup
+		wg.Go(func() { touched, touchErr = lb.Touch(sha) })
+		wg.Go(func() { _, removeErr = lb.RemoveIfOlder(sha, cutoff) })
+		wg.Wait()
+		if touchErr != nil || removeErr != nil {
+			t.Fatal(touchErr, removeErr)
+		}
+		info, err := s.Stat(sha)
+		switch {
+		case touched && err != nil:
+			t.Fatalf("round %d: touch reported the blob present, then it was removed: %v", i, err)
+		case touched && info.ModTime.Before(cutoff):
+			t.Fatalf("round %d: touched blob kept the old mtime", i)
+		case !touched && err == nil:
+			t.Fatalf("round %d: the old copy survived a remove", i)
+		}
+	}
+}
+
+func TestLocalInvalidID(t *testing.T) {
+	s, lb, _ := localOf(t)
+	for name, err := range map[string]error{
+		"PutVerified":   lb.PutVerified(strings.NewReader(""), "nothex", 0),
+		"Touch":         func() error { _, err := lb.Touch("nothex"); return err }(),
+		"RemoveIfOlder": func() error { _, err := lb.RemoveIfOlder("nothex", time.Now()); return err }(),
+		"Open":          func() error { _, err := s.Open("nothex"); return err }(),
+		"PutMeta":       lb.PutMeta("a//b", nil),
+		"ListMeta":      lb.ListMeta("/abs", func(string) error { return nil }),
+	} {
+		if !errors.Is(err, blob.ErrInvalidID) {
+			t.Errorf("%s: %v, want ErrInvalidID", name, err)
+		}
 	}
 }

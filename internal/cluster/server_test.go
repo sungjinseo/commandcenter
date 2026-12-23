@@ -344,3 +344,24 @@ func TestTransferTimeout(t *testing.T) {
 		t.Errorf("transferTimeout(100 MiB) = %v", got)
 	}
 }
+
+func TestInternalInvalidID(t *testing.T) {
+	b := newNode(t, "b")
+	sig, _ := NewSigner(testSecret)
+	base := b.peer.URL + "/internal/v1/stores/default"
+	for _, r := range []struct{ method, url string }{
+		{http.MethodPut, base + "/blobs/nothex"},
+		{http.MethodGet, base + "/blobs/nothex"},
+		{http.MethodPost, base + "/blobs/nothex/touch"},
+		{http.MethodDelete, base + "/blobs/nothex?olderThan=0"},
+		{http.MethodPut, base + "/meta/a%20b?sha256=" + hexSHA([]byte("x"))},
+		{http.MethodGet, base + "/meta/a%20b"},
+		{http.MethodDelete, base + "/meta/a%20b"},
+		{http.MethodGet, base + "/meta?prefix=/abs"},
+	} {
+		if resp := do(t, sig, "b", r.method, r.url, []byte("x"), map[string]string{"X-CC-Size": "1"}); resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s %s = %d, want 400", r.method, r.url, resp.StatusCode)
+		}
+	}
+	noFiles(t, b)
+}

@@ -64,6 +64,17 @@ type metaBackend interface {
 	removeMeta(key string) error                             // a missing key is not an error
 }
 
+// ErrInvalidID matches the error for a malformed blob id or meta key.
+var ErrInvalidID = errors.New("invalid blob id or meta key")
+
+// invalidError is a malformed id or key, with its own message.
+type invalidError string
+
+func (e invalidError) Error() string        { return string(e) }
+func (e invalidError) Is(target error) bool { return target == ErrInvalidID }
+
+func invalidf(format string, args ...any) error { return invalidError(fmt.Sprintf(format, args...)) }
+
 // ErrNoMeta refuses a meta object on a store whose backend keeps none.
 var ErrNoMeta = errors.New("this blob store keeps no meta objects")
 
@@ -108,7 +119,7 @@ func (s *Store) metaBackend() (metaBackend, error) {
 // named object beside the blobs that Walk, Usage and GC never see.
 func (s *Store) PutMeta(key string, data []byte) error {
 	if !validMetaKey(key) {
-		return fmt.Errorf("invalid meta object key %q", key)
+		return invalidf("invalid meta object key %q", key)
 	}
 	mb, err := s.metaBackend()
 	if err != nil {
@@ -120,7 +131,7 @@ func (s *Store) PutMeta(key string, data []byte) error {
 // GetMeta reads the meta object key; ErrNotFound when there is none.
 func (s *Store) GetMeta(key string) ([]byte, error) {
 	if !validMetaKey(key) {
-		return nil, fmt.Errorf("invalid meta object key %q", key)
+		return nil, invalidf("invalid meta object key %q", key)
 	}
 	mb, err := s.metaBackend()
 	if err != nil {
@@ -133,7 +144,7 @@ func (s *Store) GetMeta(key string) ([]byte, error) {
 // prefix, in lexical order, until fn returns an error.
 func (s *Store) ListMeta(prefix string, fn func(key string) error) error {
 	if !validMetaPrefix(prefix) {
-		return fmt.Errorf("invalid meta object prefix %q", prefix)
+		return invalidf("invalid meta object prefix %q", prefix)
 	}
 	mb, err := s.metaBackend()
 	if err != nil {
@@ -145,7 +156,7 @@ func (s *Store) ListMeta(prefix string, fn func(key string) error) error {
 // RemoveMeta deletes the meta object key; a missing one is not an error.
 func (s *Store) RemoveMeta(key string) error {
 	if !validMetaKey(key) {
-		return fmt.Errorf("invalid meta object key %q", key)
+		return invalidf("invalid meta object key %q", key)
 	}
 	mb, err := s.metaBackend()
 	if err != nil {
@@ -335,6 +346,9 @@ func hashTo(w io.Writer, r io.Reader) (Sums, error) {
 // put moves the closed, synced file tmp with digests sums to its blob path.
 func (d dir) put(tmp string, sums Sums) error {
 	defer os.Remove(tmp)
+	mu := shaLock(sums.SHA256)
+	mu.Lock()
+	defer mu.Unlock()
 	dst := d.path(sums.SHA256)
 	// A size mismatch means the stored blob is corrupt (e.g. truncated by a
 	// crash); do not dedup against it, replace it with the fresh copy.
@@ -387,7 +401,7 @@ func (d dir) copyIn(src, dst string) error {
 // Open opens the blob with the given SHA-256 for reading.
 func (s *Store) Open(sha string) (File, error) {
 	if !validSHA(sha) {
-		return nil, fmt.Errorf("invalid blob id %q", sha)
+		return nil, invalidf("invalid blob id %q", sha)
 	}
 	return s.be.open(sha)
 }
@@ -413,7 +427,7 @@ func (s *Store) LocalPath(sha string) (path string, ok bool) {
 // Remove deletes the blob. Removing a missing blob is not an error.
 func (s *Store) Remove(sha string) error {
 	if !validSHA(sha) {
-		return fmt.Errorf("invalid blob id %q", sha)
+		return invalidf("invalid blob id %q", sha)
 	}
 	return s.be.remove(sha)
 }
@@ -479,7 +493,7 @@ func mapErr(err error) error {
 // is missing.
 func (s *Store) Stat(sha string) (Info, error) {
 	if !validSHA(sha) {
-		return Info{}, fmt.Errorf("invalid blob id %q", sha)
+		return Info{}, invalidf("invalid blob id %q", sha)
 	}
 	return s.be.stat(sha)
 }

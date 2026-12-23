@@ -71,6 +71,8 @@ func (s *server) local(w http.ResponseWriter, r *http.Request) (blob.LocalBacken
 func fail(w http.ResponseWriter, err error) {
 	code := http.StatusInternalServerError
 	switch {
+	case errors.Is(err, blob.ErrInvalidID):
+		code = http.StatusBadRequest
 	case errors.Is(err, blob.ErrNotFound):
 		code = http.StatusNotFound
 	case errors.Is(err, blob.ErrDigestMismatch):

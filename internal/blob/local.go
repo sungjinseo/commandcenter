@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"time"
 )
 
@@ -46,6 +48,16 @@ func (s *Store) LocalBackend() (LocalBackend, bool) {
 	return local{s, d}, true
 }
 
+// shaLocks serialize, per blob, the commit or mtime refresh of a directory
+// copy with RemoveIfOlder's age check and removal, within this process.
+var shaLocks [256]sync.Mutex
+
+// shaLock is the stripe of shaLocks for the valid blob id sha.
+func shaLock(sha string) *sync.Mutex {
+	b, _ := strconv.ParseUint(sha[:2], 16, 8)
+	return &shaLocks[b]
+}
+
 // local is LocalBackend over a directory store: blob ids and meta keys are
 // checked by the Store methods it calls.
 type local struct {
@@ -62,10 +74,10 @@ func (l local) RemoveMeta(key string) error                         { return l.s
 
 func (l local) PutVerified(r io.Reader, sha string, size int64) error {
 	if !validSHA(sha) {
-		return fmt.Errorf("invalid blob id %q", sha)
+		return invalidf("invalid blob id %q", sha)
 	}
 	if size < 0 {
-		return fmt.Errorf("invalid blob size %d", size)
+		return invalidf("invalid blob size %d", size)
 	}
 	f, err := os.CreateTemp(filepath.Join(l.s.root, "tmp"), tmpPrefix+"*")
 	if err != nil {
@@ -101,8 +113,11 @@ func (l local) PutVerified(r io.Reader, sha string, size int64) error {
 
 func (l local) Touch(sha string) (bool, error) {
 	if !validSHA(sha) {
-		return false, fmt.Errorf("invalid blob id %q", sha)
+		return false, invalidf("invalid blob id %q", sha)
 	}
+	mu := shaLock(sha)
+	mu.Lock()
+	defer mu.Unlock()
 	now := time.Now()
 	err := os.Chtimes(l.d.path(sha), now, now)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -112,6 +127,14 @@ func (l local) Touch(sha string) (bool, error) {
 }
 
 func (l local) RemoveIfOlder(sha string, cutoff time.Time) (bool, error) {
+	if !validSHA(sha) {
+		return false, invalidf("invalid blob id %q", sha)
+	}
+	// Held from the age check to the removal: a put or touch in between
+	// would otherwise lose the copy it just refreshed.
+	mu := shaLock(sha)
+	mu.Lock()
+	defer mu.Unlock()
 	info, err := l.s.Stat(sha)
 	if errors.Is(err, ErrNotFound) {
 		return true, nil
