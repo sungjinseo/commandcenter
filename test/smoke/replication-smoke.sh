@@ -10,12 +10,11 @@
 #      reach every node's disk
 #   3. chunked: a Docker upload in chunks whose requests the load balancer
 #      spreads over the nodes (they forward them to the node holding the
-#      session). Before the restarts: a node caches the replica list for up
-#      to 5 s, and until then answers a session of a node that just started
-#      as unknown
+#      session)
 #   4. one-down: with one node stopped uploads and downloads keep working and
-#      its copies are queued; started again, it drains the queue and has
-#      every blob
+#      its copies are queued; started again, three chunked uploads at once
+#      (the others' cached replica lists may still have it gone), then it
+#      drains the queue and has every blob
 #   5. two-down: with two nodes stopped downloads work, uploads and
 #      /service/rest/v1/status/writable answer 503, /-/api/status/ready 200
 #   6. replace: a node stopped, its replica decommissioned, its volume wiped;
@@ -169,6 +168,44 @@ test_eq() { [ "$("${@:2}")" = "$1" ]; }
 test_ne() { [ "$("${@:2}")" != "$1" ]; }
 ok() { echo "$1: ok ($((SECONDS - t0))s)"; }
 
+# loc: the Location header of the last response ($work/h), absolute.
+loc() {
+  local l
+  l="$(sed -n 's/^[Ll]ocation: *\([^[:space:]]*\).*/\1/p' "$work/h")"
+  case "$l" in /*) l="$lb$l" ;; esac
+  echo "$l"
+}
+# chunked_upload TAG: a Docker blob of 3 MiB uploaded in three PATCH chunks
+# (POST, PATCH x3, PUT: round robin puts them on different nodes), a config
+# and a manifest TAG naming it, the blob read back and on every disk.
+chunked_upload() {
+  local repo=docker-hosted/smoke/chunked tok auth layer cfg l i
+  tok="$(curl -fsS -u ci:smoke-pass "$lb/v2/token?service=$reg&scope=repository:$repo:pull,push" | sed 's/.*"token":"\([^"]*\)".*/\1/')"
+  auth="Authorization: Bearer $tok"
+  rnd layer.bin 3145728
+  layer="$(sha "$work/layer.bin")"
+  curl -fsS -o "$work/resp" -D "$work/h" -H "$auth" -X POST "$lb/v2/$repo/blobs/uploads/" || fail "start the upload"
+  for i in 0 1 2; do
+    l="$(loc)"
+    dd if="$work/layer.bin" of="$work/chunk" bs=1048576 skip="$i" count=1 2>/dev/null
+    curl -fsS -o "$work/resp" -D "$work/h" -H "$auth" -X PATCH -H 'Content-Type: application/octet-stream' \
+      -H "Content-Range: $((i << 20))-$((((i + 1) << 20) - 1))" --data-binary "@$work/chunk" "$l" || fail "chunk $i"
+  done
+  l="$(loc)"
+  case "$l" in *\?*) l="$l&" ;; *) l="$l?" ;; esac
+  [ "$(code -X PUT -H "$auth" "${l}digest=sha256:$layer")" = 201 ] || fail "finish the upload"
+  printf '{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:%s"]}}' "$layer" > "$work/config.json"
+  cfg="$(sha "$work/config.json")"
+  [ "$(code -X POST -H "$auth" -H 'Content-Type: application/octet-stream' --data-binary "@$work/config.json" "$lb/v2/$repo/blobs/uploads/?digest=sha256:$cfg")" = 201 ] ||
+    fail "upload the config"
+  printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:%s","size":%d},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:%s","size":3145728}]}' \
+    "$cfg" "$(wc -c < "$work/config.json")" "$layer" > "$work/manifest.json"
+  [ "$(code -X PUT -H "$auth" -H 'Content-Type: application/vnd.oci.image.manifest.v1+json' --data-binary "@$work/manifest.json" "$lb/v2/$repo/manifests/$1")" = 201 ] ||
+    fail "put the manifest"
+  curl -fsS -H "$auth" "$lb/v2/$repo/blobs/sha256:$layer" | cmp - "$work/layer.bin" || fail "download the layer"
+  poll 30 "the layer on every disk" on_disks "1 2 3" "$layer" "$cfg"
+}
+
 docker build -q -t "$image" . >/dev/null
 hash="$(printf 'smoke-pass\n' | docker run --rm -i "$image" hash-password)"
 CC_SECRET_KEY="$(head -c 32 /dev/urandom | base64)"
@@ -223,37 +260,10 @@ ok uploads
 echo "== chunked: a Docker upload in three chunks over the nodes"
 t0=$SECONDS
 before="$(forwards docker)"
-repo=docker-hosted/smoke/chunked
-tok="$(curl -fsS -u ci:smoke-pass "$lb/v2/token?service=$reg&scope=repository:$repo:pull,push" | sed 's/.*"token":"\([^"]*\)".*/\1/')"
-auth="Authorization: Bearer $tok"
-rnd layer.bin 3145728
-layer="$(sha "$work/layer.bin")"
-loc() { sed -n 's/^[Ll]ocation: *\([^[:space:]]*\).*/\1/p' "$work/h"; }
-curl -fsS -o "$work/resp" -D "$work/h" -H "$auth" -X POST "$lb/v2/$repo/blobs/uploads/" || fail "start the upload"
-for i in 0 1 2; do
-  l="$(loc)"
-  case "$l" in /*) l="$lb$l" ;; esac
-  dd if="$work/layer.bin" of="$work/chunk" bs=1048576 skip="$i" count=1 2>/dev/null
-  curl -fsS -o "$work/resp" -D "$work/h" -H "$auth" -X PATCH -H 'Content-Type: application/octet-stream' \
-    -H "Content-Range: $((i << 20))-$((((i + 1) << 20) - 1))" --data-binary "@$work/chunk" "$l" || fail "chunk $i"
-done
-l="$(loc)"
-case "$l" in /*) l="$lb$l" ;; esac
-case "$l" in *\?*) l="$l&" ;; *) l="$l?" ;; esac
-[ "$(code -X PUT -H "$auth" "${l}digest=sha256:$layer")" = 201 ] || fail "finish the upload"
-printf '{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":["sha256:%s"]}}' "$layer" > "$work/config.json"
-cfg="$(sha "$work/config.json")"
-[ "$(code -X POST -H "$auth" -H 'Content-Type: application/octet-stream' --data-binary "@$work/config.json" "$lb/v2/$repo/blobs/uploads/?digest=sha256:$cfg")" = 201 ] ||
-  fail "upload the config"
-printf '{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:%s","size":%d},"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"sha256:%s","size":3145728}]}' \
-  "$cfg" "$(wc -c < "$work/config.json")" "$layer" > "$work/manifest.json"
-[ "$(code -X PUT -H "$auth" -H 'Content-Type: application/vnd.oci.image.manifest.v1+json' --data-binary "@$work/manifest.json" "$lb/v2/$repo/manifests/1")" = 201 ] ||
-  fail "put the manifest"
-curl -fsS -H "$auth" "$lb/v2/$repo/blobs/sha256:$layer" | cmp - "$work/layer.bin" || fail "download the layer"
+chunked_upload 1
 after="$(forwards docker)"
 echo "Docker upload requests forwarded to the session's node: $((after - before))"
 [ "$((after - before))" -gt 0 ] || fail "no chunk went to another node than the one holding the upload"
-poll 30 "the layer on every disk" on_disks "1 2 3" "$layer" "$cfg"
 ok chunked
 
 echo "== one-down: cc2 stopped"
@@ -279,6 +289,11 @@ echo "copies queued for cc2's replica $id2: $queued"
 echo "== one-down: cc2 started again"
 dc start cc2 >/dev/null 2>&1
 poll 60 "cc2 live and active" all_active 3
+# At once: the others' cached replica lists may still have cc2 gone, and
+# a session cc2 holds must be forwarded to it all the same.
+before="$(forwards docker)"
+for n in 2 3 4; do chunked_upload "$n"; done
+echo "Docker upload requests forwarded right after cc2 came back: $(($(forwards docker) - before))"
 poll 60 "cc2's queue drained" test_eq 0 backlog "$id2"
 poll 30 "the uploads on cc2's disk" on_disks 2 "$(sha "$work/c-raw.bin")" "$(sha "$work/c-s3.bin")"
 poll 30 "the same blobs on every disk" same_blobs
