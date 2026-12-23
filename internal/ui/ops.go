@@ -207,6 +207,11 @@ func (u *UI) prometheusText(ctx context.Context) ([]byte, error) {
 		}
 		p.sample("commandcenter_health_check", v, "name", c.Name)
 	}
+	if u.Replication != nil {
+		if err := u.replicationMetrics(ctx, &p); err != nil {
+			return nil, err
+		}
+	}
 	u.reconcileMetrics(&p)
 	return p.b.Bytes(), nil
 }

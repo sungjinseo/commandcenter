@@ -53,6 +53,12 @@ type Peers interface {
 	Queue(store, sha string, missing []PeerRef)
 }
 
+// QuorumObserver is told of each write a replicated store refused with
+// ErrNoQuorum, when its Peers implements it (for a metric).
+type QuorumObserver interface {
+	NoQuorum(store string)
+}
+
 // ErrNoQuorum fails a write that fewer than Quorum active replicas stored.
 var ErrNoQuorum = errors.New("not enough replicas to store the blob")
 
@@ -193,6 +199,9 @@ func (r *replicated) fanOut(selfOK bool, send func(ctx context.Context, p PeerRe
 	}
 	if count < need {
 		cancel()
+		if o, ok := r.peers.(QuorumObserver); ok {
+			o.NoQuorum(r.name)
+		}
 		return nil, fmt.Errorf("%w: %d of the %d copies needed are stored: %w", ErrNoQuorum, count, need, errors.Join(errs...))
 	}
 	// The results already in are not missing.

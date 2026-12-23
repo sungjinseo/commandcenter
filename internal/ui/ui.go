@@ -63,6 +63,9 @@ type UI struct {
 	Deleters   *cleanup.Registry       // component deletes in hosted repositories; nil serves 501
 	Webhooks   *webhook.Dispatcher     // webhook delivery and reload after a change; nil serves 501
 	Vuln       *vuln.Service           // vulnerability data and the proxy firewall; nil serves 501
+	// Replication is blob replication between the nodes (replicas.go);
+	// nil with cluster.replication off.
+	Replication Replication
 
 	// Remote reports a proxy's live remote state (proxy.Fetcher.Remote);
 	// nil shows none.

@@ -253,6 +253,7 @@ func New(cfg *config.Config, log *slog.Logger, opts ...Option) (*App, error) {
 			apis["s3"] = a.S3
 		}
 		a.Internal = repl.handler(a.Store, cluster.ForwardTarget(apis))
+		a.UI.Replication = replicationAdmin{a}
 		repl.start()
 	}
 	return a, nil

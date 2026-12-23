@@ -21,6 +21,7 @@ import (
 	"commandcenter/internal/cluster"
 	"commandcenter/internal/meta"
 	"commandcenter/internal/repo"
+	"commandcenter/internal/ui"
 )
 
 // Upload sessions in replication mode: each stays on the node that started
@@ -120,6 +121,11 @@ func TestForwardDockerChunked(t *testing.T) {
 	c.want(t, "PUT", loc+"?digest=sha256:"+sha256Hex(all), parts[2], ok(201))
 	if owner := sessionOwner(t, nodes[0], cluster.KindDocker, id); owner != "" {
 		t.Errorf("finished session still owned by %q", owner)
+	}
+	okDocker := ui.ForwardKey{Kind: cluster.KindDocker, Result: "ok"}
+	if fb, fc, fa := nodes[1].app.repl.stats.counters().Forwards, nodes[2].app.repl.stats.counters().Forwards,
+		nodes[0].app.repl.stats.counters().Forwards; fb[okDocker] != 3 || fc[okDocker] != 1 || len(fa) != 0 {
+		t.Errorf("forward counts: B %v, C %v, A %v", fb, fc, fa)
 	}
 	sha := sha256Hex(all)
 	copies := 0

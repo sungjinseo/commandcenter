@@ -93,19 +93,19 @@ func TestRegisterReplica(t *testing.T) {
 	if _, err := db.sql.db.Exec(`UPDATE replicas SET last_seen = 1`); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.TouchReplica(ctx, "r1", "n1"); !errors.Is(err, ErrReplicaInUse) {
+	if err := db.TouchReplica(ctx, "r1", "n1", -1); !errors.Is(err, ErrReplicaInUse) {
 		t.Fatalf("touch by the replaced node: %v", err)
 	}
 	if list, err := db.ListReplicas(ctx); err != nil || !list[0].LastSeen.Equal(time.UnixMilli(1)) {
 		t.Fatalf("the replaced node renewed the row: %+v, %v", list, err)
 	}
-	if err := db.TouchReplica(ctx, "r1", "n2"); err != nil {
+	if err := db.TouchReplica(ctx, "r1", "n2", -1); err != nil {
 		t.Fatal(err)
 	}
 	if list, err := db.ListReplicas(ctx); err != nil || !list[0].LastSeen.After(time.UnixMilli(1)) {
 		t.Fatalf("after touch: %+v, %v", list, err)
 	}
-	if err := db.TouchReplica(ctx, "nope", "n2"); !errors.Is(err, ErrNotFound) {
+	if err := db.TouchReplica(ctx, "nope", "n2", -1); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("touch of an unknown replica: %v", err)
 	}
 }
@@ -367,5 +367,63 @@ func TestActivateReplica(t *testing.T) {
 	}
 	if got["r1"] != ReplicaActive || got["r2"] != ReplicaDecommissioned {
 		t.Fatalf("states %v", got)
+	}
+}
+
+// The heartbeat records the replica's free disk space; -1 until it does.
+func TestReplicaDiskFree(t *testing.T) {
+	db := openTest(t)
+	r, err := db.RegisterReplica(ctx, "r1", "http://a:1", "n1")
+	if err != nil || r.DiskFree != -1 {
+		t.Fatalf("new replica: %+v, %v", r, err)
+	}
+	if err := db.TouchReplica(ctx, "r1", "n1", 12345); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := db.ListReplicas(ctx); err != nil || list[0].DiskFree != 12345 {
+		t.Fatalf("after touch: %+v, %v", list, err)
+	}
+}
+
+// Decommissioning leaves at least two active replicas, drops the backlog
+// queued for the replica and is idempotent.
+func TestDecommissionReplica(t *testing.T) {
+	db := openTest(t)
+	for _, id := range []string{"r1", "r2", "r3", "r4"} {
+		if _, err := db.RegisterReplica(ctx, id, "http://"+id, "n-"+id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []string{"r1", "r2", "r3"} {
+		if err := db.SetReplicaState(ctx, id, ReplicaActive); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.QueueReplication(ctx, []BacklogItem{{Store: "default", SHA256: "aa", Replica: "r3"},
+		{Store: "default", SHA256: "bb", Replica: "r3"}, {Store: "default", SHA256: "aa", Replica: "r1"}}); err != nil {
+		t.Fatal(err)
+	}
+	active, changed, err := db.DecommissionReplica(ctx, "r3")
+	if err != nil || active != 2 || !changed {
+		t.Fatalf("decommission r3: %d %v %v", active, changed, err)
+	}
+	if got, err := db.BacklogLen(ctx); err != nil || !reflect.DeepEqual(got, map[string]int64{"r1": 1}) {
+		t.Fatalf("backlog after decommission: %v, %v", got, err)
+	}
+	if active, changed, err := db.DecommissionReplica(ctx, "r3"); err != nil || active != 2 || changed {
+		t.Fatalf("again: %d %v %v", active, changed, err)
+	}
+	// A joining replica goes whatever the count; an active one would leave one.
+	if active, changed, err := db.DecommissionReplica(ctx, "r4"); err != nil || active != 2 || !changed {
+		t.Fatalf("decommission joining r4: %d %v %v", active, changed, err)
+	}
+	if _, _, err := db.DecommissionReplica(ctx, "r2"); !errors.Is(err, ErrTooFewReplicas) {
+		t.Fatalf("decommission leaving one active: %v", err)
+	}
+	if list, err := db.ListReplicas(ctx); err != nil || list[1].State != ReplicaActive {
+		t.Fatalf("the refused decommission changed r2: %+v, %v", list, err)
+	}
+	if _, _, err := db.DecommissionReplica(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown replica: %v", err)
 	}
 }

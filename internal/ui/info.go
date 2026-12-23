@@ -467,6 +467,9 @@ func (u *UI) healthChecks(rctx context.Context) []check {
 			return true, msg
 		}))
 	}
+	if u.Replication != nil {
+		checks = append(checks, runCheck("Blob replication", u.checkReplication(rctx)))
+	}
 	checks = append(checks, runCheck("Repositories", u.checkRepositories))
 	if u.Auth.Snapshot().RealmEnabled(meta.RealmCrowd) {
 		checks = append(checks, runCheck("Crowd reachable", u.crowdCheck(rctx)))

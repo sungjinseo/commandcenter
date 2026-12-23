@@ -483,7 +483,9 @@ async function viewSysInfo(view) {
 
 async function viewNodes(view) {
   const isLive = alive();
-  const [d, td] = await Promise.all([api("nodes"), api("tasks").catch(() => null)]);
+  // replicas: 404 unless blob replication (cluster.replication) is on.
+  const [d, td, rd] = await Promise.all([api("nodes"), api("tasks").catch(() => null),
+    api("replicas").catch((e) => { if (e.status !== 404) handleError(e); return null; })]);
   if (!isLive()) return;
   const tasks = new Map(((td && td.tasks) || []).map((x) => [x.id, x]));
   const taskCell = (id) => (!id ? dash : tasks.has(id) ? h("a", { href: "#admin/system/tasks:" + enc(id) }, taskName(tasks.get(id))) : h("code", null, id));
@@ -497,7 +499,41 @@ async function viewNodes(view) {
       [yes(n.alive, "green")], [yes(n.draining, "amber")], [yes(n.leader, null)],
       [taskCell(n.runningTask)],
     ])), t("nodes.none")));
-  put(view, pageHead(t("nav.nodes"), sub(t("nodes.sub"))), c);
+  put(view, pageHead(t("nav.nodes"), sub(t("nodes.sub"))), c, rd ? replicasCard(view, rd, yes) : null);
+}
+
+// replicasCard lists the replicas of the file blob stores, with a
+// decommission button for the others not removed yet.
+function replicasCard(view, d, yes) {
+  const STATE = { active: ["repl.active", "green"], joining: ["repl.joining", "amber"], decommissioned: ["repl.decommissioned", null] };
+  const stateBadge = (s) => (STATE[s] ? badge(t(STATE[s][0]), STATE[s][1]) : badge(s));
+  const c = card(t("repl.title"), d.quorum ? t("repl.sub") : t("repl.noQuorum"), null);
+  c.appendChild(tbl([t("repl.id"), t("repl.node"), t("repl.url"), t("col.status"), t("nodes.alive"), t("repl.lastSeen"), t("repl.backlog"), t("repl.diskFree"), ""],
+    (d.replicas || []).map((x) => {
+      let act = null;
+      if (x.id !== d.self && x.state !== "decommissioned") {
+        act = button(t("repl.decommission"), "small danger");
+        act.addEventListener("click", async () => {
+          if (!(await confirmDelete(t("repl.decText", { id: x.id, url: x.advertiseURL }), t("repl.decTitle"), t("repl.decommission")))) return;
+          act.disabled = true;
+          try {
+            await api("replicas/" + encSeg(x.id) + "/decommission", { method: "POST" });
+          } catch (e) {
+            act.disabled = false;
+            handleError(e);
+            return;
+          }
+          viewNodes(view).catch(handleError);
+        });
+      }
+      return row([
+        [[h("code", null, x.id), x.id === d.self ? [" ", badge(t("nodes.self"), "blue")] : null], "name"],
+        [x.node ? h("code", null, x.node) : dash], [x.advertiseURL || dash, "mono"], [stateBadge(x.state)],
+        [yes(x.alive, "green")], [fmtDate(x.lastSeen), "nowrap"], [fmtNum(x.backlog), "num"],
+        [x.diskFree === null || x.diskFree === undefined ? dash : fmtBytes(x.diskFree), "num"], [act],
+      ]);
+    }), t("repl.none")));
+  return c;
 }
 
 // ---- API: a readable view of the OpenAPI document ---------------------------------------

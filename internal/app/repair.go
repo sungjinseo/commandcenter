@@ -465,6 +465,8 @@ func (r *repairer) fetch(ctx context.Context, pass *repairPass, store string, lb
 		err = lb.PutVerified(r.rate.reader(ctx, body), sha, n)
 		body.Close()
 		if err == nil {
+			r.repl.stats.repairedBlobs.Add(1)
+			r.repl.stats.repairedBytes.Add(n)
 			return true, nil
 		}
 		if ctx.Err() != nil {

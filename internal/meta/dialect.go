@@ -412,7 +412,8 @@ CREATE TABLE IF NOT EXISTS task_runs(
 CREATE INDEX IF NOT EXISTS reconcile_items_pending ON reconcile_items(blob_sha256) WHERE state IN ('PLANNED', 'FAILED');
 CREATE TABLE IF NOT EXISTS replicas(
   id TEXT COLLATE "C" PRIMARY KEY, advertise_url TEXT COLLATE "C" NOT NULL, node_id TEXT COLLATE "C" NOT NULL,
-  state TEXT COLLATE "C" NOT NULL, last_seen BIGINT NOT NULL, created_at BIGINT NOT NULL);
+  state TEXT COLLATE "C" NOT NULL, last_seen BIGINT NOT NULL, created_at BIGINT NOT NULL, disk_free BIGINT NOT NULL DEFAULT -1);
+ALTER TABLE replicas ADD COLUMN IF NOT EXISTS disk_free BIGINT NOT NULL DEFAULT -1;
 CREATE TABLE IF NOT EXISTS replication_backlog(
   store TEXT COLLATE "C" NOT NULL, sha256 TEXT COLLATE "C" NOT NULL, replica TEXT COLLATE "C" NOT NULL,
   queued_at BIGINT NOT NULL, PRIMARY KEY(replica, store, sha256));

@@ -38,6 +38,7 @@ type replication struct {
 	self      string // the replica id (cluster.LoadReplicaID)
 	node      string // this process's node id
 	advertise string
+	dataDir   string
 	db        *meta.DB
 	client    *cluster.Client
 	sig       *cluster.Signer
@@ -52,6 +53,8 @@ type replication struct {
 	// lost: another node holds the replica now (TouchReplica said so). This
 	// node neither counts itself nor reports a quorum until a touch succeeds.
 	lost atomic.Bool
+
+	stats replicationStats // replication_admin.go
 
 	loop     sync.Once
 	stop     context.CancelFunc
@@ -80,7 +83,7 @@ func newReplication(cfg *config.Config, db *meta.DB, nodeID string, key []byte, 
 	if err != nil {
 		return nil, err
 	}
-	return &replication{self: self, node: nodeID, advertise: cfg.Cluster.AdvertiseURL, db: db,
+	return &replication{self: self, node: nodeID, advertise: cfg.Cluster.AdvertiseURL, dataDir: cfg.DataDir, db: db,
 		client: cluster.NewClient(self, sig, clientTLS), sig: sig, serverTLS: serverTLS,
 		log: log.With("replica", self), done: make(chan struct{})}, nil
 }
@@ -145,7 +148,7 @@ func (r *replication) run(ctx context.Context) {
 	defer close(r.done)
 	tick := time.NewTicker(min(replicaListMaxAge, meta.HeartbeatEvery))
 	defer tick.Stop()
-	var touched, expired time.Time
+	var touched, expired, sampled time.Time
 	failing := false
 	for {
 		select {
@@ -163,6 +166,12 @@ func (r *replication) run(ctx context.Context) {
 			r.log.Warn("could not renew this replica's registration or re-read the replica list; the loaded list stays in force", "err", logsafe.Err(err))
 		}
 		failing = err != nil
+		if time.Since(sampled) >= backlogSampleEvery {
+			sampled = time.Now()
+			if err := r.sampleBacklog(ctx); err != nil && ctx.Err() == nil {
+				r.log.Debug("could not sample the replication backlog", "err", logsafe.Err(err))
+			}
+		}
 		if time.Since(expired) >= sessionExpireEvery {
 			expired = time.Now()
 			if err := r.expireSessions(ctx); err != nil && ctx.Err() == nil {
@@ -201,7 +210,7 @@ func (r *replication) touch(ctx context.Context) error {
 	if !registered {
 		return nil
 	}
-	err := r.db.TouchReplica(ctx, r.self, r.node)
+	err := r.db.TouchReplica(ctx, r.self, r.node, r.diskFree())
 	if errors.Is(err, meta.ErrNotFound) {
 		_, err = r.db.RegisterReplica(ctx, r.self, r.advertise, r.node)
 	}
@@ -286,7 +295,9 @@ func (r *replication) handler(store *repo.Store, forward http.Handler) http.Hand
 // forwarder wraps h, the handler of api ("public" or "s3"), so that the
 // requests of an upload session another replica holds go there.
 func (r *replication) forwarder(api string, sessionOf func(*http.Request) (string, string, bool), h http.Handler) http.Handler {
-	return cluster.Forwarder(api, r.self, sessionOf, r.sessionOwner, r.sig, r.client.HTTP(), h)
+	hc := r.client.HTTP()
+	hc.Transport = countForwards{rt: hc.Transport, kind: forwardKind(api), stats: &r.stats}
+	return cluster.Forwarder(api, r.self, sessionOf, r.sessionOwner, r.sig, hc, h)
 }
 
 // sessionOwner is the replica that holds a session, when it is another
@@ -418,8 +429,18 @@ func (r *replication) Targets() (active, joining []blob.PeerRef, activeCount int
 
 func peer(p blob.PeerRef) cluster.Peer { return cluster.Peer{ID: p.ID, URL: p.URL} }
 
+// countFailure counts err against peer p with count, unless ctx ended: the
+// store cancels the uploads of a write that failed, and all on close.
+func (r *replication) countFailure(ctx context.Context, p blob.PeerRef, err error, count func(string)) {
+	if err != nil && ctx.Err() == nil {
+		count(p.ID)
+	}
+}
+
 func (r *replication) Put(ctx context.Context, p blob.PeerRef, store, sha string, size int64, open func() (io.ReadCloser, error)) error {
-	return r.client.TouchOrPut(ctx, peer(p), store, sha, size, open)
+	err := r.client.TouchOrPut(ctx, peer(p), store, sha, size, open)
+	r.countFailure(ctx, p, err, r.stats.peerWriteFailed)
+	return err
 }
 
 func (r *replication) Get(ctx context.Context, p blob.PeerRef, store, sha, rng string) (io.ReadCloser, int64, error) {
@@ -431,11 +452,15 @@ func (r *replication) Stat(ctx context.Context, p blob.PeerRef, store, sha strin
 }
 
 func (r *replication) RemoveIfOlder(ctx context.Context, p blob.PeerRef, store, sha string, cutoff time.Time) (bool, error) {
-	return r.client.RemoveIfOlder(ctx, peer(p), store, sha, cutoff)
+	removed, err := r.client.RemoveIfOlder(ctx, peer(p), store, sha, cutoff)
+	r.countFailure(ctx, p, err, r.stats.peerRemoveFailed)
+	return removed, err
 }
 
 func (r *replication) PutMeta(ctx context.Context, p blob.PeerRef, store, key string, data []byte) error {
-	return r.client.PutMeta(ctx, peer(p), store, key, data)
+	err := r.client.PutMeta(ctx, peer(p), store, key, data)
+	r.countFailure(ctx, p, err, r.stats.peerWriteFailed)
+	return err
 }
 
 func (r *replication) GetMeta(ctx context.Context, p blob.PeerRef, store, key string) ([]byte, error) {
@@ -447,8 +472,14 @@ func (r *replication) ListMeta(ctx context.Context, p blob.PeerRef, store, prefi
 }
 
 func (r *replication) RemoveMeta(ctx context.Context, p blob.PeerRef, store, key string) error {
-	return r.client.RemoveMeta(ctx, peer(p), store, key)
+	err := r.client.RemoveMeta(ctx, peer(p), store, key)
+	r.countFailure(ctx, p, err, r.stats.peerRemoveFailed)
+	return err
 }
+
+// NoQuorum counts a write the stores refused with blob.ErrNoQuorum
+// (blob.QuorumObserver).
+func (r *replication) NoQuorum(store string) { r.stats.quorumFailures.Add(1) }
 
 // Queue records the copies the missing replicas lack, for the repair; a
 // failure is logged (the full check finds them anyway).

@@ -31,7 +31,8 @@ type Replica struct {
 	ID, AdvertiseURL, NodeID string // NodeID: the process using it
 	State                    ReplicaState
 	LastSeen, CreatedAt      time.Time
-	Alive                    bool // NodeID has a live row in nodes
+	Alive                    bool  // NodeID has a live row in nodes
+	DiskFree                 int64 // free bytes of its data directory at its last heartbeat; -1 unknown
 }
 
 // ErrReplicaInUse refuses a replica id another live node holds: two nodes
@@ -82,25 +83,25 @@ VALUES(?, ?, ?, ?, `+dbNow+`, `+dbNow+`)`, id, advertiseURL, nodeID, string(Repl
 // replicaSelect takes NodeTTL in ms as its first argument. A replica is held
 // only while its node is live, so one whose node shut down cleanly (its row
 // is gone) is free at once.
-const replicaSelect = `SELECT id, advertise_url, node_id, state, last_seen, created_at,
+const replicaSelect = `SELECT id, advertise_url, node_id, state, last_seen, created_at, disk_free,
   EXISTS(SELECT 1 FROM nodes n WHERE n.id = replicas.node_id AND n.heartbeat_at > ` + dbNow + ` - ?) FROM replicas`
 
 func scanReplica(s interface{ Scan(...any) error }) (Replica, error) {
 	var r Replica
 	var state string
 	var seen, created int64
-	if err := s.Scan(&r.ID, &r.AdvertiseURL, &r.NodeID, &state, &seen, &created, &r.Alive); err != nil {
+	if err := s.Scan(&r.ID, &r.AdvertiseURL, &r.NodeID, &state, &seen, &created, &r.DiskFree, &r.Alive); err != nil {
 		return Replica{}, err
 	}
 	r.State, r.LastSeen, r.CreatedAt = ReplicaState(state), fromMs(seen), fromMs(created)
 	return r, nil
 }
 
-// TouchReplica renews the replica's row for its owner, on every heartbeat.
-// It returns ErrReplicaInUse once another node took the replica over, and
+// TouchReplica renews the replica's row for its owner, on every heartbeat,
+// with the free bytes of its data directory (-1 unknown). It returns ErrReplicaInUse once another node took the replica over, and
 // ErrNotFound if there is no such row (a restored database): register again.
-func (d *DB) TouchReplica(ctx context.Context, id, nodeID string) error {
-	res, err := d.sql.execFree(ctx, `UPDATE replicas SET last_seen = `+dbNow+` WHERE id = ? AND node_id = ?`, id, nodeID)
+func (d *DB) TouchReplica(ctx context.Context, id, nodeID string, diskFree int64) error {
+	res, err := d.sql.execFree(ctx, `UPDATE replicas SET last_seen = `+dbNow+`, disk_free = ? WHERE id = ? AND node_id = ?`, diskFree, id, nodeID)
 	if err != nil {
 		return err
 	}
@@ -166,6 +167,71 @@ func (d *DB) SetReplicaState(ctx context.Context, id string, s ReplicaState) err
 		return ErrNotFound
 	}
 	return err
+}
+
+// MinActiveReplicas is the fewest active replicas DecommissionReplica
+// leaves: a write needs two copies (blob.Quorum).
+const MinActiveReplicas = 2
+
+// ErrTooFewReplicas refuses a decommission that would leave fewer than
+// MinActiveReplicas active replicas.
+var ErrTooFewReplicas = fmt.Errorf("at least %d active replicas must remain", MinActiveReplicas)
+
+// DecommissionReplica removes the replica for good: it leaves the write
+// quorum and the write targets, and the backlog queued for it goes with it.
+// active is the number of active replicas after; changed is false when it
+// was decommissioned already. It returns ErrNotFound for an unknown id and
+// ErrTooFewReplicas, changing nothing, when an active replica would leave
+// fewer than MinActiveReplicas active ones.
+func (d *DB) DecommissionReplica(ctx context.Context, id string) (active int, changed bool, err error) {
+	err = d.Tx(ctx, func(tx *Tx) error {
+		// Every row locked: two decommissions at once count one after the other.
+		rows, err := tx.q.QueryContext(ctx, `SELECT id, state FROM replicas ORDER BY id FOR UPDATE`)
+		if err != nil {
+			return err
+		}
+		var state ReplicaState
+		found := false
+		active = 0
+		for rows.Next() {
+			var rid, st string
+			if err := rows.Scan(&rid, &st); err != nil {
+				rows.Close()
+				return err
+			}
+			if ReplicaState(st) == ReplicaActive {
+				active++
+			}
+			if rid == id {
+				found, state = true, ReplicaState(st)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		switch {
+		case !found:
+			return ErrNotFound
+		case state == ReplicaDecommissioned:
+			return nil
+		case state == ReplicaActive && active-1 < MinActiveReplicas:
+			return ErrTooFewReplicas
+		}
+		if state == ReplicaActive {
+			active--
+		}
+		if _, err := tx.q.ExecContext(ctx, `UPDATE replicas SET state = ? WHERE id = ?`, string(ReplicaDecommissioned), id); err != nil {
+			return err
+		}
+		_, err = tx.q.ExecContext(ctx, `DELETE FROM replication_backlog WHERE replica = ?`, id)
+		changed = err == nil
+		return err
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return active, changed, nil
 }
 
 // BacklogItem is one blob a replica is still owed.
