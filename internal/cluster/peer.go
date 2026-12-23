@@ -26,10 +26,13 @@ type Peer struct{ ID, URL string }
 
 const (
 	dialTimeout = 5 * time.Second
-	// baseTimeout plus a transfer at minRate bounds every request.
-	baseTimeout = 30 * time.Second
 	minRate     = 10 << 20 // bytes per second
 )
+
+// baseTimeout plus a transfer at minRate bounds every request but a GET of
+// a blob, which waits baseTimeout for the response headers; a variable for
+// tests.
+var baseTimeout = 30 * time.Second
 
 // transferTimeout bounds a request that moves size bytes.
 func transferTimeout(size int64) time.Duration {
@@ -86,7 +89,8 @@ func (c *Client) send(ctx context.Context, p Peer, method, u string, body io.Rea
 }
 
 // do sends a request bounded by timeout and returns its status, reading
-// and closing the response; any status not in ok is an error.
+// and closing the response (at most maxMetaBody bytes); any status not in
+// ok is an error.
 func (c *Client) do(ctx context.Context, p Peer, timeout time.Duration, method, u string, body io.Reader, hdr http.Header, ok ...int) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -95,9 +99,12 @@ func (c *Client) do(ctx context.Context, p Peer, timeout time.Duration, method, 
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMetaBody+1))
 	if err != nil {
 		return 0, nil, err
+	}
+	if len(data) > maxMetaBody {
+		return 0, nil, fmt.Errorf("cluster: %s %s on replica %s: response larger than %d bytes", method, u, p.ID, maxMetaBody)
 	}
 	for _, code := range ok {
 		if resp.StatusCode == code {
@@ -160,11 +167,23 @@ func (c *Client) TouchOrPut(ctx context.Context, p Peer, store, sha string, size
 }
 
 // GetBlob reads blob sha of store from p, the byte range rng of it when not
-// empty (an HTTP Range value), and returns the body and its length;
-// blob.ErrNotFound when p has no copy.
+// empty (a single HTTP Range), and returns the body and its length;
+// blob.ErrNotFound when p has no copy. The response headers must come
+// within baseTimeout; then each read of the body fails when p sends nothing
+// for idleTimeout, however long the whole transfer takes, so that a slow
+// reader downstream is never cut off.
 func (c *Client) GetBlob(ctx context.Context, p Peer, store, sha string, rng string) (io.ReadCloser, int64, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	timer := time.AfterFunc(baseTimeout, cancel)
+	ctx, cancelCause := context.WithCancelCause(ctx)
+	cancel := func() { cancelCause(nil) }
+	timer := time.AfterFunc(baseTimeout, func() { cancelCause(errPeerTimeout) })
+	fail := func(err error) (io.ReadCloser, int64, error) {
+		timer.Stop()
+		cancel()
+		if errors.Is(context.Cause(ctx), errPeerTimeout) {
+			err = fmt.Errorf("%w: %w", errPeerTimeout, err)
+		}
+		return nil, 0, err
+	}
 	var hdr http.Header
 	want := http.StatusOK
 	if rng != "" {
@@ -173,29 +192,49 @@ func (c *Client) GetBlob(ctx context.Context, p Peer, store, sha string, rng str
 	u := blobURL(p, store, sha)
 	resp, err := c.send(ctx, p, http.MethodGet, u, nil, hdr)
 	if err != nil {
-		timer.Stop()
-		cancel()
-		return nil, 0, err
+		return fail(err)
 	}
 	if resp.StatusCode != want {
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		resp.Body.Close()
-		timer.Stop()
-		cancel()
-		return nil, 0, statusErr(p, http.MethodGet, u, resp.StatusCode, data)
+		return fail(statusErr(p, http.MethodGet, u, resp.StatusCode, data))
 	}
-	timer.Reset(transferTimeout(resp.ContentLength))
-	return &timedBody{resp.Body, timer, cancel}, resp.ContentLength, nil
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), "multipart/") {
+		resp.Body.Close()
+		return fail(fmt.Errorf("cluster: GET %s on replica %s: several ranges in one request are not supported", u, p.ID))
+	}
+	timer.Stop()
+	return &idleBody{resp.Body, ctx, timer, cancel}, resp.ContentLength, nil
 }
 
-// timedBody is a response body read within its transfer timeout.
-type timedBody struct {
+// idleTimeout bounds how long a read of a peer's response body may wait
+// for the next bytes; a variable for tests.
+var idleTimeout = 30 * time.Second
+
+// errPeerTimeout is why GetBlob gave up on a peer that went quiet.
+var errPeerTimeout = errors.New("cluster: replica stopped sending")
+
+// idleBody is a response body whose every Read must make progress within
+// idleTimeout: the timer runs only while a Read waits on the peer, never
+// while the caller is busy elsewhere.
+type idleBody struct {
 	io.ReadCloser
+	ctx    context.Context
 	timer  *time.Timer
-	cancel context.CancelFunc
+	cancel func()
 }
 
-func (b *timedBody) Close() error {
+func (b *idleBody) Read(p []byte) (int, error) {
+	b.timer.Reset(idleTimeout)
+	n, err := b.ReadCloser.Read(p)
+	b.timer.Stop()
+	if err != nil && err != io.EOF && errors.Is(context.Cause(b.ctx), errPeerTimeout) {
+		err = fmt.Errorf("%w: %w", errPeerTimeout, err)
+	}
+	return n, err
+}
+
+func (b *idleBody) Close() error {
 	b.timer.Stop()
 	err := b.ReadCloser.Close()
 	b.cancel()

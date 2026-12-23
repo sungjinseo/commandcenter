@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
@@ -49,7 +50,8 @@ func NewServer(self string, sig *Signer, stores LocalStores, forward http.Handle
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, err := sig.Verify(r, time.Now(), self); err != nil {
-			http.Error(w, err.Error(), http.StatusUnauthorized)
+			slog.Warn("cluster: refused an internal request", "method", r.Method, "path", r.URL.Path, "remote", r.RemoteAddr, "err", err)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		mux.ServeHTTP(w, r)

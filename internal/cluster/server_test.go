@@ -365,3 +365,121 @@ func TestInternalInvalidID(t *testing.T) {
 	}
 	noFiles(t, b)
 }
+
+// setTimeouts shortens the client's timeouts for one test.
+func setTimeouts(t *testing.T, base, idle time.Duration) {
+	oldBase, oldIdle := baseTimeout, idleTimeout
+	baseTimeout, idleTimeout = base, idle
+	t.Cleanup(func() { baseTimeout, idleTimeout = oldBase, oldIdle })
+}
+
+// fakePeer answers every GET with 200 and the body write writes.
+func fakePeer(t *testing.T, write func(w http.ResponseWriter, f http.Flusher)) Peer {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		f := w.(http.Flusher)
+		f.Flush()
+		write(w, f)
+	}))
+	t.Cleanup(srv.Close)
+	return Peer{ID: "x", URL: srv.URL}
+}
+
+func TestGetBlobIdleTimeout(t *testing.T) {
+	setTimeouts(t, 200*time.Millisecond, 300*time.Millisecond)
+	c := newClient(t, "a")
+	sha := hexSHA([]byte("x"))
+
+	// Slow but steady: longer than base + size/rate, never idle.
+	slow := fakePeer(t, func(w http.ResponseWriter, f http.Flusher) {
+		for range 10 {
+			w.Write([]byte("0123456789"))
+			f.Flush()
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
+	start := time.Now()
+	rc, _, err := c.GetBlob(t.Context(), slow, "default", sha, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil || len(got) != 100 {
+		t.Fatalf("slow GET = %d bytes, %v", len(got), err)
+	}
+	if d := time.Since(start); d < transferTimeout(100) {
+		t.Fatalf("slow GET took %v, not longer than the old deadline %v", d, transferTimeout(100))
+	}
+
+	// A slow reader is not the peer's stall.
+	rc, _, err = c.GetBlob(t.Context(), slow, "default", sha, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 10)
+	io.ReadFull(rc, buf)
+	time.Sleep(500 * time.Millisecond)
+	got, err = io.ReadAll(rc)
+	rc.Close()
+	if err != nil || len(got) != 90 {
+		t.Fatalf("GET read slowly = %d more bytes, %v", len(got), err)
+	}
+
+	// Stalled: some bytes, then nothing.
+	stalled := make(chan struct{})
+	stall := fakePeer(t, func(w http.ResponseWriter, f http.Flusher) {
+		w.Write([]byte("start"))
+		f.Flush()
+		<-stalled
+	})
+	t.Cleanup(func() { close(stalled) }) // before the server's Close, which waits for the handler
+	rc, _, err = c.GetBlob(t.Context(), stall, "default", sha, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start = time.Now()
+	_, err = io.ReadAll(rc)
+	rc.Close()
+	if d := time.Since(start); !errors.Is(err, errPeerTimeout) || d > idleTimeout+time.Second {
+		t.Fatalf("stalled GET = %v after %v, want errPeerTimeout within %v", err, d, idleTimeout)
+	}
+}
+
+func TestGetBlobRejectsMultipartRange(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "multipart/byteranges; boundary=x")
+		w.WriteHeader(http.StatusPartialContent)
+	}))
+	t.Cleanup(srv.Close)
+	c := newClient(t, "a")
+	if _, _, err := c.GetBlob(t.Context(), Peer{ID: "x", URL: srv.URL}, "default", hexSHA([]byte("x")), "bytes=0-1,3-4"); err == nil {
+		t.Fatal("GetBlob accepted a multipart range answer")
+	}
+}
+
+func TestClientBoundsResponses(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(bytes.Repeat([]byte("x"), maxMetaBody+1))
+	}))
+	t.Cleanup(srv.Close)
+	c := newClient(t, "a")
+	if _, err := c.GetMeta(t.Context(), Peer{ID: "x", URL: srv.URL}, "default", "k"); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("GetMeta of an oversized answer = %v", err)
+	}
+}
+
+func TestUnauthorizedBodyIsGeneric(t *testing.T) {
+	b := newNode(t, "b")
+	r, _ := http.NewRequest(http.MethodGet, b.peer.URL+"/internal/v1/stores/default/meta?prefix=", nil)
+	resp, err := http.DefaultClient.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized || strings.TrimSpace(string(body)) != "unauthorized" {
+		t.Fatalf("unsigned = %d %q", resp.StatusCode, body)
+	}
+}
