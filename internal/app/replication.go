@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"commandcenter/internal/blob"
@@ -48,6 +49,9 @@ type replication struct {
 
 	regMu      sync.Mutex
 	registered bool
+	// lost: another node holds the replica now (TouchReplica said so). This
+	// node neither counts itself nor reports a quorum until a touch succeeds.
+	lost atomic.Bool
 
 	loop     sync.Once
 	stop     context.CancelFunc
@@ -151,12 +155,10 @@ func (r *replication) run(ctx context.Context) {
 		}
 		var err error
 		if time.Since(touched) >= meta.HeartbeatEvery {
+			touched = time.Now() // every HeartbeatEvery, however long the touch takes
 			err = r.touch(ctx)
-			touched = time.Now()
 		}
-		if err == nil {
-			err = r.refresh(ctx)
-		}
+		err = errors.Join(err, r.refresh(ctx)) // the list even when the touch failed
 		if err != nil && !failing && ctx.Err() == nil {
 			r.log.Warn("could not renew this replica's registration or re-read the replica list; the loaded list stays in force", "err", logsafe.Err(err))
 		}
@@ -165,7 +167,8 @@ func (r *replication) run(ctx context.Context) {
 }
 
 // touch renews the replica's row; a row a restored database lacks is
-// registered again.
+// registered again. While another node holds the replica, this one is
+// lost: it stops counting itself and reporting a quorum.
 func (r *replication) touch(ctx context.Context) error {
 	r.regMu.Lock()
 	registered := r.registered
@@ -174,11 +177,18 @@ func (r *replication) touch(ctx context.Context) error {
 		return nil
 	}
 	err := r.db.TouchReplica(ctx, r.self, r.node)
-	switch {
-	case errors.Is(err, meta.ErrNotFound):
+	if errors.Is(err, meta.ErrNotFound) {
 		_, err = r.db.RegisterReplica(ctx, r.self, r.advertise, r.node)
+	}
+	switch {
 	case errors.Is(err, meta.ErrReplicaInUse):
-		r.log.Error("another node took over this replica: two nodes use one data directory", "err", logsafe.Err(err))
+		if !r.lost.Swap(true) {
+			r.log.Error("another node took over this replica (two nodes use one data directory): this node no longer counts its copies toward the write quorum and is not writable", "err", logsafe.Err(err))
+		}
+	case err == nil:
+		if r.lost.Swap(false) {
+			r.log.Info("this node holds its replica again")
+		}
 	}
 	return err
 }
@@ -266,6 +276,9 @@ func (r *replication) list() []meta.Replica {
 // has a live row) for a write: the readiness of
 // /service/rest/v1/status/writable in replication mode.
 func (r *replication) HasQuorum() bool {
+	if r.lost.Load() {
+		return false
+	}
 	active, alive := 0, 0
 	for _, x := range r.list() {
 		if x.State != meta.ReplicaActive {
@@ -284,6 +297,9 @@ func (r *replication) HasQuorum() bool {
 func (r *replication) Self() blob.PeerRef { return blob.PeerRef{ID: r.self, URL: r.advertise} }
 
 func (r *replication) SelfActive() bool {
+	if r.lost.Load() {
+		return false
+	}
 	for _, x := range r.list() {
 		if x.ID == r.self {
 			return x.State == meta.ReplicaActive

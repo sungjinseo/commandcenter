@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -595,5 +596,46 @@ func TestReplicationServeReleasesReplica(t *testing.T) {
 	}
 	if _, err := a.Store.StoreByName(repo.DefaultStore).Write(strings.NewReader("late")); !errors.Is(err, blob.ErrClosed) {
 		t.Fatalf("write to a store after Serve returned: %v, want %v", err, blob.ErrClosed)
+	}
+}
+
+// A node whose replica another node took over stops counting itself and is
+// not writable, until it holds the replica again.
+func TestReplicationTakeoverStopsSelf(t *testing.T) {
+	nodes := threeReplicas(t)
+	a := nodes[0]
+	ctx := context.Background()
+	db, err := sql.Open("pgx", a.cfg.Database.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	setOwner := func(node string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `UPDATE replicas SET node_id = $1 WHERE id = $2`, node, a.app.repl.self); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writable := a.url + "/service/rest/v1/status/writable"
+	if !a.app.repl.SelfActive() || !a.app.repl.HasQuorum() || getStatus(t, writable) != http.StatusOK {
+		t.Fatal("not active and writable before the takeover")
+	}
+	setOwner("intruder-0000")
+	if err := a.app.repl.touch(ctx); !errors.Is(err, meta.ErrReplicaInUse) {
+		t.Fatalf("touch after the takeover: %v, want %v", err, meta.ErrReplicaInUse)
+	}
+	refreshReplicas(t, a)
+	if a.app.repl.SelfActive() || a.app.repl.HasQuorum() {
+		t.Fatal("a node that lost its replica still counts itself or reports a quorum")
+	}
+	if st := getStatus(t, writable); st != http.StatusServiceUnavailable {
+		t.Fatalf("writable after the takeover: %d, want 503", st)
+	}
+	setOwner(a.app.repl.node)
+	if err := a.app.repl.touch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !a.app.repl.SelfActive() || !a.app.repl.HasQuorum() || getStatus(t, writable) != http.StatusOK {
+		t.Fatal("not active and writable once the replica is back")
 	}
 }

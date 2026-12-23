@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"commandcenter/internal/auth"
+	"commandcenter/internal/blob"
 	"commandcenter/internal/cleanup"
 	"commandcenter/internal/config"
 	"commandcenter/internal/logring"
@@ -276,7 +277,8 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-// fail answers 500 and logs err; internal details are not exposed.
+// fail answers 500 (503 for a write without its quorum of replicas) and logs
+// err; internal details are not exposed.
 func (u *UI) fail(w http.ResponseWriter, r *http.Request, err error) {
 	id := r.Header.Get("X-Request-Id")
 	if ctxDone(err) { // the caller left or timed out waiting for a slot
@@ -288,6 +290,10 @@ func (u *UI) fail(w http.ResponseWriter, r *http.Request, err error) {
 	}
 	if u.Log != nil {
 		u.Log.Error("ui api failed", "id", id, "method", r.Method, "path", r.URL.Path, "err", logsafe.Err(err))
+	}
+	if errors.Is(err, blob.ErrNoQuorum) { // too few replicas: retryable; not the replicas' addresses
+		writeError(w, http.StatusServiceUnavailable, blob.ErrNoQuorum.Error()+"; try again later")
+		return
 	}
 	writeError(w, http.StatusInternalServerError, "internal error (request id "+id+")")
 }

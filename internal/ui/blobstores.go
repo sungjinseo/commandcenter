@@ -392,6 +392,12 @@ func (u *UI) createBlobStore(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return &repo.ValidationError{Errors: []string{fmt.Sprintf("blob store %q: directory %s is not usable: %v", body.Name, root, err)}}
 		}
+		added := false
+		defer func() {
+			if !added { // a replicated store's peer uploads end with it
+				bs.Close()
+			}
+		}()
 		if err := probeWritable(root); err != nil {
 			return &repo.ValidationError{Errors: []string{fmt.Sprintf("blob store %q: directory %s is not writable: %v", body.Name, root, err)}}
 		}
@@ -409,6 +415,7 @@ func (u *UI) createBlobStore(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		u.Store.AddStore(body.Name, bs)
+		added = true
 		return nil
 	})
 	if err != nil {

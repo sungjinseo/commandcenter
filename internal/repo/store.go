@@ -343,11 +343,16 @@ func (s *Store) AddStore(name string, bs *blob.Store) {
 	s.blobMu.Unlock()
 }
 
-// RemoveStore removes a live blob store; it is concurrency-safe.
+// RemoveStore removes a live blob store and closes it (a replicated one
+// stops, then waits for, its peer uploads); it is concurrency-safe.
 func (s *Store) RemoveStore(name string) {
 	s.blobMu.Lock()
+	bs := s.Blobs[name]
 	delete(s.Blobs, name)
 	s.blobMu.Unlock()
+	if bs != nil {
+		bs.Close()
+	}
 }
 
 // SyncStores brings the live blob stores in line with the stored rows, which
