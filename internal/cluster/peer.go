@@ -160,9 +160,10 @@ type sizedReader struct {
 }
 
 // TouchOrPut refreshes p's copy of blob sha, or sends it from open when p
-// has none.
+// has none, or one of another size than size.
 func (c *Client) TouchOrPut(ctx context.Context, p Peer, store, sha string, size int64, open func() (io.ReadCloser, error)) error {
-	code, _, err := c.do(ctx, p, baseTimeout, http.MethodPost, blobURL(p, store, sha)+"/touch", nil, nil, http.StatusNoContent, http.StatusNotFound)
+	u := blobURL(p, store, sha) + "/touch?size=" + strconv.FormatInt(size, 10)
+	code, _, err := c.do(ctx, p, baseTimeout, http.MethodPost, u, nil, nil, http.StatusNoContent, http.StatusNotFound)
 	if err != nil || code == http.StatusNoContent {
 		return err
 	}

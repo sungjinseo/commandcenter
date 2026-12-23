@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -103,12 +104,36 @@ func (s *server) putBlob(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// touchBlob refreshes the copy here; with ?size= (signed with the query),
+// a copy of another size, such as one a crash truncated, answers 404 as a
+// missing one does, so that the sender replaces it.
 func (s *server) touchBlob(w http.ResponseWriter, r *http.Request) {
+	size := int64(-1)
+	if q := r.URL.Query().Get("size"); q != "" {
+		n, err := strconv.ParseInt(q, 10, 64)
+		if err != nil || n < 0 {
+			http.Error(w, "bad size", http.StatusBadRequest)
+			return
+		}
+		size = n
+	}
 	lb, ok := s.local(w, r)
 	if !ok {
 		return
 	}
-	found, err := lb.Touch(r.PathValue("sha"))
+	sha := r.PathValue("sha")
+	if size >= 0 {
+		info, err := lb.Stat(sha)
+		switch {
+		case err != nil:
+			fail(w, err)
+			return
+		case info.Size != size:
+			http.Error(w, fmt.Sprintf("the copy has %d bytes, not %d", info.Size, size), http.StatusNotFound)
+			return
+		}
+	}
+	found, err := lb.Touch(sha)
 	switch {
 	case err != nil:
 		fail(w, err)

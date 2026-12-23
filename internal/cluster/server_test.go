@@ -210,6 +210,40 @@ func TestInternalTouch(t *testing.T) {
 	}
 }
 
+// A peer copy of another size than the blob's is not refreshed but
+// replaced: the touch answers 404 and TouchOrPut sends the blob.
+func TestInternalTouchWrongSize(t *testing.T) {
+	b := newNode(t, "b")
+	c := newClient(t, "a")
+	sig, _ := NewSigner(testSecret)
+	ctx := t.Context()
+	data := []byte("the whole blob")
+	sha := hexSHA(data)
+	if _, err := b.store.Write(bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := b.store.LocalPath(sha)
+	if err := os.WriteFile(p, data[:4], 0o644); err != nil { // truncated
+		t.Fatal(err)
+	}
+	u := blobURL(b.peer, "default", sha) + "/touch?size=" + strconv.Itoa(len(data))
+	if resp := do(t, sig, "b", http.MethodPost, u, nil, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("touch(wrong size) = %d, want 404", resp.StatusCode)
+	}
+	opened := false
+	open := func() (io.ReadCloser, error) { opened = true; return io.NopCloser(bytes.NewReader(data)), nil }
+	if err := c.TouchOrPut(ctx, b.peer, "default", sha, int64(len(data)), open); err != nil || !opened {
+		t.Fatalf("TouchOrPut(wrong size) = %v, opened %v", err, opened)
+	}
+	if got, _ := os.ReadFile(p); !bytes.Equal(got, data) {
+		t.Fatalf("b's copy %q, want %q", got, data)
+	}
+	u = blobURL(b.peer, "default", sha) + "/touch?size=-1"
+	if resp := do(t, sig, "b", http.MethodPost, u, nil, nil); resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("touch(bad size) = %d, want 400", resp.StatusCode)
+	}
+}
+
 func TestInternalRemoveIfOlder(t *testing.T) {
 	b := newNode(t, "b")
 	c := newClient(t, "a")
