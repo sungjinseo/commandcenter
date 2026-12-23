@@ -523,7 +523,7 @@ Docker의 기본 중지 대기 시간은 10초라서, 그 안에 끝나지 않�
   - `joining`: 새 디스크로 들어온 복제본입니다. 쓰기를 받지만 정족수에 세지 않습니다. 들어오고 1분이 지난 뒤 시작한 전체 점검(아래)을 마치면 스스로 `active`가 됩니다. 빈 새 설치라면 1분 남짓입니다.
   - `active`: 정족수에 셉니다.
   - `decommissioned`: 관리자가 제거한 복제본입니다. 쓰기 대상과 정족수에서 빠지고, 그 디스크로는 다시 시작하지 못합니다(`start it with an empty data directory`).
-- **복구**: 노드마다 자기 디스크를 스스로 채웁니다. 대기열은 2초마다 처리합니다. **전체 점검**은 시작할 때, 복제본이 `joining`일 때, 복구 모드를 끌 때, 그리고 `cluster.repairEvery`(기본 하루)마다 돌며, DB가 참조하는 모든 blob과 로컬 디스크를 비교해 빠진 것을 받고, 다른 노드에만 있는 `meta/` 객체를 받습니다. 아무것도 참조하지 않고 1시간이 지난 로컬 blob은 `cluster.repairEvery`마다 도는 점검만 지웁니다. 시작할 때, `joining`일 때, 복구 모드를 끌 때의 점검은 채우기만 합니다(백업에서 복원한 DB로 노드가 뜨면 복구 모드를 켜기 전에 백업 뒤의 blob을 지우지 않도록). 지우는 조건은 compact 작업과 같습니다(복구 모드에서는 지우지 않고, reconcile 저널이 남기는 blob, store의 GC 범위, 진행 중인 Blob Store 이동을 똑같이 지킵니다). 다른 노드에서 받는 속도는 `cluster.repairRateMiB`(기본 100 MiB/s)로 제한합니다. 실패한 전체 점검은 1시간 뒤 다시 돕니다.
+- **복구**: 노드마다 자기 디스크를 스스로 채웁니다. 대기열은 2초마다 처리합니다. **전체 점검**은 시작할 때, 복제본이 `joining`일 때, 복구 모드를 끌 때, 그리고 `cluster.repairEvery`(기본 하루)마다 돌며, DB가 참조하는 모든 blob과 로컬 디스크를 비교해 빠진 것을 받고, 다른 노드에만 있는 `meta/` 객체를 받습니다. 아무것도 참조하지 않고 1시간이 지난 로컬 blob은 `cluster.repairEvery`마다 도는 점검만 지웁니다. 시작할 때, `joining`일 때, 복구 모드를 끌 때의 점검은 채우기만 합니다(백업에서 복원한 DB로 노드가 뜨면 복구 모드를 켜기 전에 백업 뒤의 blob을 지우지 않도록). 지우는 조건은 compact 작업과 같습니다(복구 모드에서는 지우지 않고, reconcile 저널이 남기는 blob, store의 GC 범위, 진행 중인 Blob Store 이동을 똑같이 지킵니다). 다른 노드에서 받는 속도는 `cluster.repairRateMiB`(기본 100 MiB/s)로 제한합니다. 실패한 전체 점검은 1시간 뒤 다시 돕니다. `cluster.repairEvery`보다 자주 재시작하는 노드는 지우는 점검을 한 번도 돌리지 않습니다. 안전한 쪽이며, 참조 없는 blob은 다음 정기 점검까지 남아 있을 뿐입니다.
 - **compact**: 지금처럼 클러스터 전체에서 하나만 돌고, 지울 blob을 모든 복제본에서 "그 시각보다 오래됐으면" 지웁니다. 그사이 같은 내용이 다시 올라와 갱신된 사본은 남습니다.
 
 **장애 때 동작**(3대 기준)
@@ -673,13 +673,13 @@ Docker의 기본 중지 대기 시간은 10초라서, 그 안에 끝나지 않�
 - **제거**(대수 줄이기): 노드를 멈추고 그 복제본을 제거합니다. 남는 `active` 복제본이 2개보다 적어지는 제거는 거부합니다(409 `at least 2 active replicas must remain`). `joining` 복제본은 언제든 제거할 수 있습니다. 제거한 복제본의 대기열은 함께 지워지고, 그 디스크로는 다시 시작하지 못합니다.
 - **`joining`의 뜻**: 그 디스크가 아직 blob을 다 갖추지 못했을 수 있다는 표시입니다. 업로드는 그 복제본에도 쓰지만 정족수에 세지 않고, 다운로드는 로컬에 없으면 다른 노드에서 받으므로 그 노드로 가는 요청도 정상으로 답합니다.
 
-**PostgreSQL을 이전 백업으로 복원한 경우**: 복원은 지원합니다. 복원하면 복제본 목록(`replicas`), 대기열, 업로드 세션 기록도 백업 시점으로 돌아가므로, "DB 복원 뒤 blob store와 맞추기"의 절차에 다음을 더합니다.
+**PostgreSQL을 이전 백업으로 복원한 경우**: 복원은 지원합니다. 복원하면 복제본 목록(`replicas`), 대기열, 업로드 세션 기록도 백업 시점으로 돌아가므로, "DB 복원 뒤 blob store와 맞추기"의 절차를 따르고 다음을 더합니다.
 
-1. DB를 복원하고 노드를 띄운 뒤 **바로** 복구 모드를 켭니다(위 절차의 1단계). 노드가 시작할 때 도는 전체 점검은 채우기만 하고 지우지 않습니다. 지우는 것은 시작하고 `cluster.repairEvery`(기본 24시간)가 지나 처음 도는 정기 점검과 compact 작업(기본 매일 03:00)이므로, 둘 중 이른 쪽 전에 복구 모드를 켜야 합니다. 복구 모드에서는 compact도 전체 점검도 blob을 지우지 않습니다.
+1. 모든 노드를 멈추고 DB를 복원한 뒤, **모든 노드를** `COMMANDCENTER_RECOVERY_AT_START=true`(또는 설정 파일의 `recovery.atStart: true`)로 시작합니다. 노드는 작업 스케줄러와 복구를 시작하기 전에 복구 모드를 켭니다. 이 스위치 없이 시작하면, 복원한 DB에서는 compact 작업의 다음 실행 시각이 이미 지났으므로 리더가 시작하고 30초쯤 뒤 첫 스케줄러 틱에서 compact를 돌려 백업 뒤에 올린 blob을 모든 노드에서 지웁니다. 노드가 시작할 때 도는 전체 점검은 채우기만 하고 지우지 않습니다. 복구 모드에서는 compact도 전체 점검도 blob을 지우지 않습니다.
 2. 각 노드는 시작할 때 자기 디스크의 `replica-id`와 주소로 복제본을 다시 등록합니다. `GET /-/api/replicas`로 목록을 확인합니다. 백업 시점 뒤에 제거했던 복제본이 `active`로 되살아나 있으면(노드가 없으므로 `alive: false`이고, 2분 뒤 상태 검사가 실패로 보여 줍니다) **다시 제거합니다.** 그대로 두면 없는 복제본이 정족수 계산을 부풀립니다(3대에 가짜 하나가 더해지면 정족수가 3이 되어, 한 대만 멈춰도 쓰기가 멈춥니다). 백업 뒤에 들어온 복제본은 시작할 때 `joining`으로 다시 들어옵니다.
 3. 대기열은 잃어도 됩니다. 모든 노드가 시작할 때와 복구 모드를 끌 때 전체 점검을 돌려 빠진 사본을 채웁니다(지우지는 않습니다. 참조 없는 blob은 그 뒤의 정기 점검이 지웁니다).
 4. 진행 중이던 업로드 세션은 찾지 못하므로 클라이언트가 다시 올립니다.
-5. reconcile 계획과 실행을 마치고 복구 모드를 끕니다(위 절차의 2~5단계).
+5. reconcile 계획과 실행을 마치고 관리 화면에서 복구 모드를 끕니다(위 절차의 2~5단계). 다음 재시작 전에 스위치를 빼세요. 스위치는 복구 모드를 끄지 않으므로, 남겨 두면 재시작할 때마다 복구 모드가 다시 켜집니다.
 
 **내보내기와 가져오기**: `repository.export`·`repository.import` 작업은 어느 노드에서 돌지 모릅니다. `exportRoot`가 노드의 로컬 디스크이면 결과는 작업을 돌린 노드에만 생기고, 가져오기는 그 노드에 있는 파일만 읽습니다. 작업 결과와 로그에 실행한 노드가 남으므로 결과를 그 노드에서 가져가거나, `exportRoot`를 모든 노드가 보는 공유 경로에 둡니다.
 
@@ -1242,6 +1242,7 @@ commandcenter config apply -config /etc/commandcenter/config.yaml -f cc.yaml -pr
 | `metricsFlushSeconds` | 정수 | `30` | (숨은 설정) 다운로드 수와 요청 통계를 DB에 반영하는 주기(초). 허용 범위 1..3600. "다운로드 수·요청 추이" 참고. |
 | `secretKeyFile` | 경로 | 없음 | 저장된 비밀값(SMTP 비밀번호, LDAP bind 비밀번호, OIDC client secret, Crowd 애플리케이션 비밀번호, SAML SP 개인키, proxy `remoteAuth`, S3 blob store의 `secretAccessKey`, Azure blob store의 `accountKey`·`sasToken`·`clientSecret`, google blob store의 `accountKey` 등)을 암호화하는 키가 든 파일. 환경변수 `COMMANDCENTER_SECRET_KEY`로 줄 수도 있으며, 둘 다 주면 시작하지 않습니다. 없으면 비밀값을 평문으로 저장합니다. "저장된 비밀값 암호화" 참고. |
 | `exportRoot` | 경로 | 없음 | 저장소 내보내기·가져오기 작업이 읽고 쓰는 디렉터리(절대 경로). 환경변수 `COMMANDCENTER_EXPORT_ROOT`로 줄 수도 있으며, 둘 다 주면 시작하지 않습니다. 비우면 두 작업을 쓸 수 없습니다("저장소 내보내기와 가져오기" 참고). |
+| `recovery.atStart` | 불리언 | `false` | 시작할 때 작업 스케줄러보다 먼저 복구 모드를 켭니다(끄지는 않습니다). DB를 백업에서 복원한 뒤에 씁니다. 환경 변수 `COMMANDCENTER_RECOVERY_AT_START`가 파일보다 우선합니다("DB 복원 뒤 blob store와 맞추기" 참고). |
 | `cluster.*` | 맵 | 꺼짐 | 노드 간 blob 복제(복제 모드): `replication`, `listen`(`":8082"`), `advertiseURL`, `tls`, `repairEvery`(`24h`), `repairRateMiB`(`100`). 환경 변수 `COMMANDCENTER_CLUSTER_REPLICATION`, `COMMANDCENTER_CLUSTER_LISTEN`, `COMMANDCENTER_CLUSTER_ADVERTISE_URL`이 파일보다 우선합니다("공유 스토리지 없이(복제 모드)" 참고). |
 | `users` | 목록 | 없음 | (첫 시작 가져오기 전용) 사용자: `name`, `passwordHash`(bcrypt), `roles`. 가져온 사용자는 로컬 사용자가 됩니다. bcrypt 해시가 아닌 값(예: `config.example.yaml`의 `<commandcenter hash-password 출력값>`)은 비밀번호가 없는 것으로 봅니다. 그 사용자는 비밀번호로 로그인할 수 없고, 사용자 API의 `hasPassword`는 `false`이며, 서버가 시작할 때마다 그런 활성 사용자마다 WARN 로그(`local user cannot sign in with a password`)가 남습니다. 웹 UI나 `user reset-password`로 비밀번호를 정하세요. |
 | `roles` | 맵 | 없음 | (첫 시작 가져오기 전용) 역할 이름 → `write: [저장소 이름…]`. `"*"`는 모든 저장소. 가져올 때 항목마다 `repo:<이름>`(또는 `*`) 대상에 browse·read·add·edit·delete 전부를 주는 권한이 됩니다(예전의 쓰기는 삭제를 포함했습니다). |
@@ -3266,11 +3267,11 @@ blob은 SHA-256 이름만 있고 저장소 경로를 모릅니다. 그래서 blo
 - **저널**: 에셋·패키지 버전·dist-tag 행을 쓰거나 지우는 모든 커밋은 커밋 직후 그 저장소의 blob store에 작은 JSON 레코드를 남깁니다. 위치는 파일 store가 `<store>/meta/journal/YYYY/MM/DD/HH/<나노초>-<난수>.json`, S3·Azure·google store가 `<prefix>/meta/journal/...`입니다. 레코드에는 저장소, 경로, SHA-256 등 체크섬, 크기, Content-Type, 생성·수정 시각, 올린 사람, 포맷의 버전 문서가 들어 있습니다. 시각은 PostgreSQL 서버의 시계라서 여러 노드의 레코드도 커밋 순서대로 정렬됩니다. 쓰기는 비동기라 업로드를 기다리게 하지 않고(측정값: 4 KiB 업로드 평균 0.8 ms에 약 0.05 ms 증가), 저널을 쓰지 못해도 업로드는 성공합니다. 실패는 서버 로그와 `commandcenter_reconcile_journal_writes_total{result="failed"}`에 남습니다. blob store 그룹은 쓰기 가능한 모든 멤버에 같은 레코드를 쓰고, 읽을 때는 모든 멤버의 합집합을 봅니다. 커밋마다 작은 객체가 하나 더 쓰이므로 S3 계열 store는 PUT 요청이 하나 늘어납니다(proxy 캐시 저장 포함).
 - **보관 기간**: 기본 30일이며 `PUT /-/api/recovery`의 `journalRetentionDays`(1~3650)로 바꿉니다. compact 작업이 돌 때 기간이 지난 레코드를 지웁니다. **reconcile은 저널에 남아 있는 것만 되살립니다.** 백업 주기보다 길게 두세요. compact 작업을 끄면 저널도 정리되지 않습니다. `meta/` 아래도 blob과 함께 백업하세요.
 - **복구 모드**: 켜져 있는 동안 모든 노드가 다운로드와 proxy는 그대로 서비스합니다. 업로드와 삭제(모든 포맷, Docker push, 컴포넌트 삭제와 스테이징 API)는 503과 이유를 돌려줍니다. compact, cleanup, `maven.purge-snapshots`, blob store 변경, 그룹 멤버 제거, 가져오기 작업은 돌지 않고 "skipped"로 끝납니다. 준비 상태(`/service/rest/v1/status/writable`)는 바뀌지 않으므로 로드 밸런서에서 노드가 빠지지 않습니다. 설정은 DB에 있어 모든 노드가 곧바로(늦어도 5초 안에) 따릅니다. `GET /-/api/recovery`는 상태와 이 노드의 저널 쓰기 수를 돌려줍니다.
-- **compact와의 관계**: 복원한 DB는 백업 뒤에 올린 blob을 하나도 참조하지 않으므로, compact가 되살릴 수 있는 blob을 지우게 됩니다. 그래서 복구 모드에서는 compact가 돌지 않습니다. 복구 모드가 아니어도 compact는 실행하지 않은 계획이 추가할 blob과, 지난 25시간(최소 나이 1시간 + 24시간) 동안 저널이 마지막으로 올렸다고 기록했지만 DB에 그 행이 없는 blob은 남깁니다. 그보다 오래된 것은 지우므로, 복원하면 다음 compact(기본 매일 03:00) 전에 복구 모드를 켜야 합니다.
+- **compact와의 관계**: 복원한 DB는 백업 뒤에 올린 blob을 하나도 참조하지 않으므로, compact가 되살릴 수 있는 blob을 지우게 됩니다. 그래서 복구 모드에서는 compact가 돌지 않습니다. 복구 모드가 아니어도 compact는 실행하지 않은 계획이 추가할 blob과, 지난 25시간(최소 나이 1시간 + 24시간) 동안 저널이 마지막으로 올렸다고 기록했지만 DB에 그 행이 없는 blob은 남깁니다. 그보다 오래된 것은 지웁니다. 복원한 DB에서는 compact의 다음 실행 시각이 이미 지났으므로, 서버를 그냥 시작하면 30초쯤 뒤 첫 스케줄러 틱에서 compact가 돕니다. 그래서 복원한 뒤에는 아래 절차대로 복구 모드를 켠 채로 시작합니다.
 
 **절차**
 
-1. DB를 백업에서 복원합니다("백업과 복원" 참고). 복원한 DB에는 백업할 때의 설정이 들어 있으므로, 서버를 시작하면 **바로** 복구 모드를 켭니다: `PUT /-/api/recovery {"enabled":true,"message":"10월 29일 백업 복원 중"}`.
+1. 모든 노드를 멈추고 DB를 백업에서 복원합니다("백업과 복원" 참고). 복원한 DB에는 백업할 때의 설정이 들어 있으므로, 모든 노드를 환경 변수 `COMMANDCENTER_RECOVERY_AT_START=true`(또는 설정 파일의 `recovery.atStart: true`)로 시작합니다. 노드는 작업 스케줄러를 시작하기 전에 복구 모드를 켜고 감사 로그에 남깁니다(`settings.update`, 서버 로그 "recovery mode turned on at start"). 이미 켜져 있으면 그대로 둡니다. 환경 변수가 파일보다 우선합니다. 메시지를 남기려면 `PUT /-/api/recovery {"message":"10월 29일 백업 복원 중"}`를 보냅니다.
 2. 노드의 큐에 남은 레코드가 쓰이도록 몇 초 기다린 뒤 `blobstore.reconcile-plan` 작업을 만들어 실행합니다. 범위는 `since`(백업 시각보다 조금 이전, RFC 3339), `sinceHours`(기본 24), 또는 저널 전체를 보는 `all`로 정합니다. `blobStore`를 비우면 모든 store를 봅니다. 계획은 아무것도 바꾸지 않습니다.
 3. `GET /-/api/reconcile/plans`로 계획을, `GET /-/api/reconcile/plans/<ID>/items`로 항목을 확인합니다.
    - **ADD**: DB에 없거나 더 오래된 행이고 blob이 있습니다.
@@ -3279,7 +3280,8 @@ blob은 SHA-256 이름만 있고 저장소 경로를 모릅니다. 그래서 blo
    - **CONFLICT**: DB에 저널보다 새로운 행이 있습니다.
    - 저장소가 없어 SKIP이면 같은 이름·포맷·blob store로 만들고 다시 계획합니다.
 4. `blobstore.reconcile-execute` 작업을 `planId`로 실행합니다. 각 행을 트랜잭션 안에서 다시 확인하고 업로드와 같은 코드로 쓰며, 끝나면 바뀐 hosted 저장소의 인덱스 문서(maven-metadata.xml, npm 패키지 문서, helm index.yaml, yum·apt·conda·R·RubyGems 인덱스)를 다시 만듭니다. 실패한 항목은 FAILED로 남고 다시 실행하면 그것만 재시도합니다. 끝난 항목을 두 번 쓰지는 않습니다.
-5. 계획을 한 번 더 만들어 ADD와 DELETE가 0인지 확인한 뒤 복구 모드를 끕니다: `{"enabled":false}`.
+5. 계획을 한 번 더 만들어 ADD와 DELETE가 0인지 확인한 뒤 관리 화면(또는 `PUT /-/api/recovery {"enabled":false}`)에서 복구 모드를 끕니다.
+6. 다음 재시작 전에 `COMMANDCENTER_RECOVERY_AT_START`(또는 `recovery.atStart`)를 뺍니다. 이 스위치는 복구 모드를 켜기만 하고 끄지 않으므로, 남겨 두면 재시작할 때마다 복구 모드가 다시 켜집니다.
 
 **한계**: 저장소의 생성과 삭제는 저널에 남지 않습니다. 이 버전 이전에 올린 파일, 저널 쓰기에 실패한 커밋, 보관 기간이 지난 레코드는 되살릴 수 없습니다. 패키지 행과 dist-tag에는 수정 시각이 없어 충돌을 일부만 알아봅니다. 계획은 다른 노드의 큐에 남은 레코드를 기다리지 않으므로, 복구 모드를 켜고 몇 초 뒤에 계획하세요. 저널 범위의 행마다 최신 레코드를 메모리에 들고 있으므로 바쁜 인스턴스의 30일 전체(`all`)는 수백 MB가 필요할 수 있습니다. `since`를 백업 시각 가까이 두세요.
 

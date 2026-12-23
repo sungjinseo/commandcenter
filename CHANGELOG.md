@@ -34,8 +34,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     headroom above `GOMEMLIMIT` of a single node.
   - Each node checks its disk against the database at start, on joining, when recovery mode is turned off and
     every `cluster.repairEvery` (default 24h). Only the checks every `cluster.repairEvery` remove unreferenced
-    local blobs; the others only fill. After restoring PostgreSQL from a backup, turn recovery mode on before the
-    first of these checks and before the next compact task run, as the guide's restore steps say.
+    local blobs; the others only fill. A node restarted more often than that never removes any; orphans wait.
+- `recovery.atStart: true` (or `COMMANDCENTER_RECOVERY_AT_START=true`, which wins over the file) turns recovery
+  mode on at start, before the task scheduler and the blob repair start; it never turns it off. Use it to start every
+  node after restoring PostgreSQL from a backup. Without it the compact task, whose next run in the restored database
+  has passed, runs at the first scheduler tick (about 30 seconds after start) and removes the blobs uploaded after the
+  backup. Remove the switch once the restore is reconciled and recovery mode is turned off. The guide's restore
+  steps ("DB 복원 뒤 blob store와 맞추기" and the replication section) now say so.
 
 ### Security
 
