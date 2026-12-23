@@ -241,7 +241,8 @@ type BacklogItem struct {
 }
 
 // QueueReplication adds items to the backlog; one already there keeps its
-// place.
+// place. An item for a decommissioned replica is dropped: a node whose
+// cached list still names it as a write target owes it nothing.
 func (d *DB) QueueReplication(ctx context.Context, items []BacklogItem) error {
 	if len(items) == 0 {
 		return nil
@@ -249,7 +250,8 @@ func (d *DB) QueueReplication(ctx context.Context, items []BacklogItem) error {
 	return d.Tx(ctx, func(tx *Tx) error {
 		for _, it := range items {
 			if _, err := tx.q.ExecContext(ctx, `INSERT INTO replication_backlog(store, sha256, replica, queued_at)
-VALUES(?, ?, ?, `+dbNow+`) ON CONFLICT DO NOTHING`, it.Store, it.SHA256, it.Replica); err != nil {
+SELECT ?, ?, ?, `+dbNow+` WHERE NOT EXISTS(SELECT 1 FROM replicas WHERE id = ? AND state = ?)
+ON CONFLICT DO NOTHING`, it.Store, it.SHA256, it.Replica, it.Replica, string(ReplicaDecommissioned)); err != nil {
 				return err
 			}
 		}
@@ -293,6 +295,19 @@ func (d *DB) DoneBacklog(ctx context.Context, items []BacklogItem) error {
 		}
 		return nil
 	})
+}
+
+// PruneDecommissionedBacklog removes the backlog of the decommissioned
+// replicas, which no node drains: rows a write queued while the
+// decommission committed. It returns how many.
+func (d *DB) PruneDecommissionedBacklog(ctx context.Context) (int, error) {
+	res, err := d.sql.ExecContext(ctx, `DELETE FROM replication_backlog WHERE replica IN (SELECT id FROM replicas WHERE state = ?)`,
+		string(ReplicaDecommissioned))
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
 }
 
 // BacklogLen returns the number of queued items of each replica that has any.

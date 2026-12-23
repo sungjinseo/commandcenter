@@ -427,3 +427,38 @@ func TestDecommissionReplica(t *testing.T) {
 		t.Fatalf("unknown replica: %v", err)
 	}
 }
+
+// A decommissioned replica is owed nothing: a write that still had it as a
+// target queues no copy for it, and a row that got in anyway goes with
+// PruneDecommissionedBacklog.
+func TestBacklogOfDecommissioned(t *testing.T) {
+	db := openTest(t)
+	for _, id := range []string{"r1", "r2", "r3"} {
+		if _, err := db.RegisterReplica(ctx, id, "http://"+id, "n-"+id); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.SetReplicaState(ctx, id, ReplicaActive); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := db.DecommissionReplica(ctx, "r3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueueReplication(ctx, []BacklogItem{{Store: "default", SHA256: "aa", Replica: "r3"},
+		{Store: "default", SHA256: "aa", Replica: "r2"}, {Store: "default", SHA256: "bb", Replica: "unknown"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := db.BacklogLen(ctx); err != nil || !reflect.DeepEqual(got, map[string]int64{"r2": 1, "unknown": 1}) {
+		t.Fatalf("backlog: %v, %v", got, err)
+	}
+	// As a row queued just before the decommission committed.
+	if _, err := db.sql.db.Exec(`INSERT INTO replication_backlog(store, sha256, replica, queued_at) VALUES('default', 'cc', 'r3', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := db.PruneDecommissionedBacklog(ctx); err != nil || n != 1 {
+		t.Fatalf("prune: %d, %v", n, err)
+	}
+	if got, err := db.BacklogLen(ctx); err != nil || !reflect.DeepEqual(got, map[string]int64{"r2": 1, "unknown": 1}) {
+		t.Fatalf("backlog after the prune: %v, %v", got, err)
+	}
+}

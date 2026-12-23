@@ -200,17 +200,22 @@ func (u *UI) prometheusText(ctx context.Context) ([]byte, error) {
 		}
 	}
 	p.family("commandcenter_health_check", "gauge", "1 when the status check passes, 0 when it fails.")
-	for _, c := range u.healthChecks(ctx) {
+	var repl *replicationRead
+	if u.Replication != nil { // once for the check and the replication families
+		repl = u.readReplication(ctx)
+	}
+	for _, c := range u.healthChecksWith(ctx, repl) {
 		v := 0
 		if c.Healthy {
 			v = 1
 		}
 		p.sample("commandcenter_health_check", v, "name", c.Name)
 	}
-	if u.Replication != nil {
-		if err := u.replicationMetrics(ctx, &p); err != nil {
-			return nil, err
+	if repl != nil {
+		if repl.err != nil {
+			return nil, repl.err
 		}
+		replicationMetrics(repl.s, &p)
 	}
 	u.reconcileMetrics(&p)
 	return p.b.Bytes(), nil

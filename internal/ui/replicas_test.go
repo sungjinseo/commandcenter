@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -21,12 +22,16 @@ type fakeReplication struct {
 	active   int
 	changed  bool
 	asked    []string
+	reads    int // ReplicationStatus calls
 	statusFn func() (ReplicationStatus, error)
 }
 
 func (f *fakeReplication) ReplicaID() string { return f.status.Self }
 
 func (f *fakeReplication) ReplicationStatus(context.Context) (ReplicationStatus, error) {
+	f.mu.Lock()
+	f.reads++
+	f.mu.Unlock()
 	if f.statusFn != nil {
 		return f.statusFn()
 	}
@@ -85,6 +90,10 @@ func TestReplicasAPI(t *testing.T) {
 	}
 	if r1 := list[0].(map[string]any); r1["backlog"] != float64(0) || r1["diskFree"] != float64(1<<30) {
 		t.Fatalf("r1: %v", r1)
+	}
+	// GET /-/api/nodes lists the same replicas.
+	if nodes := e.get(t, "/-/api/nodes", "admin").json(t); !reflect.DeepEqual(nodes["replicas"], m["replicas"]) {
+		t.Fatalf("nodes: %v", nodes)
 	}
 
 	// Decommission: an admin with the UI header, never this node's replica.
@@ -223,9 +232,13 @@ func TestReplicationMetrics(t *testing.T) {
 		QuorumFailures:     2, RepairedBlobs: 9, RepairedBytes: 900,
 		Forwards: map[ForwardKey]int64{{Kind: "docker", Result: "ok"}: 8, {Kind: "s3", Result: "error"}: 1},
 	}
-	e.ui.Replication = &fakeReplication{status: s}
+	f := &fakeReplication{status: s}
+	e.ui.Replication = f
 	r := e.get(t, "/-/metrics/prometheus", "admin")
 	wantStatus(t, r, http.StatusOK)
+	if f.reads != 1 {
+		t.Errorf("the scrape read the replication status %d times, want once", f.reads)
+	}
 	for _, want := range []string{
 		"# TYPE commandcenter_replication_replicas gauge",
 		`commandcenter_replication_replicas{state="active"} 2`,

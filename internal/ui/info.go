@@ -46,7 +46,8 @@ func (u *UI) statusReady(w http.ResponseWriter, r *http.Request) {
 }
 
 // GET /-/api/nodes (admin): the server nodes registered on the database,
-// oldest first, and which one answered.
+// oldest first, and which one answered; with blob replication on, the
+// replicas too (as GET /-/api/replicas lists them).
 func (u *UI) listNodes(w http.ResponseWriter, r *http.Request) {
 	if _, ok := requireAdmin(w, r); !ok {
 		return
@@ -62,7 +63,16 @@ func (u *UI) listNodes(w http.ResponseWriter, r *http.Request) {
 			"startedAt": rfc3339(n.StartedAt), "heartbeatAt": rfc3339(n.HeartbeatAt),
 			"alive": n.Alive, "draining": n.Draining, "leader": n.Leader, "runningTask": n.RunningTask})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"self": u.Node, "nodes": out})
+	res := map[string]any{"self": u.Node, "nodes": out}
+	if u.Replication != nil {
+		s, err := u.Replication.ReplicationStatus(r.Context())
+		if err != nil {
+			u.fail(w, r, err)
+			return
+		}
+		res["replicas"] = replicaRows(s)
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // checkCluster lists the live nodes and fails when this node is not ready
@@ -428,7 +438,11 @@ func (u *UI) checkStoresReady() (bool, string) {
 }
 
 // healthChecks runs the status checks.
-func (u *UI) healthChecks(rctx context.Context) []check {
+func (u *UI) healthChecks(rctx context.Context) []check { return u.healthChecksWith(rctx, nil) }
+
+// healthChecksWith runs the status checks; repl, when not nil, is the
+// replication status read already (the Prometheus scrape reads it once).
+func (u *UI) healthChecksWith(rctx context.Context, repl *replicationRead) []check {
 	checks := []check{
 		runCheck("Database", func() (bool, string) {
 			ctx, cancel := context.WithTimeout(rctx, 2*time.Second)
@@ -468,7 +482,7 @@ func (u *UI) healthChecks(rctx context.Context) []check {
 		}))
 	}
 	if u.Replication != nil {
-		checks = append(checks, runCheck("Blob replication", u.checkReplication(rctx)))
+		checks = append(checks, runCheck("Blob replication", u.checkReplication(rctx, repl)))
 	}
 	checks = append(checks, runCheck("Repositories", u.checkRepositories))
 	if u.Auth.Snapshot().RealmEnabled(meta.RealmCrowd) {

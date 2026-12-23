@@ -173,3 +173,46 @@ func TestReplicationMetrics(t *testing.T) {
 	}
 	t.Fatalf("no Blob replication check: %s", body)
 }
+
+// A node whose replica list still names a decommissioned replica as a
+// write target queues no copy for it; a row that got in anyway goes with
+// the hourly pass.
+func TestDecommissionedBacklogStaysEmpty(t *testing.T) {
+	nodes := threeReplicas(t)
+	a, b, c := nodes[0], nodes[1], nodes[2]
+	ctx := context.Background()
+	stale := b.app.repl.list()
+	c.down.Store(true)
+	if st, body := adminCall(t, a, "POST", "/-/api/replicas/"+c.app.repl.self+"/decommission"); st != http.StatusOK {
+		t.Fatalf("decommission C: %d %s", st, body)
+	}
+	b.app.repl.mu.Lock()
+	b.app.repl.replicas = stale // B has not re-read the list yet
+	b.app.repl.mu.Unlock()
+	if active, _, _ := b.app.repl.Targets(); len(active) != 2 {
+		t.Fatalf("B's stale targets: %v", active)
+	}
+	if st := rawPut(t, b.url, "stale/file.txt", "written by B with a stale list"); st != http.StatusCreated {
+		t.Fatalf("upload on B: %d", st)
+	}
+	if n := backlogOf(t, c); n != 0 {
+		t.Fatalf("backlog for the decommissioned C after B's write: %d", n)
+	}
+
+	// A row queued just before the decommission committed.
+	if err := a.app.DB.QueueReplication(ctx, []meta.BacklogItem{{Store: "default", SHA256: shaOf("x"), Replica: b.app.repl.self}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.app.DB.SetReplicaState(ctx, b.app.repl.self, meta.ReplicaDecommissioned); err != nil {
+		t.Fatal(err)
+	}
+	if n := backlogOf(t, b); n != 1 {
+		t.Fatalf("backlog for B: %d", n)
+	}
+	if err := a.app.repl.hourly(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := backlogOf(t, b); n != 0 {
+		t.Fatalf("backlog for the decommissioned B after the hourly pass: %d", n)
+	}
+}

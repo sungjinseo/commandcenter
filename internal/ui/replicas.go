@@ -106,6 +106,12 @@ func (u *UI) listReplicas(w http.ResponseWriter, r *http.Request) {
 		u.fail(w, r, err)
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"self": s.Self, "quorum": s.Quorum, "replicas": replicaRows(s)})
+}
+
+// replicaRows are the replicas as GET /-/api/replicas and GET /-/api/nodes
+// list them.
+func replicaRows(s ReplicationStatus) []map[string]any {
 	out := make([]map[string]any, 0, len(s.Replicas))
 	for _, x := range s.Replicas {
 		var free any // null: unknown
@@ -116,7 +122,7 @@ func (u *UI) listReplicas(w http.ResponseWriter, r *http.Request) {
 			"alive": x.Alive, "lastSeen": rfc3339(x.LastSeen), "createdAt": rfc3339(x.CreatedAt),
 			"backlog": s.Backlog[x.ID], "diskFree": free})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"self": s.Self, "quorum": s.Quorum, "replicas": out})
+	return out
 }
 
 // POST /-/api/replicas/{id}/decommission (admin): removes a replica for
@@ -153,16 +159,30 @@ func (u *UI) decommissionReplica(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "state": string(meta.ReplicaDecommissioned), "active": active})
 }
 
-// checkReplication is the "Blob replication" status check.
-func (u *UI) checkReplication(rctx context.Context) func() (bool, string) {
+// replicationRead is one read of the replication status.
+type replicationRead struct {
+	s   ReplicationStatus
+	err error
+}
+
+func (u *UI) readReplication(rctx context.Context) *replicationRead {
+	ctx, cancel := context.WithTimeout(rctx, 2*time.Second)
+	defer cancel()
+	s, err := u.Replication.ReplicationStatus(ctx)
+	return &replicationRead{s, err}
+}
+
+// checkReplication is the "Blob replication" status check, of repl when
+// it is not nil (else read now).
+func (u *UI) checkReplication(rctx context.Context, repl *replicationRead) func() (bool, string) {
 	return func() (bool, string) {
-		ctx, cancel := context.WithTimeout(rctx, 2*time.Second)
-		defer cancel()
-		s, err := u.Replication.ReplicationStatus(ctx)
-		if err != nil {
-			return false, "cannot read the replicas: " + err.Error()
+		if repl == nil {
+			repl = u.readReplication(rctx)
 		}
-		return replicationCheck(s, time.Now())
+		if repl.err != nil {
+			return false, "cannot read the replicas: " + repl.err.Error()
+		}
+		return replicationCheck(repl.s, time.Now())
 	}
 }
 
@@ -229,12 +249,8 @@ func replicationCheck(s ReplicationStatus, now time.Time) (bool, string) {
 	return true, msg
 }
 
-// replicationMetrics writes the commandcenter_replication_* families.
-func (u *UI) replicationMetrics(ctx context.Context, p *promWriter) error {
-	s, err := u.Replication.ReplicationStatus(ctx)
-	if err != nil {
-		return err
-	}
+// replicationMetrics writes the commandcenter_replication_* families of s.
+func replicationMetrics(s ReplicationStatus, p *promWriter) {
 	byState := map[meta.ReplicaState]int{}
 	alive := 0
 	var ids []string // the replicas not decommissioned, oldest first
@@ -313,7 +329,6 @@ func (u *UI) replicationMetrics(ctx context.Context, p *promWriter) error {
 	for _, k := range keys {
 		p.sample("commandcenter_replication_forwarded_requests_total", c.Forwards[k], "kind", k.Kind, "result", k.Result)
 	}
-	return nil
 }
 
 func boolGauge(b bool) int {

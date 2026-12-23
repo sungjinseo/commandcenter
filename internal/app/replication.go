@@ -174,16 +174,31 @@ func (r *replication) run(ctx context.Context) {
 		}
 		if time.Since(expired) >= sessionExpireEvery {
 			expired = time.Now()
-			if err := r.expireSessions(ctx); err != nil && ctx.Err() == nil {
-				r.log.Warn("could not forget expired upload sessions; the next pass retries", "err", logsafe.Err(err))
+			if err := r.hourly(ctx); err != nil && ctx.Err() == nil {
+				r.log.Warn("could not forget expired upload sessions or the backlog of decommissioned replicas; the next pass retries", "err", logsafe.Err(err))
 			}
 		}
 	}
 }
 
 // sessionExpireEvery is how often each node forgets the upload session rows
-// older than blob.SessionMaxAge (expireSessions).
+// older than blob.SessionMaxAge and the backlog of decommissioned replicas
+// (hourly).
 const sessionExpireEvery = time.Hour
+
+// hourly is the loop's hourly cleanup: expireSessions, then the backlog
+// rows queued for a decommissioned replica (no node drains them) that a
+// write added while the decommission committed.
+func (r *replication) hourly(ctx context.Context) error {
+	err := r.expireSessions(ctx)
+	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	n, perr := r.db.PruneDecommissionedBacklog(pctx)
+	if n > 0 {
+		r.log.Info("dropped the backlog of decommissioned replicas", "rows", n)
+	}
+	return errors.Join(err, perr)
+}
 
 // expireSessions forgets the upload sessions started more than
 // blob.SessionMaxAge ago, the age the tmp sweep removes both kinds' files
