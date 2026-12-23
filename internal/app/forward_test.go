@@ -330,3 +330,54 @@ func TestListMultipartUploadsAcrossNodes(t *testing.T) {
 		t.Errorf("uploads not by key: %s", body)
 	}
 }
+
+// Each node's replication loop forgets the session rows older than the tmp
+// sweep's age (blob.SessionMaxAge), whatever their replica: the rows a
+// sweep did not report or a replica gone for good left behind.
+func TestSessionRowsExpire(t *testing.T) {
+	nodes := forwardReplicas(t)
+	db := nodes[0].app.DB
+	ctx := context.Background()
+	old := time.Now().Add(-blob.SessionMaxAge - time.Hour)
+	for _, s := range []meta.UploadSession{
+		{Kind: cluster.KindDocker, ID: "old-docker", Repo: "docker-h", Replica: "gone", Started: old},
+		{Kind: cluster.KindS3, ID: "old-s3", Repo: "raw-hosted", Replica: nodes[1].app.repl.self, Started: old},
+	} {
+		if err := db.StartUploadSession(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fresh := nodes[0].s3Create(t, "fresh.bin")
+	if !eventually(15*time.Second, func() bool {
+		return sessionOwner(t, nodes[0], cluster.KindDocker, "old-docker") == "" && sessionOwner(t, nodes[0], cluster.KindS3, "old-s3") == ""
+	}) {
+		t.Fatal("expired session rows are still there")
+	}
+	if sessionOwner(t, nodes[0], cluster.KindS3, fresh) == "" {
+		t.Fatal("a fresh upload's row was expired")
+	}
+	if err := nodes[2].app.repl.expireSessions(ctx); err != nil { // again, on another node: idempotent
+		t.Fatal(err)
+	}
+}
+
+// ListMultipartUploads leaves out the uploads of a decommissioned replica,
+// or of one no longer in the replica list: their files went with it.
+func TestListMultipartUploadsSkipsGoneReplicas(t *testing.T) {
+	nodes := forwardReplicas(t)
+	idA := nodes[0].s3Create(t, "a.bin")
+	idB := nodes[1].s3Create(t, "b.bin")
+	sidecar := `{"repo":"raw-hosted","key":"ghost.bin","owner":"root","started":"2026-12-23T00:00:00Z"}`
+	if err := nodes[0].app.DB.StartUploadSession(context.Background(), meta.UploadSession{
+		Kind: cluster.KindS3, ID: strings.Repeat("e", 32), Repo: "raw-hosted", Replica: "no-such-replica", Info: sidecar}); err != nil {
+		t.Fatal(err)
+	}
+	if err := nodes[0].app.DB.SetReplicaState(context.Background(), nodes[0].app.repl.self, meta.ReplicaDecommissioned); err != nil {
+		t.Fatal(err)
+	}
+	refreshReplicas(t, nodes[2])
+	st, body, _ := nodes[2].s3do(t, "GET", "/raw-hosted?uploads", nil, "")
+	if st != 200 || !strings.Contains(body, idB) || strings.Contains(body, idA) || strings.Contains(body, "ghost.bin") {
+		t.Fatalf("ListMultipartUploads on C: %d %s", st, body)
+	}
+}

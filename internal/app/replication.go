@@ -145,7 +145,7 @@ func (r *replication) run(ctx context.Context) {
 	defer close(r.done)
 	tick := time.NewTicker(min(replicaListMaxAge, meta.HeartbeatEvery))
 	defer tick.Stop()
-	var touched time.Time
+	var touched, expired time.Time
 	failing := false
 	for {
 		select {
@@ -163,7 +163,32 @@ func (r *replication) run(ctx context.Context) {
 			r.log.Warn("could not renew this replica's registration or re-read the replica list; the loaded list stays in force", "err", logsafe.Err(err))
 		}
 		failing = err != nil
+		if time.Since(expired) >= sessionExpireEvery {
+			expired = time.Now()
+			if err := r.expireSessions(ctx); err != nil && ctx.Err() == nil {
+				r.log.Warn("could not forget expired upload sessions; the next pass retries", "err", logsafe.Err(err))
+			}
+		}
 	}
+}
+
+// sessionExpireEvery is how often each node forgets the upload session rows
+// older than blob.SessionMaxAge (expireSessions).
+const sessionExpireEvery = time.Hour
+
+// expireSessions forgets the upload sessions started more than
+// blob.SessionMaxAge ago, the age the tmp sweep removes both kinds' files
+// at: the rows a sweep did not report (the one at a store's open) or a
+// replica gone for good left behind. Every node runs it; the DELETE is
+// idempotent.
+func (r *replication) expireSessions(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	n, err := r.db.ExpireUploadSessions(ctx, time.Now().Add(-blob.SessionMaxAge))
+	if n > 0 {
+		r.log.Info("forgot expired upload sessions", "sessions", n)
+	}
+	return err
 }
 
 // touch renews the replica's row; a row a restored database lacks is
@@ -294,8 +319,24 @@ func (s sessionRegistry) End(ctx context.Context, kind, id string) error {
 	return s.r.db.EndUploadSession(ctx, kind, id)
 }
 
+// List leaves out the sessions of a replica that is decommissioned or no
+// longer in the replica list: their files went with it.
 func (s sessionRegistry) List(ctx context.Context, kind, repo string) ([]meta.UploadSession, error) {
-	return s.r.db.ListUploadSessions(ctx, kind, repo)
+	all, err := s.r.db.ListUploadSessions(ctx, kind, repo)
+	if err != nil {
+		return nil, err
+	}
+	live := map[string]bool{}
+	for _, x := range s.r.list() {
+		live[x.ID] = x.State != meta.ReplicaDecommissioned
+	}
+	out := all[:0]
+	for _, x := range all {
+		if live[x.Replica] {
+			out = append(out, x)
+		}
+	}
+	return out, nil
 }
 
 // localStores gives the internal API the local copy of a live file store.
