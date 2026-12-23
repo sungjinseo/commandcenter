@@ -23,8 +23,26 @@ import (
 func (u *UI) infoRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /-/api/users", u.listUsers)
 	mux.HandleFunc("GET /-/api/status/checks", u.statusChecks)
+	mux.HandleFunc("GET /-/api/status/ready", u.statusReady)
 	mux.HandleFunc("GET /-/api/systeminformation", u.systemInformation)
 	mux.HandleFunc("GET /-/api/nodes", u.listNodes)
+}
+
+// GET /-/api/status/ready (anyone): the readiness of a node that can serve
+// reads, for load balancers and probes: 200 while meta.DB.Ready holds (the
+// database answers, the node is not draining, its schema is compatible, its
+// lock connection and listener are up), else 503. Unlike
+// /service/rest/v1/status/writable it does not ask for a write quorum of
+// replicas, so a replicated node that cannot store writes still serves
+// downloads.
+func (u *UI) statusReady(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := u.DB.Ready(ctx); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 // GET /-/api/nodes (admin): the server nodes registered on the database,

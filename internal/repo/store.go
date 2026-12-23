@@ -38,6 +38,9 @@ type Store struct {
 	// with why (SetUnopened): their repositories answer 503 until a later
 	// SyncStores opens them.
 	unopened map[string]string
+	// Peers, when not nil (cluster.replication), are the other replicas a
+	// file store opened by SyncStores or the UI writes to (OpenStoreWith).
+	Peers blob.Peers
 
 	DB  *meta.DB
 	Now func() time.Time
@@ -155,6 +158,13 @@ func StoreRoot(dataDir string, bs meta.BlobStore) string {
 // or for an S3 or azure row the bucket or container it names. A group opens
 // with OpenGroup.
 func OpenStore(dataDir string, bs meta.BlobStore) (*blob.Store, error) {
+	return OpenStoreWith(dataDir, bs, nil)
+}
+
+// OpenStoreWith is OpenStore, but a directory store opens as this node's
+// replica of it, replicated to peers, when peers is not nil. S3, Azure and
+// Google stores are shared already and open as with OpenStore.
+func OpenStoreWith(dataDir string, bs meta.BlobStore, peers blob.Peers) (*blob.Store, error) {
 	root := StoreRoot(dataDir, bs)
 	if bs.Type == meta.BlobStoreGroup {
 		return nil, fmt.Errorf("blob store %q is a group: open it with OpenGroup", bs.Name)
@@ -176,6 +186,9 @@ func OpenStore(dataDir string, bs meta.BlobStore) (*blob.Store, error) {
 			return nil, fmt.Errorf("blob store %q has no google configuration", bs.Name)
 		}
 		return blob.OpenGCS(root, *bs.Google)
+	}
+	if peers != nil {
+		return blob.OpenReplicated(root, bs.Name, peers)
 	}
 	return blob.Open(root)
 }
@@ -376,7 +389,7 @@ func (s *Store) SyncStores(ctx context.Context, dataDir string) error {
 				continue
 			}
 		}
-		bs, err := OpenStore(dataDir, row)
+		bs, err := OpenStoreWith(dataDir, row, s.Peers)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("open blob store %q: %w", row.Name, err))
 			s.SetUnopened(row.Name, err)

@@ -227,6 +227,8 @@ func StatusOf(err error) int {
 		return http.StatusRequestEntityTooLarge
 	case errors.Is(err, os.ErrDeadlineExceeded): // the request body stalled (IdleBody)
 		return http.StatusRequestTimeout
+	case errors.Is(err, blob.ErrNoQuorum): // before ErrDiskFull: a full local disk may be why
+		return http.StatusServiceUnavailable
 	case errors.Is(err, blob.ErrDiskFull):
 		return http.StatusInsufficientStorage
 	}
@@ -248,6 +250,9 @@ func ErrorMessage(r *http.Request, err error) (int, string) {
 		slog.Error("request failed", "id", r.Header.Get("X-Request-Id"), "method", r.Method, "path", logsafe.Path(r.URL.Path), "err", logsafe.Err(err))
 		if status == http.StatusInternalServerError {
 			msg = "internal error (request id " + r.Header.Get("X-Request-Id") + ")"
+		}
+		if errors.Is(err, blob.ErrNoQuorum) { // not the replicas' addresses
+			msg = blob.ErrNoQuorum.Error() + "; try again later"
 		}
 	}
 	return status, msg

@@ -51,7 +51,7 @@ import (
 	"commandcenter/internal/metrics"
 	"commandcenter/internal/nexusapi"
 	"commandcenter/internal/proxy"
-	"commandcenter/internal/replication"
+	pullrepl "commandcenter/internal/replication"
 	"commandcenter/internal/repo"
 	"commandcenter/internal/resolve"
 	"commandcenter/internal/s3api"
@@ -71,7 +71,10 @@ type App struct {
 	Auth     *auth.Authenticator
 	Registry *repo.Registry
 	Handler  http.Handler
-	S3       http.Handler      // the S3-compatible API (s3api.Handler), served on Config.S3.Listen; nil while that is empty
+	S3       http.Handler // the S3-compatible API (s3api.Handler), served on Config.S3.Listen; nil while that is empty
+	// Internal is the API the replicas call each other on (cluster.NewServer),
+	// served on Config.Cluster.Listen; nil without cluster.replication.
+	Internal http.Handler
 	Metrics  *metrics.Recorder // download and request counters; flushed by Serve
 	Mail     *mail.Sender      // failure and test e-mail; Close drains its queue
 	Events   *events.Recorder  // activity events; written by a goroutine that Close stops
@@ -87,6 +90,7 @@ type App struct {
 	// every start), in every log record ("node") and in the metrics.
 	Node   string
 	member *meta.Member // the node's registration: Join (AsServer, or Serve) until Serve returns
+	repl   *replication // this node's replica of the file blob stores; nil without cluster.replication
 	log    *slog.Logger
 
 	// syncNodes's requests waiting for answers, by id, and answerSync's
@@ -182,9 +186,22 @@ func New(cfg *config.Config, log *slog.Logger, opts ...Option) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := useSecretKey(cfg, log, db); err != nil {
+	key, err := useSecretKey(cfg, log, db)
+	if err != nil {
 		db.Close()
 		return nil, err
+	}
+	// Replication: the key and the replica id first, then the node joins
+	// (a replica is held by a live node) and registers the replica, then
+	// the stores open replicated.
+	var repl *replication
+	var peers blob.Peers // nil (not a nil *replication): stores open as before
+	if cfg.Cluster.Replication {
+		if repl, err = newReplication(cfg, db, node, key, log); err != nil {
+			db.Close()
+			return nil, err
+		}
+		peers = repl
 	}
 	var member *meta.Member
 	if o.serve {
@@ -193,20 +210,40 @@ func New(cfg *config.Config, log *slog.Logger, opts ...Option) (*App, error) {
 			return nil, err
 		}
 	} // db.Close leaves the registry on the error returns below
-	blobs, unopened, err := openBlobStores(cfg, db, log)
-	if err != nil {
+	fail := func(err error) (*App, error) {
+		if repl != nil && member != nil { // the replica stays free for the node that should have it
+			member.Leave(context.Background())
+		}
 		db.Close()
 		return nil, err
 	}
-	a, err := build(cfg, log, blobs, db, o, node)
+	if repl != nil {
+		if member != nil {
+			err = repl.register(context.Background())
+		} else { // a CLI command beside the node serving this replica
+			err = repl.refresh(context.Background())
+		}
+		if err != nil {
+			return fail(err)
+		}
+	}
+	blobs, unopened, err := openBlobStores(cfg, db, peers, log)
 	if err != nil {
-		db.Close()
-		return nil, err
+		return fail(err)
+	}
+	a, err := build(cfg, log, blobs, repl, db, o, node)
+	if err != nil {
+		return fail(err)
 	}
 	for name, err := range unopened {
 		a.Store.SetUnopened(name, err)
 	}
 	a.member = member
+	if repl != nil {
+		a.repl = repl
+		a.Internal = repl.handler(a.Store)
+		repl.start()
+	}
 	return a, nil
 }
 
@@ -258,34 +295,34 @@ const secretKeyEnv = "COMMANDCENTER_SECRET_KEY"
 // it is the key the database was started with (the same on every node,
 // meta.DB.CheckSecretKey) and seals the secrets still stored in
 // plain text. Without a key secrets stay plain text, as before, and one
-// warning says so. The key is never logged.
-func useSecretKey(cfg *config.Config, log *slog.Logger, db *meta.DB) error {
+// warning says so. The key is never logged; it is returned (nil if none).
+func useSecretKey(cfg *config.Config, log *slog.Logger, db *meta.DB) ([]byte, error) {
 	key, err := secretKey(cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if key != nil {
 		if err := db.SetSecretKey(key); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := db.CheckSecretKey(context.Background()); err != nil {
-		return err
+		return nil, err
 	}
 	if key == nil {
 		log.Warn("no secret key is configured: the SMTP password, the LDAP bind password, proxy remoteAuth " +
 			"credentials and the key that signs Docker and Conan tokens are stored in the database in plain text; set " +
 			secretKeyEnv + " or secretKeyFile to encrypt them")
-		return nil
+		return nil, nil
 	}
 	n, err := db.SealSecrets(context.Background())
 	if err != nil {
-		return fmt.Errorf("stored secrets: %w", err)
+		return nil, fmt.Errorf("stored secrets: %w", err)
 	}
 	if n > 0 {
 		log.Info("encrypted the stored secrets that were plain text", "rows", n)
 	}
-	return nil
+	return key, nil
 }
 
 // tokenKey returns the key that signs the Docker and Conan bearer tokens:
@@ -376,8 +413,9 @@ func RotateSecretKey(cfg *config.Config, newKeyFile string) (resealed, plain int
 // the name→store map used for routing and garbage collection. The default
 // store is always present. Any other store that does not open is logged and
 // returned in unopened instead, so the node starts: its repositories answer
-// 503, and the store opens on a later SyncStores once it can.
-func openBlobStores(cfg *config.Config, db *meta.DB, log *slog.Logger) (stores map[string]*blob.Store, unopened map[string]error, err error) {
+// 503, and the store opens on a later SyncStores once it can. With peers
+// (replication) the file stores open replicated.
+func openBlobStores(cfg *config.Config, db *meta.DB, peers blob.Peers, log *slog.Logger) (stores map[string]*blob.Store, unopened map[string]error, err error) {
 	ctx := context.Background()
 	if err := db.SeedBlobStore(ctx, repo.DefaultStore, cfg.DataDir); err != nil {
 		return nil, nil, fmt.Errorf("seed default blob store: %w", err)
@@ -403,7 +441,7 @@ func openBlobStores(cfg *config.Config, db *meta.DB, log *slog.Logger) (stores m
 			groups = append(groups, bs)
 			continue
 		}
-		s, err := repo.OpenStore(cfg.DataDir, bs)
+		s, err := repo.OpenStoreWith(cfg.DataDir, bs, peers)
 		if err != nil {
 			if err := failed(bs, err); err != nil {
 				return nil, nil, err
@@ -421,7 +459,7 @@ func openBlobStores(cfg *config.Config, db *meta.DB, log *slog.Logger) (stores m
 		stores[bs.Name] = s
 	}
 	if stores[repo.DefaultStore] == nil { // defensive: the seed guarantees it
-		s, err := blob.Open(cfg.DataDir)
+		s, err := repo.OpenStoreWith(cfg.DataDir, meta.BlobStore{Name: repo.DefaultStore}, peers)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open default blob store: %w", err)
 		}
@@ -430,13 +468,18 @@ func openBlobStores(cfg *config.Config, db *meta.DB, log *slog.Logger) (stores m
 	return stores, unopened, nil
 }
 
-func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, db *meta.DB, o options, node string) (*App, error) {
+// build wires the components over the opened blob stores; repl is nil
+// without replication.
+func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, repl *replication, db *meta.DB, o options, node string) (*App, error) {
 	hasStore := func(name string) bool { return blobs[name] != nil } // before the map is shared
 	defs, err := loadRepositories(cfg, log, db, hasStore)
 	if err != nil {
 		return nil, err
 	}
 	store := &repo.Store{Blobs: blobs, DB: db, Now: time.Now}
+	if repl != nil {
+		store.Peers = repl // the file stores another node creates open replicated too
+	}
 	// Every commit of content rows is journaled into its blob store, from
 	// the first write on (before anything that writes starts).
 	store.Journal = repo.NewJournal(store, node, log)
@@ -720,6 +763,9 @@ func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, d
 	// MaxUpload is only the fallback for a Server without Auth; the live
 	// maxUploadMiB setting is what is enforced.
 	nexus := &nexusapi.Handler{Repos: registry, Auth: authn, DB: db, BaseURL: baseURL, UI: webUI, TempDir: cfg.DataDir, Store: store}
+	if repl != nil {
+		nexus.Quorum = repl.HasQuorum // writable needs enough live replicas
+	}
 	// Staging selects components with the search API's matching and moves
 	// them with the format handlers that can take one in.
 	webUI.FindComponents = nexus.Find
@@ -753,7 +799,7 @@ func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, d
 	// HEAD that fills the cache: the server's checks and the format handler
 	// apply, and nothing is read back from the blob store or counted as a
 	// download.
-	taskSvc.Replication = &replication.Service{DB: db, Store: store, Fetcher: fetcher,
+	taskSvc.Replication = &pullrepl.Service{DB: db, Store: store, Fetcher: fetcher,
 		Prefetch: func(ctx context.Context, rp *repo.Repository, p, actor string) int {
 			if actor == "" {
 				actor = "system"
@@ -964,6 +1010,14 @@ func (a *App) Serve(ctx context.Context) error {
 		a.member = m
 	}
 	defer a.member.Leave(context.Background())
+	if a.repl != nil {
+		if err := a.repl.register(ctx); err != nil { // New did not join
+			return err
+		}
+		// After the listeners and the tasks stopped, before the node leaves:
+		// the stores finish their peer uploads, then the replica is free.
+		defer a.repl.close(a.Store)
+	}
 	srv := newHTTPServer(a.Handler)
 	// The counters are flushed periodically; the final flush runs on every way
 	// out, after the server stopped taking requests.
@@ -1016,6 +1070,23 @@ func (a *App) Serve(ctx context.Context) error {
 	a.Tasks.Start(ctx)
 	defer a.Tasks.Stop()
 	a.Webhooks.Deliver()
+	// The internal port first: the other replicas write to this one as soon
+	// as it is registered.
+	var internal *http.Server
+	if a.Internal != nil {
+		iln, err := a.repl.listen(a.Config.Cluster.Listen)
+		if err != nil {
+			return fmt.Errorf("cluster.listen: %w", err)
+		}
+		internal = newInternalServer(a.Internal)
+		defer internal.Close() // on the error returns; a no-op after Shutdown
+		go func() {
+			a.log.Info("listening", "addr", a.Config.Cluster.Listen, "api", "cluster")
+			if err := internal.Serve(iln); !errors.Is(err, http.ErrServerClosed) {
+				a.log.Error("the internal port stopped; the other replicas cannot reach this one", "err", logsafe.Err(err))
+			}
+		}()
+	}
 	ln, err := net.Listen("tcp", a.Config.Listen)
 	if err != nil {
 		return err
@@ -1078,6 +1149,11 @@ func (a *App) Serve(ctx context.Context) error {
 	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	if internal != nil { // last: the other replicas write here while this node drains
+		if err := internal.Shutdown(sctx); err != nil {
+			internal.Close()
+		}
+	}
 	return nil
 }
 
@@ -1112,6 +1188,17 @@ func newHTTPServer(h http.Handler) *http.Server {
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    maxHeaderBytes,
+	}
+}
+
+// newInternalServer is the HTTP server of the internal port. Its clients are
+// the other replicas, whose transfers the handlers bound.
+func newInternalServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    maxHeaderBytes,
 	}
 }
@@ -1388,6 +1475,12 @@ func gcWalk(bs *blob.Store, inUse func(string) (bool, error), cutoff time.Time) 
 
 // Close stops the event writer (it drains its queue first) and closes the database.
 func (a *App) Close() error {
+	if a.repl != nil { // as Serve leaves, when it did not run
+		a.repl.close(a.Store)
+		if a.member != nil {
+			a.member.Leave(context.Background())
+		}
+	}
 	a.Store.Journal.Close() // writes the records still queued
 	a.Mail.Close()          // may still record a failed send as an event
 	a.Webhooks.Close()

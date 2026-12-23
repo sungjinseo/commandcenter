@@ -1,23 +1,32 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
+	"commandcenter/internal/blob"
 	"commandcenter/internal/component"
 	"commandcenter/internal/config"
 	"commandcenter/internal/meta"
 	"commandcenter/internal/proxy"
+	"commandcenter/internal/repo"
 	"commandcenter/internal/tasks"
 )
 
@@ -301,5 +310,290 @@ func TestPullReplication(t *testing.T) {
 		if got := tgt.want(t, "GET", "/repository/mirror/"+p, nil, ok(200)); got != body {
 			t.Errorf("%s: %q", p, got)
 		}
+	}
+}
+
+// Blob replication between nodes: three nodes on one database, each with a
+// data directory of its own, as three VMs with a block volume each.
+
+// replicaNode is one node of threeReplicas: its app, public URL and the
+// httptest server of its internal API (close it to take the node down).
+type replicaNode struct {
+	app      *App
+	cfg      *config.Config
+	url      string
+	internal *httptest.Server
+}
+
+// replicationConfig is a config with a raw hosted repository and an admin
+// root (password pw) on a database of its own, with the secret key set.
+func replicationConfig(t *testing.T) *config.Config {
+	t.Helper()
+	t.Setenv(secretKeyEnv, base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)))
+	cfg := testConfig(t, "  - { name: raw-hosted, format: raw, type: hosted }\n")
+	h, _ := bcrypt.GenerateFromPassword([]byte("pw"), bcrypt.MinCost)
+	cfg.Users = append(cfg.Users, config.User{Name: "root", PasswordHash: string(h), Roles: []string{"admin"}})
+	return cfg
+}
+
+// startReplica starts a node of base's database in replication mode on
+// dataDir, its public and internal handlers on httptest servers. The
+// internal URL is its advertiseURL.
+func startReplica(t *testing.T, base *config.Config, dataDir string) (*replicaNode, error) {
+	t.Helper()
+	var h http.Handler = http.NotFoundHandler()
+	its := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { h.ServeHTTP(w, r) }))
+	cfg := *base
+	cfg.DataDir = dataDir
+	cfg.Cluster = config.Cluster{Replication: true, Listen: "127.0.0.1:0", AdvertiseURL: "http://" + its.Listener.Addr().String(),
+		RepairEvery: config.Duration(24 * time.Hour), RepairRateMiB: 100}
+	a, err := New(&cfg, quiet(), AsServer())
+	if err != nil {
+		its.Close()
+		return nil, err
+	}
+	h = a.Internal
+	its.Start()
+	ts := httptest.NewServer(a.Handler)
+	t.Cleanup(func() {
+		ts.Close()
+		its.Close()
+		a.Close()
+	})
+	return &replicaNode{app: a, cfg: &cfg, url: ts.URL, internal: its}, nil
+}
+
+// threeReplicas starts three nodes on one database, each on a data directory
+// of its own, and makes their replicas active (Task 8 does that by itself).
+func threeReplicas(t *testing.T) []*replicaNode {
+	t.Helper()
+	base := replicationConfig(t)
+	var nodes []*replicaNode
+	for range 3 {
+		n, err := startReplica(t, base, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		nodes = append(nodes, n)
+	}
+	ctx := context.Background()
+	for _, n := range nodes {
+		if err := n.app.DB.SetReplicaState(ctx, n.app.repl.self, meta.ReplicaActive); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refreshReplicas(t, nodes...)
+	return nodes
+}
+
+// refreshReplicas has the nodes re-read the replica list now.
+func refreshReplicas(t *testing.T, nodes ...*replicaNode) {
+	t.Helper()
+	for _, n := range nodes {
+		if err := n.app.repl.refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// stopReplica takes n down as far as the others can tell: its internal API
+// is gone and its node row with it.
+func stopReplica(n *replicaNode) {
+	n.internal.Close()
+	n.app.member.Leave(context.Background())
+}
+
+func rawPut(t *testing.T, base, path, body string) int {
+	t.Helper()
+	req, _ := http.NewRequest("PUT", base+"/repository/raw-hosted/"+path, strings.NewReader(body))
+	req.SetBasicAuth("root", "pw")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+func rawGet(t *testing.T, base, path string) (int, string) {
+	t.Helper()
+	resp, err := http.Get(base + "/repository/raw-hosted/" + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func getStatus(t *testing.T, u string) int {
+	t.Helper()
+	resp, err := http.Get(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+// hasLocalCopy reports whether n's own disk holds blob sha of the default store.
+func hasLocalCopy(t *testing.T, n *replicaNode, sha string) bool {
+	t.Helper()
+	_, err := n.app.Store.StoreByName(repo.DefaultStore).LocalOnly().Stat(sha)
+	if err != nil && !errors.Is(err, blob.ErrNotFound) {
+		t.Fatal(err)
+	}
+	return err == nil
+}
+
+// An upload to one node is on every node's disk and downloads from another.
+func TestReplicationUploadEverywhere(t *testing.T) {
+	nodes := threeReplicas(t)
+	a, b, c := nodes[0], nodes[1], nodes[2]
+	for _, n := range nodes {
+		if !n.app.Store.StoreByName(repo.DefaultStore).Replicated() {
+			t.Fatal("the default store is not replicated")
+		}
+	}
+	const body = "replicated content"
+	if st := rawPut(t, a.url, "x/file.txt", body); st != http.StatusCreated {
+		t.Fatalf("upload: %d", st)
+	}
+	sha := sha256Hex([]byte(body))
+	for _, n := range []*replicaNode{a, b, c} {
+		if !hasLocalCopy(t, n, sha) {
+			t.Fatalf("node %s has no copy of the blob", n.app.repl.self)
+		}
+	}
+	if st, got := rawGet(t, b.url, "x/file.txt"); st != http.StatusOK || got != body {
+		t.Fatalf("download from B: %d %q", st, got)
+	}
+}
+
+// With one node down uploads and downloads go on, and the copy it misses
+// is queued for it.
+func TestReplicationOneDown(t *testing.T) {
+	nodes := threeReplicas(t)
+	a, b, c := nodes[0], nodes[1], nodes[2]
+	c.internal.Close()
+	const body = "written while C is down"
+	if st := rawPut(t, a.url, "down/file.txt", body); st != http.StatusCreated {
+		t.Fatalf("upload: %d", st)
+	}
+	if st, got := rawGet(t, b.url, "down/file.txt"); st != http.StatusOK || got != body {
+		t.Fatalf("download from B: %d %q", st, got)
+	}
+	backlog, err := a.app.DB.BacklogLen(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]int64{c.app.repl.self: 1}; fmt.Sprint(backlog) != fmt.Sprint(want) {
+		t.Fatalf("backlog %v, want %v", backlog, want)
+	}
+}
+
+// With two of three nodes down the last one refuses uploads (no quorum)
+// and is not writable, but serves downloads and stays ready.
+func TestReplicationTwoDown(t *testing.T) {
+	nodes := threeReplicas(t)
+	a, b, c := nodes[0], nodes[1], nodes[2]
+	const before = "written before"
+	if st := rawPut(t, a.url, "before.txt", before); st != http.StatusCreated {
+		t.Fatalf("upload: %d", st)
+	}
+	if st := getStatus(t, a.url+"/service/rest/v1/status/writable"); st != http.StatusOK {
+		t.Fatalf("writable with three nodes: %d", st)
+	}
+	stopReplica(b)
+	stopReplica(c)
+	refreshReplicas(t, a)
+	if st := rawPut(t, a.url, "after.txt", "written after"); st != http.StatusServiceUnavailable {
+		t.Fatalf("upload without quorum: %d, want 503", st)
+	}
+	if st, got := rawGet(t, a.url, "before.txt"); st != http.StatusOK || got != before {
+		t.Fatalf("download: %d %q", st, got)
+	}
+	if st := getStatus(t, a.url+"/service/rest/v1/status/writable"); st != http.StatusServiceUnavailable {
+		t.Fatalf("writable without quorum: %d, want 503", st)
+	}
+	if st := getStatus(t, a.url+"/-/api/status/ready"); st != http.StatusOK {
+		t.Fatalf("ready without quorum: %d, want 200", st)
+	}
+}
+
+// A node whose data directory holds the replica id of another live node
+// (two nodes on one disk) does not start.
+func TestReplicationDuplicateReplicaID(t *testing.T) {
+	nodes := threeReplicas(t)
+	a, b := nodes[0], nodes[1]
+	if err := os.WriteFile(filepath.Join(b.cfg.DataDir, "replica-id"), []byte(a.app.repl.self), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := startReplica(t, b.cfg, b.cfg.DataDir)
+	if !errors.Is(err, meta.ErrReplicaInUse) {
+		t.Fatalf("start on another node's replica: %v, want %v", err, meta.ErrReplicaInUse)
+	}
+}
+
+// Replication needs the secret key: the nodes sign their requests with it.
+func TestReplicationRequiresSecretKey(t *testing.T) {
+	base := replicationConfig(t)
+	t.Setenv(secretKeyEnv, "")
+	_, err := startReplica(t, base, base.DataDir)
+	if err == nil || !strings.Contains(err.Error(), "secret key") {
+		t.Fatalf("start without a secret key: %v", err)
+	}
+}
+
+// With replication off nothing changes: plain stores, no internal API, and
+// readiness as before.
+func TestReplicationOffUnchanged(t *testing.T) {
+	a, err := New(testConfig(t, ""), quiet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	ts := httptest.NewServer(a.Handler)
+	defer ts.Close()
+	if a.Internal != nil || a.repl != nil {
+		t.Fatal("an internal API without replication")
+	}
+	for _, name := range a.Store.StoreNames() {
+		if a.Store.StoreByName(name).Replicated() {
+			t.Fatalf("store %q is replicated", name)
+		}
+	}
+	for _, p := range []string{"/service/rest/v1/status/writable", "/-/api/status/ready"} {
+		if st := getStatus(t, ts.URL+p); st != http.StatusOK {
+			t.Fatalf("%s: %d", p, st)
+		}
+	}
+}
+
+// Serve runs the internal port beside the public one, and on shutdown gives
+// the replica up before the node leaves, so a restart takes it at once.
+func TestReplicationServeReleasesReplica(t *testing.T) {
+	cfg := replicationConfig(t)
+	cfg.Listen = "127.0.0.1:0"
+	cfg.Cluster = config.Cluster{Replication: true, Listen: "127.0.0.1:0", AdvertiseURL: "http://127.0.0.1:1",
+		RepairEvery: config.Duration(24 * time.Hour), RepairRateMiB: 100}
+	a, err := New(cfg, quiet(), AsServer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	stop := serveBackground(t, a)
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	list, err := a.DB.ListReplicas(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].ID != a.repl.self || list[0].NodeID != "" || list[0].Alive {
+		t.Fatalf("replicas after Serve returned: %+v", list)
+	}
+	if _, err := a.Store.StoreByName(repo.DefaultStore).Write(strings.NewReader("late")); !errors.Is(err, blob.ErrClosed) {
+		t.Fatalf("write to a store after Serve returned: %v, want %v", err, blob.ErrClosed)
 	}
 }

@@ -450,7 +450,7 @@ func (f *Fetcher) fetchRemote(ctx context.Context, rp *repo.Repository, t Target
 			err = f.Store.DB.PutAsset(ctx, na)
 		}
 		if err != nil {
-			if verr != nil || errors.Is(err, blob.ErrDiskFull) || repo.StatusOf(err) == http.StatusServiceUnavailable { // a store that did not open
+			if verr != nil || errors.Is(err, blob.ErrDiskFull) || errors.Is(err, blob.ErrNoQuorum) || repo.StatusOf(err) == http.StatusServiceUnavailable { // a store that did not open
 				return Result{}, err
 			}
 			return f.stale(rp, t.Key, a, cached, err)

@@ -51,6 +51,7 @@ var apiDocs = []openapi.Route{
 	{Pattern: "GET /-/api/search/components", Summary: "Component search", Tag: "search", Query: []string{"q", "repo", "format"}, Reply: "ComponentSearchResult"},
 	{Pattern: "GET /-/api/users", Summary: "Every user with roles and privileges", Tag: "access", Auth: docAdmin, Reply: "UserList"},
 	{Pattern: "GET /-/api/status/checks", Summary: "Health checks: Database, Cluster, Blob store, Blob store quota (one per store), Memory, Remote fetch slots, Repositories, Nexus's Blob Stores Ready, Blob Stores Quota and Available CPUs, Scheduler; an admin or the metrics privilege", Tag: "ops", Auth: docAdmin, Reply: "Checks"},
+	{Pattern: "GET /-/api/status/ready", Summary: "Readiness for reads: 200 when the database answers and the node is not draining, its schema is compatible and its lock connection and listener are up; else 503. Unlike /service/rest/v1/status/writable it needs no write quorum of replicas", Tag: "ops", Replies: map[int]string{200: "ready", 503: "not ready"}},
 	{Pattern: "GET /-/api/systeminformation", Summary: "System information", Tag: "ops", Auth: docAdmin, Reply: "SystemInformation"},
 	{Pattern: "GET /-/api/nodes", Summary: "The server nodes registered on the database (self, nodes: id, hostname, version, schema, startedAt, heartbeatAt, alive, draining, leader, runningTask: the task it runs, empty if none)", Tag: "ops", Auth: docAdmin, Reply: "Nodes"},
 	{Pattern: "GET /-/api/status", Summary: "Version, uptime and repository and blob totals", Tag: "ops", Auth: docAdmin, Reply: "Status"},

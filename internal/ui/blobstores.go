@@ -387,7 +387,7 @@ func (u *UI) createBlobStore(w http.ResponseWriter, r *http.Request) {
 		if row.Type == meta.BlobStoreGroup {
 			bs, err = repo.OpenGroup(u.DataDir, row, u.Store.StoreByName)
 		} else {
-			bs, err = repo.OpenStore(u.DataDir, row)
+			bs, err = repo.OpenStoreWith(u.DataDir, row, u.Store.Peers)
 		}
 		if err != nil {
 			return &repo.ValidationError{Errors: []string{fmt.Sprintf("blob store %q: directory %s is not usable: %v", body.Name, root, err)}}
