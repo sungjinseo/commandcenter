@@ -370,15 +370,35 @@ func hashTo(w io.Writer, r io.Reader) (Sums, error) {
 }
 
 // put moves the closed, synced file tmp with digests sums to its blob path.
+// It holds the blob's lock stripe (shaLock) for the size check and the
+// rename only: a tmp on another filesystem is copied into d's own tmp
+// outside it, so that a long copy holds up no other blob of the stripe.
 func (d dir) put(tmp string, sums Sums) error {
 	defer os.Remove(tmp)
+	dst := d.path(sums.SHA256)
 	mu := shaLock(sums.SHA256)
 	mu.Lock()
+	err := commitTo(tmp, dst, sums.Size, rename)
+	mu.Unlock()
+	if !errors.Is(err, syscall.EXDEV) { // a group's temp file, on another filesystem than this member
+		return err
+	}
+	local, err := d.copyIn(tmp)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(local) // a no-op after the rename
+	mu.Lock()
 	defer mu.Unlock()
-	dst := d.path(sums.SHA256)
+	return commitTo(local, dst, sums.Size, os.Rename)
+}
+
+// commitTo moves tmp to dst with mv, unless dst holds size bytes already:
+// then it only refreshes dst's mtime. The caller holds dst's lock stripe.
+func commitTo(tmp, dst string, size int64, mv func(from, to string) error) error {
 	// A size mismatch means the stored blob is corrupt (e.g. truncated by a
 	// crash); do not dedup against it, replace it with the fresh copy.
-	if info, err := os.Stat(dst); err == nil && info.Size() == sums.Size {
+	if info, err := os.Stat(dst); err == nil && info.Size() == size {
 		// Refresh mtime so GC's age guard protects a re-upload that is not yet
 		// recorded as an asset.
 		now := time.Now()
@@ -387,41 +407,43 @@ func (d dir) put(tmp string, sums Sums) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	err := rename(tmp, dst)
-	if errors.Is(err, syscall.EXDEV) { // a group's temp file, on another filesystem than this member
-		return d.copyIn(tmp, dst)
-	}
-	return err
+	return mv(tmp, dst)
 }
 
 // rename is os.Rename; a test makes it fail across filesystems.
 var rename = os.Rename
 
-// copyIn copies src to dst through a temp file in d's own tmp directory, for
-// a src that cannot be renamed into d because it is on another filesystem.
-func (d dir) copyIn(src, dst string) error {
+// afterCopyIn, when set, runs once copyIn copied a file (a test hook).
+var afterCopyIn func()
+
+// copyIn copies src, which cannot be renamed into d because it is on
+// another filesystem, to a temp file in d's own tmp directory, and returns
+// that file's path.
+func (d dir) copyIn(src string) (string, error) {
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer in.Close()
 	f, err := os.CreateTemp(filepath.Join(d.root, "tmp"), tmpPrefix+"*")
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer os.Remove(f.Name()) // a no-op after the rename
-	if _, err := io.Copy(f, in); err != nil {
-		f.Close()
-		return err
+	_, err = io.Copy(f, in)
+	if err == nil {
+		err = f.Sync()
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
+	if cerr := f.Close(); err == nil {
+		err = cerr
 	}
-	if err := f.Close(); err != nil {
-		return err
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
 	}
-	return os.Rename(f.Name(), dst)
+	if afterCopyIn != nil {
+		afterCopyIn()
+	}
+	return f.Name(), nil
 }
 
 // Open opens the blob with the given SHA-256 for reading.
