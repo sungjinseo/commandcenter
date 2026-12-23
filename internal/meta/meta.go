@@ -145,7 +145,12 @@ type querier interface {
 //	   deleting a task there still removes the task's history (the foreign key
 //	   cascades in the database). compat stays 7: 0.3.0 is schema 7, so it can
 //	   keep running through a rolling upgrade to the next release.
-const schemaVersion = 9
+//	10: replicas, replication_backlog and upload_sessions (replicas.go):
+//	   expand-only, new tables an older build never reads. An older build
+//	   beside a replicating cluster would keep its writes on its own disk, so
+//	   the first replica's registration raises compat to 10 (raiseCompat) and
+//	   the upgrade itself stays rolling.
+const schemaVersion = 10
 
 // schemaCompat is the oldest schemaVersion that may run on a database this
 // build upgraded, stamped in schema_version.compat. A change older builds

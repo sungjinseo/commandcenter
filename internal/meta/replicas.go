@@ -1,0 +1,340 @@
+package meta
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// Blob replication between nodes: the replicas (one per data directory), the
+// copies still owed to them and the replica holding each upload session.
+
+// schemaReplicas is the first schema that replicates blobs. An older build
+// would write them to its own disk alone.
+const schemaReplicas = 10
+
+// ReplicaState is a replica's place in the write quorum.
+type ReplicaState string
+
+const (
+	ReplicaJoining        ReplicaState = "joining" // receives writes, not counted yet
+	ReplicaActive         ReplicaState = "active"
+	ReplicaDecommissioned ReplicaState = "decommissioned" // removed for good
+)
+
+// Replica is one copy of the blob stores: a data directory, known by the id
+// kept in it.
+type Replica struct {
+	ID, AdvertiseURL, NodeID string // NodeID: the process using it
+	State                    ReplicaState
+	LastSeen, CreatedAt      time.Time
+	Alive                    bool // LastSeen is newer than NodeTTL
+}
+
+// ErrReplicaInUse refuses a replica id another live node holds: two nodes
+// share one data directory.
+var ErrReplicaInUse = errors.New("replica is in use by another live node")
+
+// RegisterReplica records that node nodeID serves replica id at
+// advertiseURL: a new replica starts joining, a known one keeps its state.
+// The first registration of an id raises compat to schemaReplicas. It
+// returns ErrReplicaInUse while another node's heartbeat on the row is newer
+// than NodeTTL, and an error for a decommissioned replica.
+func (d *DB) RegisterReplica(ctx context.Context, id, advertiseURL, nodeID string) (Replica, error) {
+	var out Replica
+	err := d.Tx(ctx, func(tx *Tx) error {
+		// FOR UPDATE: a heartbeat of the current owner waits, then finds
+		// the row taken over.
+		r, err := scanReplica(tx.q.QueryRowContext(ctx, replicaSelect+` WHERE id = ? FOR UPDATE`, NodeTTL.Milliseconds(), id))
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if err := raiseCompat(ctx, tx.q, schemaReplicas); err != nil {
+				return fmt.Errorf("register replica %s: %w", id, err)
+			}
+			_, err = tx.q.ExecContext(ctx, `INSERT INTO replicas(id, advertise_url, node_id, state, last_seen, created_at)
+VALUES(?, ?, ?, ?, `+dbNow+`, `+dbNow+`)`, id, advertiseURL, nodeID, string(ReplicaJoining))
+		case err != nil:
+			return err
+		case r.State == ReplicaDecommissioned:
+			return fmt.Errorf("replica %s was removed: start it with an empty data directory", id)
+		case r.NodeID != nodeID && r.Alive:
+			return ErrReplicaInUse
+		default:
+			_, err = tx.q.ExecContext(ctx, `UPDATE replicas SET advertise_url = ?, node_id = ?, last_seen = `+dbNow+` WHERE id = ?`,
+				advertiseURL, nodeID, id)
+		}
+		if err != nil {
+			return err
+		}
+		out, err = scanReplica(tx.q.QueryRowContext(ctx, replicaSelect+` WHERE id = ?`, NodeTTL.Milliseconds(), id))
+		return err
+	})
+	if err != nil {
+		return Replica{}, err
+	}
+	return out, nil
+}
+
+// replicaSelect takes NodeTTL in ms as its first argument.
+const replicaSelect = `SELECT id, advertise_url, node_id, state, last_seen, created_at, ` + dbNow + ` - last_seen < ? FROM replicas`
+
+func scanReplica(s interface{ Scan(...any) error }) (Replica, error) {
+	var r Replica
+	var state string
+	var seen, created int64
+	if err := s.Scan(&r.ID, &r.AdvertiseURL, &r.NodeID, &state, &seen, &created, &r.Alive); err != nil {
+		return Replica{}, err
+	}
+	r.State, r.LastSeen, r.CreatedAt = ReplicaState(state), fromMs(seen), fromMs(created)
+	return r, nil
+}
+
+// TouchReplica renews the replica's row for its owner, on every heartbeat.
+// It returns ErrReplicaInUse once another node took the replica over, and
+// ErrNotFound if there is no such row (a restored database): register again.
+func (d *DB) TouchReplica(ctx context.Context, id, nodeID string) error {
+	res, err := d.sql.execFree(ctx, `UPDATE replicas SET last_seen = `+dbNow+` WHERE id = ? AND node_id = ?`, id, nodeID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n > 0 {
+		return err
+	}
+	var one int
+	err = d.sql.QueryRowContext(ctx, `SELECT 1 FROM replicas WHERE id = ?`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return ErrReplicaInUse
+}
+
+// ListReplicas returns every replica, decommissioned ones too, oldest first.
+func (d *DB) ListReplicas(ctx context.Context) ([]Replica, error) {
+	rows, err := d.sql.QueryContext(ctx, replicaSelect+` ORDER BY created_at, id`, NodeTTL.Milliseconds())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Replica
+	for rows.Next() {
+		r, err := scanReplica(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SetReplicaState sets a replica's state, or returns ErrNotFound.
+func (d *DB) SetReplicaState(ctx context.Context, id string, s ReplicaState) error {
+	res, err := d.sql.ExecContext(ctx, `UPDATE replicas SET state = ? WHERE id = ?`, string(s), id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrNotFound
+	}
+	return err
+}
+
+// BacklogItem is one blob a replica is still owed.
+type BacklogItem struct {
+	Store, SHA256, Replica string
+	Queued                 time.Time // set by the database
+}
+
+// QueueReplication adds items to the backlog; one already there keeps its
+// place.
+func (d *DB) QueueReplication(ctx context.Context, items []BacklogItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	return d.Tx(ctx, func(tx *Tx) error {
+		for _, it := range items {
+			if _, err := tx.q.ExecContext(ctx, `INSERT INTO replication_backlog(store, sha256, replica, queued_at)
+VALUES(?, ?, ?, `+dbNow+`) ON CONFLICT DO NOTHING`, it.Store, it.SHA256, it.Replica); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// TakeBacklog returns up to limit of the replica's items, oldest first. They
+// stay queued until DoneBacklog.
+func (d *DB) TakeBacklog(ctx context.Context, replica string, limit int) ([]BacklogItem, error) {
+	rows, err := d.sql.QueryContext(ctx, `SELECT store, sha256, replica, queued_at FROM replication_backlog
+WHERE replica = ? ORDER BY queued_at, store, sha256 LIMIT ?`, replica, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BacklogItem
+	for rows.Next() {
+		var it BacklogItem
+		var queued int64
+		if err := rows.Scan(&it.Store, &it.SHA256, &it.Replica, &queued); err != nil {
+			return nil, err
+		}
+		it.Queued = fromMs(queued)
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// DoneBacklog removes items from the backlog.
+func (d *DB) DoneBacklog(ctx context.Context, items []BacklogItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	return d.Tx(ctx, func(tx *Tx) error {
+		for _, it := range items {
+			if _, err := tx.q.ExecContext(ctx, `DELETE FROM replication_backlog WHERE replica = ? AND store = ? AND sha256 = ?`,
+				it.Replica, it.Store, it.SHA256); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// BacklogLen returns the number of queued items of each replica that has any.
+func (d *DB) BacklogLen(ctx context.Context) (map[string]int64, error) {
+	rows, err := d.sql.QueryContext(ctx, `SELECT replica, COUNT(*) FROM replication_backlog GROUP BY replica`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var replica string
+		var n int64
+		if err := rows.Scan(&replica, &n); err != nil {
+			return nil, err
+		}
+		out[replica] = n
+	}
+	return out, rows.Err()
+}
+
+// UploadSession is a chunked upload whose files are on one replica's disk.
+type UploadSession struct {
+	ID, Kind, Repo, Replica string    // Kind: "docker", "s3"
+	Started                 time.Time // zero on start: the database's now
+}
+
+// StartUploadSession records which replica holds a new session.
+func (d *DB) StartUploadSession(ctx context.Context, s UploadSession) error {
+	_, err := d.sql.ExecContext(ctx, `INSERT INTO upload_sessions(kind, id, repo, replica, started_at)
+VALUES(?, ?, ?, ?, COALESCE(NULLIF(?::bigint, 0), `+dbNow+`))`, s.Kind, s.ID, s.Repo, s.Replica, toMs(s.Started))
+	return err
+}
+
+// UploadSessionOwner returns the replica holding the session, or ErrNotFound.
+func (d *DB) UploadSessionOwner(ctx context.Context, kind, id string) (replica string, err error) {
+	err = d.sql.QueryRowContext(ctx, `SELECT replica FROM upload_sessions WHERE kind = ? AND id = ?`, kind, id).Scan(&replica)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return replica, err
+}
+
+// EndUploadSession forgets a session; one that is gone already is no error.
+func (d *DB) EndUploadSession(ctx context.Context, kind, id string) error {
+	_, err := d.sql.ExecContext(ctx, `DELETE FROM upload_sessions WHERE kind = ? AND id = ?`, kind, id)
+	return err
+}
+
+// ListUploadSessions returns repo's sessions of kind, oldest first.
+func (d *DB) ListUploadSessions(ctx context.Context, kind, repo string) ([]UploadSession, error) {
+	rows, err := d.sql.QueryContext(ctx, `SELECT id, kind, repo, replica, started_at FROM upload_sessions
+WHERE kind = ? AND repo = ? ORDER BY started_at, id`, kind, repo)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UploadSession
+	for rows.Next() {
+		var s UploadSession
+		var started int64
+		if err := rows.Scan(&s.ID, &s.Kind, &s.Repo, &s.Replica, &started); err != nil {
+			return nil, err
+		}
+		s.Started = fromMs(started)
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// ExpireUploadSessions forgets the sessions started before olderThan and
+// returns how many.
+func (d *DB) ExpireUploadSessions(ctx context.Context, olderThan time.Time) (int, error) {
+	res, err := d.sql.ExecContext(ctx, `DELETE FROM upload_sessions WHERE started_at < ?`, toMs(olderThan))
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}
+
+// blobPage is how many blobs StreamBlobsInRepos reads at a time. A var for
+// tests.
+var blobPage = 1000
+
+// StreamBlobsInRepos calls fn for each distinct blob the assets of repos
+// reference, in sha order, and stops at fn's first error. It reads in pages
+// and holds no connection or snapshot while fn runs, however long it takes.
+func (d *DB) StreamBlobsInRepos(ctx context.Context, repos []string, fn func(sha string, size int64) error) error {
+	if len(repos) == 0 {
+		return nil
+	}
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(repos)), ",")
+	q := `SELECT blob_sha256, MAX(size) FROM assets WHERE blob_sha256 > ? AND repo IN (` + marks + `)
+GROUP BY blob_sha256 ORDER BY blob_sha256 LIMIT ?`
+	args := make([]any, 0, len(repos)+2)
+	args = append(args, "")
+	for _, r := range repos {
+		args = append(args, r)
+	}
+	args = append(args, blobPage)
+	type ref struct {
+		sha  string
+		size int64
+	}
+	for {
+		rows, err := d.sql.QueryContext(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		var page []ref
+		for rows.Next() {
+			var b ref
+			if err := rows.Scan(&b.sha, &b.size); err != nil {
+				rows.Close()
+				return err
+			}
+			page = append(page, b)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, b := range page {
+			if err := fn(b.sha, b.size); err != nil {
+				return err
+			}
+		}
+		if len(page) < blobPage {
+			return nil
+		}
+		args[0] = page[len(page)-1].sha
+	}
+}

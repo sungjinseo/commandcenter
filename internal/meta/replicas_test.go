@@ -1,0 +1,246 @@
+package meta
+
+import (
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func compatOf(t *testing.T, db *DB) int {
+	t.Helper()
+	_, compat, err := readSchema(ctx, db.sql)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return compat
+}
+
+func TestRegisterReplica(t *testing.T) {
+	db := openTest(t)
+	if c := compatOf(t, db); c != schemaCompat {
+		t.Fatalf("compat before any replica: %d", c)
+	}
+
+	// A live node of a schema 9 build blocks the first replica.
+	if _, err := db.sql.db.Exec(`INSERT INTO nodes(id, hostname, version, schema, started_at, heartbeat_at) VALUES('old-1', 'h', 'old', 9, 1, ` + dbNow + `)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RegisterReplica(ctx, "r1", "http://a:1", "n1"); err == nil || !strings.Contains(err.Error(), "old-1") {
+		t.Fatalf("registration beside a schema 9 node: %v", err)
+	}
+	if list, err := db.ListReplicas(ctx); err != nil || len(list) != 0 || compatOf(t, db) != schemaCompat {
+		t.Fatalf("the refused registration left something: %v, %v, compat %d", list, err, compatOf(t, db))
+	}
+	if _, err := db.sql.db.Exec(`DELETE FROM nodes`); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := db.RegisterReplica(ctx, "r1", "http://a:1", "n1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.ID != "r1" || r.AdvertiseURL != "http://a:1" || r.NodeID != "n1" || r.State != ReplicaJoining || !r.Alive ||
+		r.LastSeen.IsZero() || r.CreatedAt.IsZero() {
+		t.Fatalf("first registration: %+v", r)
+	}
+	if c := compatOf(t, db); c != 10 {
+		t.Fatalf("compat after the first replica: %d", c)
+	}
+
+	// The same id from another node: refused while the first is alive.
+	if _, err := db.RegisterReplica(ctx, "r1", "http://b:1", "n2"); !errors.Is(err, ErrReplicaInUse) {
+		t.Fatalf("second node, first alive: %v", err)
+	}
+	if _, err := db.sql.db.Exec(`UPDATE replicas SET last_seen = `+dbNow+` - $1`, NodeTTL.Milliseconds()+1000); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := db.ListReplicas(ctx); err != nil || len(list) != 1 || list[0].Alive || list[0].NodeID != "n1" {
+		t.Fatalf("stale replica: %+v, %v", list, err)
+	}
+	r2, err := db.RegisterReplica(ctx, "r1", "http://b:1", "n2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.NodeID != "n2" || r2.AdvertiseURL != "http://b:1" || !r2.Alive || !r2.CreatedAt.Equal(r.CreatedAt) {
+		t.Fatalf("takeover: %+v", r2)
+	}
+
+	// The heartbeat renews only the owner's row.
+	if _, err := db.sql.db.Exec(`UPDATE replicas SET last_seen = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.TouchReplica(ctx, "r1", "n1"); !errors.Is(err, ErrReplicaInUse) {
+		t.Fatalf("touch by the replaced node: %v", err)
+	}
+	if list, err := db.ListReplicas(ctx); err != nil || list[0].Alive {
+		t.Fatalf("the replaced node renewed the row: %+v, %v", list, err)
+	}
+	if err := db.TouchReplica(ctx, "r1", "n2"); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := db.ListReplicas(ctx); err != nil || !list[0].Alive {
+		t.Fatalf("after touch: %+v, %v", list, err)
+	}
+	if err := db.TouchReplica(ctx, "nope", "n2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("touch of an unknown replica: %v", err)
+	}
+}
+
+func TestRegisterReplicaKeepsState(t *testing.T) {
+	db := openTest(t)
+	if _, err := db.RegisterReplica(ctx, "r1", "http://a:1", "n1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetReplicaState(ctx, "r1", ReplicaActive); err != nil {
+		t.Fatal(err)
+	}
+	r, err := db.RegisterReplica(ctx, "r1", "http://a:1", "n1")
+	if err != nil || r.State != ReplicaActive {
+		t.Fatalf("re-registration of an active replica: %+v, %v", r, err)
+	}
+	if err := db.SetReplicaState(ctx, "r1", ReplicaDecommissioned); err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.RegisterReplica(ctx, "r1", "http://a:1", "n1")
+	if want := "replica r1 was removed: start it with an empty data directory"; err == nil || err.Error() != want {
+		t.Fatalf("registration of a removed replica: %v", err)
+	}
+	if err := db.SetReplicaState(ctx, "nope", ReplicaActive); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("state of an unknown replica: %v", err)
+	}
+}
+
+func TestBacklog(t *testing.T) {
+	db := openTest(t)
+	old := BacklogItem{Store: "default", SHA256: "cc", Replica: "r1"}
+	for _, items := range [][]BacklogItem{
+		{old},
+		{{Store: "default", SHA256: "bb", Replica: "r1"}, {Store: "default", SHA256: "aa", Replica: "r2"}},
+		{{Store: "default", SHA256: "aa", Replica: "r1"}, old}, // old again: still one row
+		nil,
+	} {
+		if err := db.QueueReplication(ctx, items); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond) // distinct queued_at
+	}
+	lens := func(want map[string]int64) {
+		t.Helper()
+		if got, err := db.BacklogLen(ctx); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("BacklogLen = %v, %v; want %v", got, err, want)
+		}
+	}
+	lens(map[string]int64{"r1": 3, "r2": 1})
+
+	got, err := db.TakeBacklog(ctx, "r1", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shas []string
+	for _, it := range got {
+		if it.Store != "default" || it.Replica != "r1" || it.Queued.IsZero() {
+			t.Fatalf("item %+v", it)
+		}
+		shas = append(shas, it.SHA256)
+	}
+	if !reflect.DeepEqual(shas, []string{"cc", "bb"}) {
+		t.Fatalf("taken %v; want the two oldest, cc then bb", shas)
+	}
+	if err := db.DoneBacklog(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	lens(map[string]int64{"r1": 1, "r2": 1})
+}
+
+func TestUploadSessions(t *testing.T) {
+	db := openTest(t)
+	t0 := time.UnixMilli(1_700_000_000_000).UTC()
+	for _, s := range []UploadSession{
+		{ID: "u1", Kind: "docker", Repo: "d", Replica: "r1", Started: t0},
+		{ID: "u1", Kind: "s3", Repo: "b", Replica: "r2", Started: t0.Add(time.Hour)},
+		{ID: "u2", Kind: "s3", Repo: "b", Replica: "r1"}, // Started: the database's now
+		{ID: "u3", Kind: "s3", Repo: "other", Replica: "r1", Started: t0},
+	} {
+		if err := db.StartUploadSession(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r, err := db.UploadSessionOwner(ctx, "s3", "u1"); err != nil || r != "r2" {
+		t.Fatalf("owner: %q, %v", r, err)
+	}
+	if _, err := db.UploadSessionOwner(ctx, "docker", "u2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("owner of no session: %v", err)
+	}
+	ids := func(kind, repo string) string {
+		t.Helper()
+		list, err := db.ListUploadSessions(ctx, kind, repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, s := range list {
+			if s.Kind != kind || s.Repo != repo || s.Started.IsZero() {
+				t.Fatalf("session %+v", s)
+			}
+			out = append(out, s.ID+"@"+s.Replica)
+		}
+		return strings.Join(out, " ")
+	}
+	if got := ids("s3", "b"); got != "u1@r2 u2@r1" {
+		t.Fatalf("s3/b: %q", got)
+	}
+	if err := db.EndUploadSession(ctx, "s3", "u1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids("s3", "b"); got != "u2@r1" {
+		t.Fatalf("after end: %q", got)
+	}
+	if got := ids("docker", "d"); got != "u1@r1" {
+		t.Fatalf("docker/d: %q", got)
+	}
+	// docker/u1 and s3/u3 started at t0, s3/u2 now.
+	if n, err := db.ExpireUploadSessions(ctx, t0.Add(time.Minute)); err != nil || n != 2 {
+		t.Fatalf("expired %d, %v", n, err)
+	}
+	if got := ids("s3", "b") + ids("docker", "d") + ids("s3", "other"); got != "u2@r1" {
+		t.Fatalf("after expiry: %q", got)
+	}
+}
+
+func TestStreamBlobsInRepos(t *testing.T) {
+	db := openTest(t)
+	page := blobPage
+	blobPage = 2
+	t.Cleanup(func() { blobPage = page })
+	for i, a := range []struct {
+		repo, sha string
+		size      int64
+	}{{"a", "dd", 4}, {"a", "bb", 2}, {"b", "bb", 2}, {"b", "aa", 1}, {"a", "cc", 3}, {"b", "ee", 5}, {"x", "ff", 6}} {
+		if err := db.PutAsset(ctx, Asset{Repo: a.repo, Path: fmt.Sprint(i), BlobSHA256: a.sha, Size: a.size}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stream := func(repos []string) (string, error) {
+		var out []string
+		err := db.StreamBlobsInRepos(ctx, repos, func(sha string, size int64) error {
+			out = append(out, fmt.Sprintf("%s:%d", sha, size))
+			return nil
+		})
+		return strings.Join(out, " "), err
+	}
+	if got, err := stream([]string{"a", "b"}); err != nil || got != "aa:1 bb:2 cc:3 dd:4 ee:5" {
+		t.Fatalf("a, b: %q, %v", got, err)
+	}
+	if got, err := stream(nil); err != nil || got != "" {
+		t.Fatalf("no repos: %q, %v", got, err)
+	}
+	stop := errors.New("stop")
+	calls := 0
+	err := db.StreamBlobsInRepos(ctx, []string{"a"}, func(string, int64) error { calls++; return stop })
+	if !errors.Is(err, stop) || calls != 1 {
+		t.Fatalf("an error from fn: %v after %d calls", err, calls)
+	}
+}
