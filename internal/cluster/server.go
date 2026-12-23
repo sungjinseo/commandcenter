@@ -218,26 +218,34 @@ func (s *server) removeMeta(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// metaList is the body of a meta listing: whole, so that a cut-off
-// response fails to decode instead of reading as a shorter list.
-type metaList struct {
-	Keys []string `json:"keys"`
-}
-
+// listMeta streams {"keys":[...]} as the keys are listed, so memory stays
+// flat however many there are. An error after the first key aborts the
+// response: the client sees a listing without its closing bracket.
 func (s *server) listMeta(w http.ResponseWriter, r *http.Request) {
 	lb, ok := s.local(w, r)
 	if !ok {
 		return
 	}
-	list := metaList{Keys: []string{}}
+	started := false
 	err := lb.ListMeta(r.URL.Query().Get("prefix"), func(k string) error {
-		list.Keys = append(list.Keys, k)
-		return nil
+		sep := ","
+		if !started {
+			w.Header().Set("Content-Type", "application/json")
+			sep, started = `{"keys":[`, true
+		}
+		q, _ := json.Marshal(k)
+		_, err := io.WriteString(w, sep+string(q))
+		return err
 	})
-	if err != nil {
+	switch {
+	case err != nil && !started:
 		fail(w, err)
-		return
+	case err != nil:
+		panic(http.ErrAbortHandler)
+	case !started:
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"keys":[]}`)
+	default:
+		io.WriteString(w, "]}")
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(list)
 }

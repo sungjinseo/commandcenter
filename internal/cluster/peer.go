@@ -34,6 +34,10 @@ const (
 // tests.
 var baseTimeout = 30 * time.Second
 
+// maxReply bounds a reply read whole (a meta object, an error); a variable
+// for tests.
+var maxReply = maxMetaBody
+
 // transferTimeout bounds a request that moves size bytes.
 func transferTimeout(size int64) time.Duration {
 	return baseTimeout + time.Duration(max(size, 0))*time.Second/minRate
@@ -89,7 +93,7 @@ func (c *Client) send(ctx context.Context, p Peer, method, u string, body io.Rea
 }
 
 // do sends a request bounded by timeout and returns its status, reading
-// and closing the response (at most maxMetaBody bytes); any status not in
+// and closing the response (at most maxReply bytes); any status not in
 // ok is an error.
 func (c *Client) do(ctx context.Context, p Peer, timeout time.Duration, method, u string, body io.Reader, hdr http.Header, ok ...int) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -99,12 +103,12 @@ func (c *Client) do(ctx context.Context, p Peer, timeout time.Duration, method, 
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMetaBody+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(maxReply)+1))
 	if err != nil {
 		return 0, nil, err
 	}
-	if len(data) > maxMetaBody {
-		return 0, nil, fmt.Errorf("cluster: %s %s on replica %s: response larger than %d bytes", method, u, p.ID, maxMetaBody)
+	if len(data) > maxReply {
+		return 0, nil, fmt.Errorf("cluster: %s %s on replica %s: response larger than %d bytes", method, u, p.ID, maxReply)
 	}
 	for _, code := range ok {
 		if resp.StatusCode == code {
@@ -173,23 +177,38 @@ func (c *Client) TouchOrPut(ctx context.Context, p Peer, store, sha string, size
 // for idleTimeout, however long the whole transfer takes, so that a slow
 // reader downstream is never cut off.
 func (c *Client) GetBlob(ctx context.Context, p Peer, store, sha string, rng string) (io.ReadCloser, int64, error) {
-	ctx, cancelCause := context.WithCancelCause(ctx)
-	cancel := func() { cancelCause(nil) }
-	timer := time.AfterFunc(baseTimeout, func() { cancelCause(errPeerTimeout) })
-	fail := func(err error) (io.ReadCloser, int64, error) {
-		timer.Stop()
-		cancel()
-		if errors.Is(context.Cause(ctx), errPeerTimeout) {
-			err = fmt.Errorf("%w: %w", errPeerTimeout, err)
-		}
-		return nil, 0, err
-	}
 	var hdr http.Header
 	want := http.StatusOK
 	if rng != "" {
 		hdr, want = http.Header{"Range": {rng}}, http.StatusPartialContent
 	}
 	u := blobURL(p, store, sha)
+	body, resp, err := c.stream(ctx, p, u, hdr, want)
+	if err != nil {
+		return nil, 0, err
+	}
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), "multipart/") {
+		body.Close()
+		return nil, 0, fmt.Errorf("cluster: GET %s on replica %s: several ranges in one request are not supported", u, p.ID)
+	}
+	return body, resp.ContentLength, nil
+}
+
+// stream sends a GET to p and returns its body when the status is want:
+// the headers must come within baseTimeout, then every read of the body
+// within idleTimeout, with no bound on the whole transfer.
+func (c *Client) stream(ctx context.Context, p Peer, u string, hdr http.Header, want int) (*idleBody, *http.Response, error) {
+	ctx, cancelCause := context.WithCancelCause(ctx)
+	cancel := func() { cancelCause(nil) }
+	timer := time.AfterFunc(baseTimeout, func() { cancelCause(errPeerTimeout) })
+	fail := func(err error) (*idleBody, *http.Response, error) {
+		timer.Stop()
+		cancel()
+		if errors.Is(context.Cause(ctx), errPeerTimeout) {
+			err = fmt.Errorf("%w: %w", errPeerTimeout, err)
+		}
+		return nil, nil, err
+	}
 	resp, err := c.send(ctx, p, http.MethodGet, u, nil, hdr)
 	if err != nil {
 		return fail(err)
@@ -199,12 +218,8 @@ func (c *Client) GetBlob(ctx context.Context, p Peer, store, sha string, rng str
 		resp.Body.Close()
 		return fail(statusErr(p, http.MethodGet, u, resp.StatusCode, data))
 	}
-	if strings.HasPrefix(resp.Header.Get("Content-Type"), "multipart/") {
-		resp.Body.Close()
-		return fail(fmt.Errorf("cluster: GET %s on replica %s: several ranges in one request are not supported", u, p.ID))
-	}
 	timer.Stop()
-	return &idleBody{resp.Body, ctx, timer, cancel}, resp.ContentLength, nil
+	return &idleBody{resp.Body, ctx, timer, cancel}, resp, nil
 }
 
 // idleTimeout bounds how long a read of a peer's response body may wait
@@ -287,23 +302,72 @@ func (c *Client) GetMeta(ctx context.Context, p Peer, store, key string) ([]byte
 }
 
 // ListMeta calls fn with the key of every meta object of store on p that
-// starts with prefix, in lexical order, until fn returns an error.
+// starts with prefix, in lexical order, until fn returns an error. The
+// listing streams: fn may have seen some keys before an error ends it, and
+// a listing cut short is an error, never a shorter list.
 func (c *Client) ListMeta(ctx context.Context, p Peer, store, prefix string, fn func(key string) error) error {
 	u := storeURL(p, store) + "/meta?prefix=" + url.QueryEscape(prefix)
-	_, data, err := c.do(ctx, p, baseTimeout, http.MethodGet, u, nil, nil, http.StatusOK)
+	body, _, err := c.stream(ctx, p, u, nil, http.StatusOK)
 	if err != nil {
 		return err
 	}
-	var list metaList
-	if err := json.Unmarshal(data, &list); err != nil {
+	defer body.Close()
+	in := &budgetReader{r: body}
+	dec := json.NewDecoder(in)
+	bad := func(err error) error {
 		return fmt.Errorf("cluster: meta listing from replica %s: %w", p.ID, err)
 	}
-	for _, k := range list.Keys {
-		if err := fn(k); err != nil {
+	for _, want := range []json.Token{json.Delim('{'), "keys", json.Delim('[')} {
+		if tok, err := dec.Token(); err != nil || tok != want {
+			return bad(fmt.Errorf("want %v, got %v (%v)", want, tok, err))
+		}
+	}
+	for dec.More() {
+		in.n = 0
+		tok, err := dec.Token()
+		if err != nil {
+			return bad(err)
+		}
+		key, ok := tok.(string)
+		if !ok || len(key) > maxMetaKey {
+			return bad(fmt.Errorf("bad key %.64v", tok))
+		}
+		if err := fn(key); err != nil {
 			return err
 		}
 	}
+	for _, want := range []json.Token{json.Delim(']'), json.Delim('}')} {
+		if tok, err := dec.Token(); err != nil || tok != want {
+			return bad(fmt.Errorf("want %v, got %v (%v)", want, tok, err))
+		}
+	}
 	return nil
+}
+
+// maxMetaKey is the longest meta key (blob's validMetaPrefix).
+const maxMetaKey = 1024
+
+// keyBudget bounds the bytes a meta listing may send for one key, the
+// decoder's read-ahead included, so that one huge token cannot fill memory.
+var keyBudget = 1 << 20
+
+// budgetReader fails once more than keyBudget bytes are read since n was
+// last reset.
+type budgetReader struct {
+	r io.Reader
+	n int
+}
+
+func (b *budgetReader) Read(p []byte) (int, error) {
+	if b.n >= keyBudget {
+		return 0, errors.New("meta listing entry too long")
+	}
+	if len(p) > keyBudget-b.n {
+		p = p[:keyBudget-b.n]
+	}
+	n, err := b.r.Read(p)
+	b.n += n
+	return n, err
 }
 
 // RemoveMeta deletes the meta object key of store on p; a missing one is

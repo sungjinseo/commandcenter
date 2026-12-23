@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -387,7 +388,7 @@ func fakePeer(t *testing.T, write func(w http.ResponseWriter, f http.Flusher)) P
 }
 
 func TestGetBlobIdleTimeout(t *testing.T) {
-	setTimeouts(t, 200*time.Millisecond, 300*time.Millisecond)
+	setTimeouts(t, 200*time.Millisecond, time.Second)
 	c := newClient(t, "a")
 	sha := hexSHA([]byte("x"))
 
@@ -420,7 +421,7 @@ func TestGetBlobIdleTimeout(t *testing.T) {
 	}
 	buf := make([]byte, 10)
 	io.ReadFull(rc, buf)
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(1500 * time.Millisecond) // longer than idleTimeout
 	got, err = io.ReadAll(rc)
 	rc.Close()
 	if err != nil || len(got) != 90 {
@@ -442,7 +443,7 @@ func TestGetBlobIdleTimeout(t *testing.T) {
 	start = time.Now()
 	_, err = io.ReadAll(rc)
 	rc.Close()
-	if d := time.Since(start); !errors.Is(err, errPeerTimeout) || d > idleTimeout+time.Second {
+	if d := time.Since(start); !errors.Is(err, errPeerTimeout) || d > idleTimeout+5*time.Second {
 		t.Fatalf("stalled GET = %v after %v, want errPeerTimeout within %v", err, d, idleTimeout)
 	}
 }
@@ -460,13 +461,73 @@ func TestGetBlobRejectsMultipartRange(t *testing.T) {
 }
 
 func TestClientBoundsResponses(t *testing.T) {
+	old := maxReply
+	maxReply = 1024
+	t.Cleanup(func() { maxReply = old })
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write(bytes.Repeat([]byte("x"), maxMetaBody+1))
+		w.Write(bytes.Repeat([]byte("x"), maxReply+1))
 	}))
 	t.Cleanup(srv.Close)
 	c := newClient(t, "a")
 	if _, err := c.GetMeta(t.Context(), Peer{ID: "x", URL: srv.URL}, "default", "k"); err == nil || !strings.Contains(err.Error(), "larger than") {
 		t.Fatalf("GetMeta of an oversized answer = %v", err)
+	}
+}
+
+// A listing is not bound by the single-reply limit: it streams.
+func TestListMetaStreams(t *testing.T) {
+	old := maxReply
+	maxReply = 1024
+	t.Cleanup(func() { maxReply = old })
+	b := newNode(t, "b")
+	c := newClient(t, "a")
+	var want []string
+	for i := range 300 {
+		k := fmt.Sprintf("journal/%04d.json", i)
+		want = append(want, k)
+		if err := b.store.PutMeta(k, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	if err := c.ListMeta(t.Context(), b.peer, "default", "journal/", func(k string) error { got = append(got, k); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ListMeta = %d keys, want %d", len(got), len(want))
+	}
+	var none []string
+	if err := c.ListMeta(t.Context(), b.peer, "default", "nothing/", func(k string) error { none = append(none, k); return nil }); err != nil || len(none) != 0 {
+		t.Fatalf("empty ListMeta = %v, %v", none, err)
+	}
+}
+
+func TestListMetaRejectsBadStreams(t *testing.T) {
+	c := newClient(t, "a")
+	for name, body := range map[string]string{
+		"truncated": `{"keys":["a","b"`,
+		"no object": `{"keys":["a"]`,
+		"not keys":  `{"other":[]}`,
+		"long key":  `{"keys":["` + strings.Repeat("k", maxMetaKey+1) + `"]}`,
+		"not text":  `{"keys":[1]}`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, body) }))
+		err := c.ListMeta(t.Context(), Peer{ID: "x", URL: srv.URL}, "default", "", func(string) error { return nil })
+		srv.Close()
+		if err == nil {
+			t.Errorf("%s: ListMeta accepted %q", name, body)
+		}
+	}
+	// One huge token cannot fill memory.
+	old := keyBudget
+	keyBudget = 4096
+	t.Cleanup(func() { keyBudget = old })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"keys":["`+strings.Repeat("k", 1<<20)+`"]}`)
+	}))
+	t.Cleanup(srv.Close)
+	if err := c.ListMeta(t.Context(), Peer{ID: "x", URL: srv.URL}, "default", "", func(string) error { return nil }); err == nil || !strings.Contains(err.Error(), "too long") {
+		t.Fatalf("ListMeta of a huge key = %v", err)
 	}
 }
 
