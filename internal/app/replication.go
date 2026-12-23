@@ -262,12 +262,15 @@ func (r *replication) close(store *repo.Store) {
 	})
 }
 
-// listen opens the internal port.
+// listen opens the internal port, its connections' receive buffers fixed
+// as the public port's (sockBufListener): blob copies and forwarded uploads
+// arrive on it.
 func (r *replication) listen(addr string) (net.Listener, error) {
-	ln, err := net.Listen("tcp", addr)
+	raw, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
+	var ln net.Listener = sockBufListener{raw, false}
 	if r.serverTLS != nil {
 		ln = tls.NewListener(ln, r.serverTLS)
 	}
@@ -319,8 +322,9 @@ func (s sessionRegistry) End(ctx context.Context, kind, id string) error {
 	return s.r.db.EndUploadSession(ctx, kind, id)
 }
 
-// List leaves out the sessions of a replica that is decommissioned or no
-// longer in the replica list: their files went with it.
+// List leaves out the sessions of a replica that is gone as sessionOwner
+// sees it (decommissioned, its node not alive, or no longer in the replica
+// list): their requests are answered as unknown.
 func (s sessionRegistry) List(ctx context.Context, kind, repo string) ([]meta.UploadSession, error) {
 	all, err := s.r.db.ListUploadSessions(ctx, kind, repo)
 	if err != nil {
@@ -328,7 +332,7 @@ func (s sessionRegistry) List(ctx context.Context, kind, repo string) ([]meta.Up
 	}
 	live := map[string]bool{}
 	for _, x := range s.r.list() {
-		live[x.ID] = x.State != meta.ReplicaDecommissioned
+		live[x.ID] = x.State != meta.ReplicaDecommissioned && x.Alive
 	}
 	out := all[:0]
 	for _, x := range all {

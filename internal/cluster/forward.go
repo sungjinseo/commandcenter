@@ -29,7 +29,7 @@ const (
 	HeaderClientAddr = "X-CC-Client-Addr"
 
 	// KindDocker and KindS3 are the kinds of upload sessions
-	// (repo.SessionDocker, repo.SessionS3).
+	// (meta.UploadSession.Kind).
 	KindDocker = "docker"
 	KindS3     = "s3"
 
@@ -88,7 +88,8 @@ func Forwarder(api string, self string, sessionOf func(*http.Request) (kind, id 
 			out := pr.Out
 			out.URL.Scheme, out.URL.Host, out.URL.RawPath = base.Scheme, base.Host, esc
 			out.URL.Path, _ = url.PathUnescape(esc)
-			out.Host = pr.In.Host // the one the client sent
+			out.URL.RawQuery = pr.In.URL.RawQuery // as sent: ReverseProxy would re-encode one it finds malformed
+			out.Host = pr.In.Host                 // the one the client sent
 			// ReverseProxy drops these before Rewrite; they are the client's.
 			for _, k := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
 				if v, ok := pr.In.Header[k]; ok {

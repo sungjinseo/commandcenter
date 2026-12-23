@@ -1085,6 +1085,16 @@ func (a *App) Serve(ctx context.Context) error {
 	a.Tasks.Start(ctx)
 	defer a.Tasks.Stop()
 	a.Webhooks.Deliver()
+	conns := connLimit(sysinfo.MemoryLimit(), debug.SetMemoryLimit(-1))
+	if conns < maxConns {
+		a.log.Info("connections limited by the container's memory limit", "connections", conns)
+	}
+	// The S3 API's listener takes a quarter of the connection budget.
+	s3conns := 0
+	if a.S3 != nil {
+		s3conns = conns / 4
+		conns -= s3conns
+	}
 	// The internal port first: the other replicas write to this one as soon
 	// as it is registered.
 	var internal *http.Server
@@ -1094,6 +1104,9 @@ func (a *App) Serve(ctx context.Context) error {
 			return fmt.Errorf("cluster.listen: %w", err)
 		}
 		internal = newInternalServer(a.Internal)
+		// The public port's budget again: the replicas' blob copies and the
+		// uploads they forward hold socket memory as the clients' do.
+		iln = server.LimitConns(internal, iln, conns)
 		defer internal.Close() // on the error returns; a no-op after Shutdown
 		go func() {
 			a.log.Info("listening", "addr", a.Config.Cluster.Listen, "api", "cluster")
@@ -1105,16 +1118,6 @@ func (a *App) Serve(ctx context.Context) error {
 	ln, err := net.Listen("tcp", a.Config.Listen)
 	if err != nil {
 		return err
-	}
-	conns := connLimit(sysinfo.MemoryLimit(), debug.SetMemoryLimit(-1))
-	if conns < maxConns {
-		a.log.Info("connections limited by the container's memory limit", "connections", conns)
-	}
-	// The S3 API's listener takes a quarter of the connection budget.
-	s3conns := 0
-	if a.S3 != nil {
-		s3conns = conns / 4
-		conns -= s3conns
 	}
 	ln = server.LimitConns(srv, sockBufListener{ln, false}, conns)
 	errc := make(chan error, 2)

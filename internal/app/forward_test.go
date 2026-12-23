@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -379,5 +380,67 @@ func TestListMultipartUploadsSkipsGoneReplicas(t *testing.T) {
 	st, body, _ := nodes[2].s3do(t, "GET", "/raw-hosted?uploads", nil, "")
 	if st != 200 || !strings.Contains(body, idB) || strings.Contains(body, idA) || strings.Contains(body, "ghost.bin") {
 		t.Fatalf("ListMultipartUploads on C: %d %s", st, body)
+	}
+}
+
+// A key that needs escaping (spaces, a %2F that is not a slash, a +) goes
+// through the forward as the client encoded it: the owner's SigV4 check
+// passes on every step.
+func TestForwardS3OddKey(t *testing.T) {
+	nodes := forwardReplicas(t)
+	a, b, c := nodes[0], nodes[1], nodes[2]
+	const key = "dir/a b%2Fc+d e.bin" // raw paths have no empty segment: cluster tests // in a path
+	segs := strings.Split(key, "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	path := "/raw-hosted/" + strings.Join(segs, "/")
+	st, body, _ := a.s3do(t, "POST", path+"?uploads", nil, "")
+	m := uploadIDRE.FindStringSubmatch(body)
+	if st != 200 || m == nil {
+		t.Fatalf("Create on A: %d %s", st, body)
+	}
+	id := m[1]
+	part := []byte("the only part")
+	st, body, h := b.s3do(t, "PUT", path+"?partNumber=1&uploadId="+id, part, "")
+	if st != 200 {
+		t.Fatalf("part on B: %d %s", st, body)
+	}
+	done := fmt.Sprintf(`<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>%s</ETag></Part></CompleteMultipartUpload>`, h.Get("ETag"))
+	if st, body, _ = c.s3do(t, "POST", path+"?uploadId="+id, []byte(done), ""); st != 200 || !strings.Contains(body, "CompleteMultipartUploadResult") {
+		t.Fatalf("Complete on C: %d %s", st, body)
+	}
+	if st, body, _ = b.s3do(t, "GET", path, nil, ""); st != 200 || body != string(part) {
+		t.Fatalf("GET on B: %d %q", st, body)
+	}
+	st, body, _ = a.s3do(t, "GET", "/raw-hosted?list-type=2&prefix=dir/", nil, "")
+	if st != 200 || !strings.Contains(body, "<Key>dir/a b%2Fc+d e.bin</Key>") {
+		t.Fatalf("the object's key: %d %s", st, body)
+	}
+}
+
+// A session whose replica's node is gone (not alive, the replica still
+// active) is lost too: BLOB_UPLOAD_UNKNOWN, NoSuchUpload, and not listed.
+func TestForwardOwnerNotAlive(t *testing.T) {
+	nodes := forwardReplicas(t)
+	a, b := nodes[0], nodes[1]
+	_, _, h := a.node().do(t, "root", "POST", "/v2/docker-h/img/blobs/uploads/", nil)
+	loc := h.Get("Location")
+	id := a.s3Create(t, "lost.bin")
+	stopReplica(a)
+	refreshReplicas(t, b)
+	for _, x := range b.app.repl.list() {
+		if x.ID == a.app.repl.self && (x.Alive || x.State != meta.ReplicaActive) {
+			t.Fatalf("A's replica: %+v, want active and not alive", x)
+		}
+	}
+	if st, body, _ := b.node().do(t, "root", "PATCH", loc, []byte("x"), "Content-Range", "0-0"); st != 404 || !strings.Contains(body, "BLOB_UPLOAD_UNKNOWN") {
+		t.Errorf("PATCH of a dead node's session: %d %s", st, body)
+	}
+	if st, body, _ := b.s3do(t, "PUT", "/raw-hosted/lost.bin?partNumber=1&uploadId="+id, []byte("x"), ""); st != 404 || !strings.Contains(body, "NoSuchUpload") {
+		t.Errorf("UploadPart of a dead node's upload: %d %s", st, body)
+	}
+	if st, body, _ := b.s3do(t, "GET", "/raw-hosted?uploads", nil, ""); st != 200 || strings.Contains(body, id) {
+		t.Errorf("ListMultipartUploads lists a dead node's upload: %d %s", st, body)
 	}
 }

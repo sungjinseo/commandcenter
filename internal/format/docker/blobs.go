@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"commandcenter/internal/blob"
+	"commandcenter/internal/cluster"
 	"commandcenter/internal/meta"
 	"commandcenter/internal/repo"
 )
@@ -86,7 +87,7 @@ func (s *session) remove() {
 // endSession removes s and forgets it (repo.Store.EndSession).
 func (h *Handler) endSession(s *session) {
 	s.remove()
-	h.Store.EndSession(repo.SessionDocker, s.id)
+	h.Store.EndSession(cluster.KindDocker, s.id)
 }
 
 // respond answers 202 with where the upload stands.
@@ -142,7 +143,7 @@ func (h *Handler) startUpload(w http.ResponseWriter, r *http.Request, rp *repo.R
 	// In replication mode the session stays on this node, and the other
 	// nodes forward its requests here.
 	if reg := h.Store.Sessions; reg != nil {
-		if err := reg.Start(r.Context(), repo.SessionDocker, s.id, rp.Name, ""); err != nil {
+		if err := reg.Start(r.Context(), cluster.KindDocker, s.id, rp.Name, ""); err != nil {
 			s.remove()
 			return err
 		}
@@ -301,7 +302,7 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, rp *repo.Reposi
 		}
 		os.Remove(s.path + ".json")
 		sums, err := bs.CommitFile(s.path) // removes the data file either way
-		h.Store.EndSession(repo.SessionDocker, s.id)
+		h.Store.EndSession(cluster.KindDocker, s.id)
 		if err != nil {
 			return err
 		}

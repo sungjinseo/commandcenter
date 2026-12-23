@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"commandcenter/internal/blob"
+	"commandcenter/internal/cluster"
 	"commandcenter/internal/config"
 	"commandcenter/internal/logsafe"
 	"commandcenter/internal/meta"
@@ -718,12 +719,6 @@ func (s *streamWriter) Write(p []byte) (int, error) {
 // node's own, and the database records which replica holds each session,
 // for the nodes that forward its requests there (cluster.Forwarder).
 
-// The kinds of upload sessions (meta.UploadSession.Kind).
-const (
-	SessionDocker = "docker"
-	SessionS3     = "s3"
-)
-
 // SessionRegistry records the upload sessions of this node's replica.
 type SessionRegistry interface {
 	// Start records a new session of repo; info is what the format lists it
@@ -748,9 +743,9 @@ func (s *Store) WatchSessions(reg SessionRegistry) {
 // sessionSwept forgets the session the tmp sweep removed: ses-s3-<id>.json
 // is an S3 upload's sidecar (s3api), ses-<id>.json a Docker session's.
 func (s *Store) sessionSwept(name string) {
-	kind, id := SessionDocker, name
+	kind, id := cluster.KindDocker, name
 	if rest, ok := strings.CutPrefix(name, "s3-"); ok {
-		kind, id = SessionS3, rest
+		kind, id = cluster.KindS3, rest
 	}
 	s.EndSession(kind, id)
 }

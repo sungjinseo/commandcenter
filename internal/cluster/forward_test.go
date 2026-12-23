@@ -192,3 +192,30 @@ func TestForwardOwnerUnreachable(t *testing.T) {
 		t.Fatalf("lookup failed: %d %q", w.Code, w.Body)
 	}
 }
+
+// An S3 path keeps its encoding through the forward, an empty segment
+// included (no redirect by a mux), and so does a query.
+func TestForwardKeepsEncoding(t *testing.T) {
+	sig, err := NewSigner(testSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen *http.Request
+	b := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { seen = r })
+	none := func(context.Context, string, string) (Peer, bool, error) { return Peer{}, false, nil }
+	bInt := httptest.NewServer(NewServer("b", sig, fakeStores{}, ForwardTarget(map[string]http.Handler{
+		"s3": Forwarder("s3", "b", S3SessionOf, none, sig, http.DefaultClient, b)})))
+	defer bInt.Close()
+	a := Forwarder("s3", "a", S3SessionOf, func(context.Context, string, string) (Peer, bool, error) {
+		return Peer{ID: "b", URL: bInt.URL}, true, nil
+	}, sig, http.DefaultClient, http.NotFoundHandler())
+	const target = "/bucket/a%20b%252Fc+d//e.bin?partNumber=1&uploadId=0123456789abcdef0123456789abcdef&x=a+b%2B&y=a;b"
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, httptest.NewRequest("PUT", target, strings.NewReader("p")))
+	if w.Code != http.StatusOK || seen == nil {
+		t.Fatalf("forward: %d %q", w.Code, w.Body)
+	}
+	if got := seen.URL.RequestURI(); got != target || seen.URL.Path != "/bucket/a b%2Fc+d//e.bin" {
+		t.Fatalf("B saw %q (path %q), want %q", got, seen.URL.Path, target)
+	}
+}

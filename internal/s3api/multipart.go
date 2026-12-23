@@ -20,6 +20,7 @@ import (
 
 	"commandcenter/internal/auth"
 	"commandcenter/internal/blob"
+	"commandcenter/internal/cluster"
 	"commandcenter/internal/repo"
 )
 
@@ -108,7 +109,7 @@ func (u *upload) remove() {
 // endUpload removes u and forgets it (repo.Store.EndSession).
 func (h *Handler) endUpload(u *upload) {
 	u.remove()
-	h.Store.EndSession(repo.SessionS3, u.id)
+	h.Store.EndSession(cluster.KindS3, u.id)
 }
 
 // openUpload loads the upload id of rp/key; NoSuchUpload when it is not
@@ -166,7 +167,7 @@ func (h *Handler) createUpload(w http.ResponseWriter, r *http.Request, p auth.Pr
 	// In replication mode the upload stays on this node, and the other
 	// nodes forward its requests here; the database lists it.
 	if reg := h.Store.Sessions; reg != nil {
-		if err := reg.Start(r.Context(), repo.SessionS3, u.id, rp.Name, string(js)); err != nil {
+		if err := reg.Start(r.Context(), cluster.KindS3, u.id, rp.Name, string(js)); err != nil {
 			os.Remove(u.sidecar())
 			return err
 		}
@@ -534,7 +535,7 @@ func (h *Handler) listUploads(w http.ResponseWriter, r *http.Request, rp *repo.R
 		}
 	}
 	if reg := h.Store.Sessions; reg != nil {
-		sessions, err := reg.List(r.Context(), repo.SessionS3, rp.Name)
+		sessions, err := reg.List(r.Context(), cluster.KindS3, rp.Name)
 		if err != nil {
 			return err
 		}
