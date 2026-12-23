@@ -150,6 +150,10 @@ type Config struct {
 	// own; off while S3.Listen is empty.
 	S3 S3 `yaml:"s3"`
 
+	// Cluster replicates the file blob stores between nodes that each have
+	// a dataDir of their own; off unless Cluster.Replication.
+	Cluster Cluster `yaml:"cluster"`
+
 	// Present names the top-level keys the file sets, so the app can warn
 	// about keys that the database has superseded.
 	Present map[string]bool `yaml:"-"`
@@ -177,6 +181,29 @@ type Config struct {
 type S3 struct {
 	Listen string `yaml:"listen"`
 	Region string `yaml:"region"`
+}
+
+// ClusterAdvertiseURLEnv overrides cluster.advertiseURL, so that nodes can
+// share one file (in Kubernetes, the URL is built from the Pod name). Parse
+// reads it, so that what it validates is the value in effect.
+const ClusterAdvertiseURLEnv = "COMMANDCENTER_CLUSTER_ADVERTISE_URL"
+
+// Cluster is blob replication between nodes. With Replication false the
+// other keys are ignored.
+type Cluster struct {
+	Replication   bool       `yaml:"replication"`
+	Listen        string     `yaml:"listen"`       // the port between nodes (default ":8082")
+	AdvertiseURL  string     `yaml:"advertiseURL"` // where the other nodes reach this one; see ClusterAdvertiseURLEnv
+	TLS           ClusterTLS `yaml:"tls"`
+	RepairEvery   Duration   `yaml:"repairEvery"`   // how often every blob is checked (default 24h)
+	RepairRateMiB int        `yaml:"repairRateMiB"` // cap on receiving repaired blobs (default 100)
+}
+
+// ClusterTLS are the files of optional TLS between nodes.
+type ClusterTLS struct {
+	CertFile string `yaml:"certFile"`
+	KeyFile  string `yaml:"keyFile"`
+	CAFile   string `yaml:"caFile"`
 }
 
 type User struct {
@@ -553,6 +580,19 @@ func (c *Config) applyDefaults() {
 	if c.S3.Region == "" {
 		c.S3.Region = "us-east-1"
 	}
+	if v := os.Getenv(ClusterAdvertiseURLEnv); v != "" {
+		c.Cluster.AdvertiseURL = v
+	}
+	c.Cluster.AdvertiseURL = strings.TrimRight(c.Cluster.AdvertiseURL, "/")
+	if c.Cluster.Listen == "" {
+		c.Cluster.Listen = ":8082"
+	}
+	if c.Cluster.RepairEvery == 0 {
+		c.Cluster.RepairEvery = Duration(24 * time.Hour)
+	}
+	if c.Cluster.RepairRateMiB == 0 {
+		c.Cluster.RepairRateMiB = 100
+	}
 	for i := range c.Repositories {
 		ApplyRepositoryDefaults(&c.Repositories[i])
 	}
@@ -652,6 +692,9 @@ func (c *Config) validate() error {
 	if c.S3.Listen != "" && c.S3.Listen == c.Listen {
 		add("s3.listen must differ from listen")
 	}
+	if c.Cluster.Replication {
+		errs = append(errs, c.Cluster.validate())
+	}
 	// baseURL and maxUploadMiB are import-only (plan 12): a problem is
 	// reported in SettingsErr and only matters before the first import.
 	var serrs []error
@@ -678,6 +721,27 @@ func (c *Config) validate() error {
 	// (plan 12), so their problems are reported in AccessErr, like
 	// repositories, and the app decides whether they matter.
 	c.AccessErr = ValidateAccess(c.Users, c.Roles)
+	return errors.Join(errs...)
+}
+
+// validate checks a section with replication on. The error does not repeat
+// the advertiseURL: it may hold a password.
+func (c Cluster) validate() error {
+	var errs []error
+	if c.AdvertiseURL == "" {
+		errs = append(errs, errors.New("cluster.advertiseURL is required with cluster.replication"))
+	} else if u, err := url.Parse(c.AdvertiseURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		errs = append(errs, errors.New("cluster.advertiseURL must be an absolute http(s) URL"))
+	}
+	if (c.TLS.CertFile == "") != (c.TLS.KeyFile == "") {
+		errs = append(errs, errors.New("cluster.tls.certFile and cluster.tls.keyFile must be set together"))
+	}
+	if c.RepairEvery <= 0 {
+		errs = append(errs, errors.New("cluster.repairEvery must be a positive duration"))
+	}
+	if c.RepairRateMiB < 0 {
+		errs = append(errs, errors.New("cluster.repairRateMiB must not be negative"))
+	}
 	return errors.Join(errs...)
 }
 

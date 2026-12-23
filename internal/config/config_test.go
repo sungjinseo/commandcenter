@@ -669,3 +669,69 @@ func TestValidateDefinitionMergeMembers(t *testing.T) {
 		}
 	}
 }
+
+func TestClusterConfig(t *testing.T) {
+	t.Setenv(ClusterAdvertiseURLEnv, "")
+
+	c, err := Parse([]byte("{}\n"))
+	if err != nil || c.Cluster.Replication {
+		t.Fatalf("no section: %+v %v", c.Cluster, err)
+	}
+	if c.Cluster.Listen != ":8082" || c.Cluster.RepairEvery != Duration(24*time.Hour) || c.Cluster.RepairRateMiB != 100 {
+		t.Fatalf("defaults = %+v", c.Cluster)
+	}
+	// With replication off the other keys are not checked.
+	if _, err := Parse([]byte("cluster: {advertiseURL: nope, repairRateMiB: -1, tls: {certFile: c.pem}}\n")); err != nil {
+		t.Fatalf("off: %v", err)
+	}
+
+	c, err = Parse([]byte(`
+cluster:
+  replication: true
+  listen: ":9100"
+  advertiseURL: "https://cc-1.internal:9100/"
+  tls: {certFile: c.pem, keyFile: k.pem, caFile: ca.pem}
+  repairEvery: 1h
+  repairRateMiB: 5
+`))
+	if err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	want := Cluster{Replication: true, Listen: ":9100", AdvertiseURL: "https://cc-1.internal:9100",
+		TLS:         ClusterTLS{CertFile: "c.pem", KeyFile: "k.pem", CAFile: "ca.pem"},
+		RepairEvery: Duration(time.Hour), RepairRateMiB: 5}
+	if c.Cluster != want {
+		t.Fatalf("set = %+v, want %+v", c.Cluster, want)
+	}
+
+	const on = "cluster:\n  replication: true\n"
+	const ok = on + "  advertiseURL: http://cc-1:8082\n"
+	for name, bad := range map[string]struct{ yaml, want string }{
+		"no url":       {on, "cluster.advertiseURL is required with cluster.replication"},
+		"relative":     {on + "  advertiseURL: cc-1:8082\n", "cluster.advertiseURL must be"},
+		"path only":    {on + "  advertiseURL: /cc\n", "cluster.advertiseURL must be"},
+		"other scheme": {on + "  advertiseURL: ftp://cc-1\n", "cluster.advertiseURL must be"},
+		"no host":      {on + "  advertiseURL: \"http://\"\n", "cluster.advertiseURL must be"},
+		"cert only":    {ok + "  tls: {certFile: c.pem}\n", "cluster.tls.certFile and cluster.tls.keyFile"},
+		"key only":     {ok + "  tls: {keyFile: k.pem}\n", "cluster.tls.certFile and cluster.tls.keyFile"},
+		"repair off":   {ok + "  repairEvery: 0s\n", "cluster.repairEvery"},
+		"repair never": {ok + "  repairEvery: \"-1\"\n", "cluster.repairEvery"},
+		"rate":         {ok + "  repairRateMiB: -1\n", "cluster.repairRateMiB"},
+	} {
+		if _, err := Parse([]byte(bad.yaml)); err == nil || !strings.Contains(err.Error(), bad.want) {
+			t.Errorf("%s: %v, want %q", name, err, bad.want)
+		}
+	}
+
+	// The environment variable wins over the file, and is checked like it.
+	t.Setenv(ClusterAdvertiseURLEnv, "http://pod-0.cc:8082")
+	for _, y := range []string{on, ok} {
+		if c, err := Parse([]byte(y)); err != nil || c.Cluster.AdvertiseURL != "http://pod-0.cc:8082" {
+			t.Fatalf("env: %+v %v", c, err)
+		}
+	}
+	t.Setenv(ClusterAdvertiseURLEnv, "pod-0:8082")
+	if _, err := Parse([]byte(ok)); err == nil || !strings.Contains(err.Error(), "cluster.advertiseURL must be") {
+		t.Fatalf("bad env: %v", err)
+	}
+}
