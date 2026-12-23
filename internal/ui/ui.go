@@ -66,6 +66,10 @@ type UI struct {
 	// Replication is blob replication between the nodes (replicas.go);
 	// nil with cluster.replication off.
 	Replication Replication
+	// BlobReplica is this node's replica of the file blob stores, for
+	// dropping a replicated group member (blobgroups.go); nil with
+	// cluster.replication off.
+	BlobReplica tasks.BlobReplica
 
 	// Remote reports a proxy's live remote state (proxy.Fetcher.Remote);
 	// nil shows none.

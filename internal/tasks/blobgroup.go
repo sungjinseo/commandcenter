@@ -22,7 +22,10 @@ import (
 // SHA-256 checked, and then it leaves the group. Reads go through the group
 // all along, from the member until the copy is made. The store itself is
 // kept, outside the group: no repository names it, so its next compaction
-// deletes its copies.
+// deletes its copies. A replicated member (cluster.replication) is removed
+// only on a node whose replica is ready (BlobReplica), and its blobs are
+// those of this node's copy plus those the database references, read from
+// the peers' copies when this one lacks them.
 const TypeGroupRemove = "blobstore.group-remove-member"
 
 func init() {
@@ -37,6 +40,26 @@ type groupRemoveParams struct {
 	Group  string `json:"group"`
 	Member string `json:"member"`
 }
+
+// BlobReplica is this node's replica of the replicated file blob stores
+// (cluster.replication). A replicated member's own copy here may lack
+// blobs the peers' copies have, so the removal of such a member, and
+// dropping one from a group, decide from the database's references, and
+// only on a node whose replica is complete as far as it knows.
+type BlobReplica interface {
+	// ReplicaReady fails with ErrReplicaNotReady unless this node's
+	// replica is active, held by this node and owed no copies (its
+	// replication backlog is empty).
+	ReplicaReady(ctx context.Context) error
+	// GroupBlobs calls fn for each blob the assets in the scope of the
+	// group (or store) reference, as compaction counts them, and stops at
+	// fn's first error.
+	GroupBlobs(ctx context.Context, group string, fn func(sha string, size int64) error) error
+}
+
+// ErrReplicaNotReady is why a replicated group member is neither removed
+// nor dropped on this node: its replica is not active or is owed copies.
+var ErrReplicaNotReady = errors.New("this node's replica of the file blob stores is not ready")
 
 // groupCopyHook, if set, runs after each blob the removal copies (a test
 // hook).
@@ -120,6 +143,19 @@ func runGroupRemove(ctx context.Context, s *Service, t meta.Task, _ string, log 
 	if s.Store == nil || s.Repos == nil {
 		return summary{msg: "blob stores are not available"}, errors.New("blob stores are not available")
 	}
+	replicated := false
+	if ms := s.Store.StoreByName(p.Member); ms != nil && ms.Replicated() && s.BlobReplica != nil {
+		replicated = true
+	}
+	ready := func() error {
+		if !replicated {
+			return nil
+		}
+		return s.BlobReplica.ReplicaReady(ctx)
+	}
+	if err := ready(); err != nil {
+		return summary{msg: err.Error()}, err
+	}
 	// 1. No more writes to the member.
 	err := editGroup(ctx, s, p.Group, func(cfg *blob.GroupConfig) error {
 		if err := groupRemoveCheck(*cfg, p); err != nil {
@@ -151,20 +187,23 @@ func runGroupRemove(ctx context.Context, s *Service, t meta.Task, _ string, log 
 		err := fmt.Errorf("blob store %q or %q is gone", p.Group, p.Member)
 		return summary{msg: err.Error()}, err
 	}
+	if err := ready(); err != nil { // the backlog may have grown meanwhile
+		log.Errorf("%v; %s stays read-only in the group, run the task again", err, p.Member)
+		return summary{msg: err.Error()}, err
+	}
 	cfg, _ := g.Group()
-	var copied, kept, bytes int64
-	err = ms.Walk(func(sha string, _ time.Time) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	var copied, kept, bytes, lost int64
+	elsewhere := func(sha string) bool {
 		for _, m := range cfg.Members {
 			if o := s.Store.StoreByName(m.Name); m.Name != p.Member && o != nil {
 				if _, err := o.Stat(sha); err == nil {
-					kept++
-					return nil
+					return true
 				}
 			}
 		}
+		return false
+	}
+	copyOne := func(sha string) error {
 		f, err := ms.Open(sha)
 		if errors.Is(err, blob.ErrNotFound) { // compacted since the walk saw it
 			return nil
@@ -185,7 +224,38 @@ func runGroupRemove(ctx context.Context, s *Service, t meta.Task, _ string, log 
 			groupCopyHook()
 		}
 		return nil
+	}
+	// This node's copy of the member: what it holds, recorded or not yet.
+	err = ms.Walk(func(sha string, _ time.Time) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if elsewhere(sha) {
+			kept++
+			return nil
+		}
+		return copyOne(sha)
 	})
+	if err == nil && replicated {
+		// A replicated member: the blobs the database references that the
+		// walk did not see here, from the peers' copies of the member.
+		err = s.BlobReplica.GroupBlobs(ctx, p.Group, func(sha string, _ int64) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if elsewhere(sha) {
+				return nil
+			}
+			if _, err := ms.Stat(sha); errors.Is(err, blob.ErrNotFound) {
+				lost++ // on no replica of any member: nothing to move
+				return nil
+			}
+			return copyOne(sha)
+		})
+	}
+	if lost > 0 {
+		log.Warnf("%d blobs the repositories of %q reference are on no replica of any member; the replication full check reports them", lost, p.Group)
+	}
 	sum := summary{msg: fmt.Sprintf("copied %d blobs (%d bytes) of %q to the other members of %q; %d were there already", copied, bytes, p.Member, p.Group, kept),
 		removed: copied, bytes: bytes}
 	if err != nil {

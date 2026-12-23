@@ -254,6 +254,8 @@ func New(cfg *config.Config, log *slog.Logger, opts ...Option) (*App, error) {
 		}
 		a.Internal = repl.handler(a.Store, cluster.ForwardTarget(apis))
 		a.UI.Replication = replicationAdmin{a}
+		a.UI.BlobReplica = replicationAdmin{a}
+		a.Tasks.BlobReplica = replicationAdmin{a}
 		repl.start()
 	}
 	return a, nil

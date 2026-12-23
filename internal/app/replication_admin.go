@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -9,7 +10,9 @@ import (
 
 	"commandcenter/internal/cluster"
 	"commandcenter/internal/logsafe"
+	"commandcenter/internal/meta"
 	"commandcenter/internal/sysinfo"
+	"commandcenter/internal/tasks"
 	"commandcenter/internal/ui"
 )
 
@@ -213,4 +216,41 @@ func (x replicationAdmin) DecommissionReplica(ctx context.Context, id string) (i
 		r.log.Warn("could not re-read the replica list; the next refresh drops the decommissioned replica", "err", logsafe.Err(err))
 	}
 	return active, changed, nil
+}
+
+// ReplicaReady is tasks.BlobReplica's: read now from the database, not the
+// cached list.
+func (x replicationAdmin) ReplicaReady(ctx context.Context) error {
+	r := x.a.repl
+	if r.lost.Load() {
+		return fmt.Errorf("%w: another node holds replica %s", tasks.ErrReplicaNotReady, r.self)
+	}
+	list, err := r.db.ListReplicas(ctx)
+	if err != nil {
+		return err
+	}
+	state := meta.ReplicaState("unregistered")
+	for _, x := range list {
+		if x.ID == r.self {
+			state = x.State
+		}
+	}
+	if state != meta.ReplicaActive {
+		return fmt.Errorf("%w: replica %s is %s, not active; run this on a node whose replica is active", tasks.ErrReplicaNotReady, r.self, state)
+	}
+	lens, err := r.db.BacklogLen(ctx)
+	if err != nil {
+		return err
+	}
+	if n := lens[r.self]; n > 0 {
+		return fmt.Errorf("%w: replica %s is owed %d copies (its replication backlog), so its copy of the member may lack blobs; wait until the repair drains the backlog, or run this on another node",
+			tasks.ErrReplicaNotReady, r.self, n)
+	}
+	return nil
+}
+
+// GroupBlobs is tasks.BlobReplica's: the blobs of the group's scope as
+// GCStore counts it (gcScope).
+func (x replicationAdmin) GroupBlobs(ctx context.Context, group string, fn func(sha string, size int64) error) error {
+	return x.a.DB.StreamBlobsInRepos(ctx, x.a.gcScope(group), fn)
 }

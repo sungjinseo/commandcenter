@@ -115,6 +115,10 @@ type Service struct {
 
 	Replication *replication.Service // repository.pull-replication; nil: not available
 
+	// BlobReplica is this node's replica of the file blob stores
+	// (cluster.replication) for blobstore.group-remove-member; nil without.
+	BlobReplica BlobReplica
+
 	// OwnerGone reports whether a token owner key no longer resolves
 	// (security.purge-api-keys); nil: not available.
 	OwnerGone func(ctx context.Context, owner string) (bool, error)
