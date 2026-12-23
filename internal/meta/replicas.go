@@ -298,8 +298,12 @@ func (d *DB) DoneBacklog(ctx context.Context, items []BacklogItem) error {
 }
 
 // PruneDecommissionedBacklog removes the backlog of the decommissioned
-// replicas, which no node drains: rows a write queued while the
-// decommission committed. It returns how many.
+// replicas, which no node drains, and returns how many rows. It is a
+// backstop: DecommissionReplica deletes the replica's backlog and
+// QueueReplication adds none for a decommissioned replica, and both run
+// under the database's write lock (Tx), so no write's row slips in
+// between. Rows get there only another way, such as a state set directly
+// (SetReplicaState) or a database restored with them.
 func (d *DB) PruneDecommissionedBacklog(ctx context.Context) (int, error) {
 	res, err := d.sql.ExecContext(ctx, `DELETE FROM replication_backlog WHERE replica IN (SELECT id FROM replicas WHERE state = ?)`,
 		string(ReplicaDecommissioned))

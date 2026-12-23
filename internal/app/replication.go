@@ -199,9 +199,9 @@ func (r *replication) run(ctx context.Context) {
 // backlog of decommissioned replicas (hourly).
 const sessionExpireEvery = time.Hour
 
-// hourly is the loop's hourly cleanup: sweepTmp, expireSessions, then the
-// backlog rows queued for a decommissioned replica (no node drains them)
-// that a write added while the decommission committed.
+// hourly is the loop's hourly cleanup: sweepTmp, expireSessions, then, as
+// a backstop, any backlog rows of a decommissioned replica (no node drains
+// them; meta.DB.PruneDecommissionedBacklog says why there should be none).
 func (r *replication) hourly(ctx context.Context) error {
 	r.sweepTmp()
 	err := r.expireSessions(ctx)

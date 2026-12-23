@@ -175,8 +175,8 @@ func TestReplicationMetrics(t *testing.T) {
 }
 
 // A node whose replica list still names a decommissioned replica as a
-// write target queues no copy for it; a row that got in anyway goes with
-// the hourly pass.
+// write target queues no copy for it; the hourly pass, a backstop, prunes
+// a row that got in another way (here, a state set directly).
 func TestDecommissionedBacklogStaysEmpty(t *testing.T) {
 	nodes := threeReplicas(t)
 	a, b, c := nodes[0], nodes[1], nodes[2]
@@ -199,7 +199,8 @@ func TestDecommissionedBacklogStaysEmpty(t *testing.T) {
 		t.Fatalf("backlog for the decommissioned C after B's write: %d", n)
 	}
 
-	// A row queued just before the decommission committed.
+	// A row queued, then the state set without DecommissionReplica (which
+	// would delete it).
 	if err := a.app.DB.QueueReplication(ctx, []meta.BacklogItem{{Store: "default", SHA256: shaOf("x"), Replica: b.app.repl.self}}); err != nil {
 		t.Fatal(err)
 	}

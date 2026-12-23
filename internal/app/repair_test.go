@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -455,17 +456,32 @@ func TestRepairActivateOnlyFromJoining(t *testing.T) {
 		r.mu.Unlock()
 	}
 
-	// Held by another node by now: no flip.
+	// Held by another live node by now (taken over in the database, a copy
+	// of D's node row its node): no flip.
+	db, err := sql.Open("pgx", d.cfg.Database.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const other = "another-node"
+	exec(`INSERT INTO nodes(id, hostname, version, schema, started_at, heartbeat_at)
+SELECT $1, hostname, version, schema, started_at, heartbeat_at FROM nodes WHERE id = $2`, other, d.app.repl.node)
+	t.Cleanup(func() { db.ExecContext(context.Background(), `DELETE FROM nodes WHERE id = $1`, other) })
+	exec(`UPDATE replicas SET node_id = $1 WHERE id = $2`, other, d.app.repl.self)
 	eligible()
-	node := d.app.repl.node
-	d.app.repl.node = "another-node"
 	if err := r.maybeActivate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	d.app.repl.node = node
 	if st := replicaState(t, d); st != meta.ReplicaJoining {
-		t.Fatalf("D is %s after activation by another node id, want joining", st)
+		t.Fatalf("D is %s after activation while another node holds it, want joining", st)
 	}
+	exec(`UPDATE replicas SET node_id = $1 WHERE id = $2`, d.app.repl.node, d.app.repl.self)
 
 	// Decommissioned while the cached list still says joining.
 	if err := d.app.DB.SetReplicaState(ctx, d.app.repl.self, meta.ReplicaDecommissioned); err != nil {
@@ -593,8 +609,10 @@ func TestRepairSkipsUnreachablePeer(t *testing.T) {
 	}
 }
 
-// A queued copy of the wrong size is replaced without being removed first.
-func TestRepairBacklogReplacesWrongSize(t *testing.T) {
+// A queued copy a crash truncated here does not hash to its sha256: the
+// drain removes it (its size is the one it hashed) and fetches the blob
+// again from a peer.
+func TestRepairBacklogReplacesTruncated(t *testing.T) {
 	nodes := threeReplicas(t)
 	a, c := nodes[0], nodes[2]
 	const body = "the full content"
