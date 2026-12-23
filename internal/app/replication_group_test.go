@@ -176,3 +176,43 @@ func TestReplicationGroupRemoveNeedsReadyReplica(t *testing.T) {
 		t.Fatalf("members: %+v", cfg.Members)
 	}
 }
+
+// A replicated store converted to a group goes on replicating under its
+// member's name: an upload after the convert reaches every replica.
+func TestReplicationConvertToGroup(t *testing.T) {
+	nodes := threeReplicas(t)
+	following(t, nodes)
+	a := nodes[0]
+	replicaAPI(t, a, "POST", "/-/api/blobstores", `{"name":"old"}`, 201)
+	replicaAPI(t, a, "POST", "/-/api/repositories", `{"name":"raw-o","format":"raw","type":"hosted","blobStore":"old"}`, 201)
+	waitStores(t, nodes, "old")
+	if st, out := do(t, "PUT", a.url+"/repository/raw-o/before.txt", "root", "before the convert", false); st != http.StatusCreated {
+		t.Fatalf("upload before: %d %s", st, out)
+	}
+	replicaAPI(t, a, "POST", "/-/api/blobstores/old/convert-to-group", `{"newMemberName":"old-1"}`, 200)
+	waitStores(t, nodes, "old-1")
+	for _, n := range nodes {
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			if _, ok := n.app.Store.StoreByName("old").Group(); ok {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("node %s never made old a group", n.app.repl.self)
+			}
+		}
+	}
+	const body = "after the convert"
+	if st, out := do(t, "PUT", a.url+"/repository/raw-o/after.txt", "root", body, false); st != http.StatusCreated {
+		t.Fatalf("upload after: %d %s", st, out)
+	}
+	for _, n := range nodes {
+		if _, err := n.app.Store.StoreByName("old-1").LocalOnly().Stat(shaOf(body)); err != nil {
+			t.Fatalf("node %s has no copy in old-1: %v", n.app.repl.self, err)
+		}
+		for p, want := range map[string]string{"before.txt": "before the convert", "after.txt": body} {
+			if st, out := do(t, "GET", n.url+"/repository/raw-o/"+p, "root", "", false); st != http.StatusOK || out != want {
+				t.Fatalf("node %s GET %s: %d %q", n.app.repl.self, p, st, out)
+			}
+		}
+	}
+}

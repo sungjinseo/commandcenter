@@ -336,15 +336,31 @@ func (s *Store) StoreNames() []string {
 	return out
 }
 
-// AddStore adds (or replaces) a live blob store; it is concurrency-safe.
+// AddStore adds (or replaces) a live blob store; it is concurrency-safe. A
+// store it replaces is closed (a replicated one stops, then waits for, its
+// peer uploads) unless it is still live under another name.
 func (s *Store) AddStore(name string, bs *blob.Store) {
 	s.blobMu.Lock()
 	if s.Blobs == nil {
 		s.Blobs = map[string]*blob.Store{}
 	}
+	old := s.Blobs[name]
 	s.Blobs[name] = bs
 	delete(s.unopened, name)
+	if old != nil && old != bs {
+		for _, other := range s.Blobs {
+			if other == old {
+				old = nil
+				break
+			}
+		}
+	} else {
+		old = nil
+	}
 	s.blobMu.Unlock()
+	if old != nil {
+		old.Close()
+	}
 	if s.Sessions != nil {
 		bs.OnSessionSwept(s.sessionSwept)
 	}

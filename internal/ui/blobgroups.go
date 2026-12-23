@@ -258,17 +258,6 @@ func (u *UI) convertBlobStore(w http.ResponseWriter, r *http.Request) {
 		if store == nil {
 			return fmt.Errorf("blob store %q is not open", name)
 		}
-		cfg := blob.GroupConfig{Members: []blob.GroupMember{{Name: member}}, FillPolicy: blob.FillRoundRobin}
-		g, err := repo.OpenGroup(u.DataDir, meta.BlobStore{Name: name, Path: row.Path, Type: meta.BlobStoreGroup, Group: &cfg},
-			func(n string) *blob.Store {
-				if n == member {
-					return store
-				}
-				return nil
-			})
-		if err != nil {
-			return err
-		}
 		// The member keeps the store's root: its path as stored, but for the
 		// default store, whose root is the data directory whatever its row
 		// says, "." (relative to the data directory, so it follows a move).
@@ -276,11 +265,36 @@ func (u *UI) convertBlobStore(w http.ResponseWriter, r *http.Request) {
 		if name == repo.DefaultStore {
 			memberPath = "."
 		}
-		if err := u.DB.ConvertBlobStoreToGroup(ctx, name, member, memberPath, cfg); err != nil {
+		// A replicated store replicates under its name: the member opens
+		// afresh under its own, as the other nodes open it, and the old
+		// store closes once replaced.
+		ms := store
+		if store.Replicated() {
+			memberRow := row
+			memberRow.Name, memberRow.Path = member, memberPath
+			if ms, err = repo.OpenStoreWith(u.DataDir, memberRow, u.Store.Peers); err != nil {
+				return err
+			}
+		}
+		cfg := blob.GroupConfig{Members: []blob.GroupMember{{Name: member}}, FillPolicy: blob.FillRoundRobin}
+		g, err := repo.OpenGroup(u.DataDir, meta.BlobStore{Name: name, Path: row.Path, Type: meta.BlobStoreGroup, Group: &cfg},
+			func(n string) *blob.Store {
+				if n == member {
+					return ms
+				}
+				return nil
+			})
+		if err == nil {
+			err = u.DB.ConvertBlobStoreToGroup(ctx, name, member, memberPath, cfg)
+		}
+		if err != nil {
+			if ms != store {
+				ms.Close()
+			}
 			return err
 		}
-		u.Store.AddStore(member, store)
-		u.Store.AddStore(name, g)
+		u.Store.AddStore(member, ms)
+		u.Store.AddStore(name, g) // closes the replicated store replaced
 		return nil
 	})
 	if err != nil {
