@@ -10,7 +10,8 @@
 #   CHAOS_DURATION  how long load and faults run: 90s, 30m, 2h (default 2h)
 #   CHAOS_CONVERGE  the bound for converging afterwards (default 30m)
 #   CHAOS_SEED      seeds the faults and the load (default: the time)
-#   CHAOS_PAUSE     seconds between two operations of the load (default 5);
+#   CHAOS_WRITERS   concurrent writers of the load (default 3)
+#   CHAOS_PAUSE     seconds between two operations of a writer (default 15);
 #                   less writes more, and every node holds all of it
 #   CHAOS_PORT      the host port of the load balancer (default 18097)
 set -euo pipefail
@@ -30,7 +31,8 @@ seconds() {
 duration="$(seconds "${CHAOS_DURATION:-2h}")"
 converge="$(seconds "${CHAOS_CONVERGE:-30m}")"
 seed="${CHAOS_SEED:-$(date +%s)}"
-pause="${CHAOS_PAUSE:-5}"
+pause="${CHAOS_PAUSE:-15}"
+writers="${CHAOS_WRITERS:-3}"
 port="${CHAOS_PORT:-18097}"
 [[ "$seed" =~ ^[0-9]+$ ]] || { echo "chaos: FAIL CHAOS_SEED is not a number: $seed"; exit 1; }
 
@@ -50,20 +52,41 @@ dc() { docker compose -p "$proj" -f test/smoke/replication/compose.yaml "$@"; }
 # dk: the host's docker with a login store of the test's own.
 dk() { DOCKER_CONFIG="$root/$tmp/dockercfg" docker "$@"; }
 
-loadpid="" faultpid=""
-cleanup() {
+loadpids="" faultpid="" verdict=0
+# running: a loop of the load or of the faults is still there.
+running() {
   local p
-  for p in $loadpid $faultpid; do kill "$p" 2>/dev/null || true; done
+  for p in $loadpids $faultpid; do kill -0 "$p" 2>/dev/null && return; done
+  return 1
+}
+cleanup() {
+  local p i
+  # Let the loops end by themselves first: a killed loop leaves its running
+  # docker command behind, which could recreate what "down -v" removed.
+  if running; then
+    touch "$tmp/stop" 2>/dev/null || true
+    for i in $(seq 90); do running || break; sleep 1; done
+  fi
+  for p in $loadpids $faultpid; do kill "$p" 2>/dev/null || true; done
   wait 2>/dev/null || true
   docker rm -f "$curlbox" "$awsbox" >/dev/null 2>&1 || true
   dc down -v --remove-orphans >/dev/null 2>&1 || true
   { docker images --format '{{.Repository}}:{{.Tag}}' | awk -v r="$reg/" 'index($1, r) == 1' | xargs -r docker rmi; } >/dev/null 2>&1 || true
   rm -rf "$tmp" 2>/dev/null || true
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
-
-rm -rf "$work" && mkdir -p "$tmp/dockercfg" "$tmp/img" "$tmp/disk"
+# finish: every way out ends with a verdict and the logs.
+finish() {
+  local rc=$?
+  trap - EXIT
+  if [ "$rc" != 0 ] && [ "$verdict" = 0 ]; then
+    save_logs
+    echo "seed $seed; logs in $work/"
+    echo "chaos: FAIL stopped by an error or a signal (exit $rc)"
+  fi
+  cleanup
+  exit "$rc"
+}
+rm -rf "$work" && mkdir -p "$tmp/dockercfg" "$tmp/disk"
 chmod 777 "$tmp"
 : > "$work/written.log"
 : > "$work/docker-written.log"
@@ -71,6 +94,8 @@ chmod 777 "$tmp"
 : > "$work/unknown.log"
 : > "$work/load.log"
 : > "$work/faults.log"
+: > "$work/fault-windows.log"
+: > "$work/probe-written.log"
 
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 note() { echo "$(now) $*" | tee -a "$work/faults.log"; }
@@ -79,11 +104,14 @@ save_logs() {
   for s in cc1 cc2 cc3 lb postgres; do dc logs --no-color -t "$s" > "$work/$s.log" 2>&1 || true; done
 }
 fail() {
+  verdict=1
   save_logs
   echo "seed $seed; logs in $work/"
   echo "chaos: FAIL $*"
   exit 1
 }
+trap finish EXIT
+trap 'exit 130' INT TERM
 # incurl ARGS...: curl in the compose network (the nodes by name), $tmp as /work.
 incurl() { docker exec "$curlbox" curl -s --max-time 60 "$@"; }
 ready() { [ "$(incurl --max-time 5 -o /dev/null -w '%{http_code}' "http://$1:8081/-/api/status/ready")" = 200 ]; }
@@ -134,6 +162,10 @@ dc up -d --quiet-pull >/dev/null 2>&1 || { dc up -d || fail "docker compose up";
 docker run -d --name "$curlbox" --network "$net" -v "$root/$tmp:/work" --entrypoint sleep curlimages/curl:8.23.0 2000000 >/dev/null
 poll 60 incurl -f "http://lb:$port/service/rest/v1/status" || fail "the load balancer does not answer"
 for n in cc1 cc2 cc3; do poll 240 all_active "$n" || fail "no three active replicas on $n at the start"; done
+# A node's own replica list is up to 5s behind the one all_active read: it
+# refuses writes until it has seen the others turn active.
+writable() { [ "$(incurl -o /dev/null -w '%{http_code}' "http://$1:8081/service/rest/v1/status/writable")" = 200 ]; }
+for n in cc1 cc2 cc3; do poll 30 writable "$n" || fail "$n takes no writes at the start"; done
 read -r key_id key_secret <<<"$(incurl -f -u ci:smoke-pass -H 'X-Command-Center-UI: 1' -X POST "http://lb:$port/-/api/s3keys" |
   sed -n 's/.*"accessKeyId":"\([^"]*\)".*"secretAccessKey":"\([^"]*\)".*/\1 \2/p')"
 [ -n "${key_id:-}" ] || fail "no S3 access key"
@@ -141,6 +173,9 @@ docker run -d --name "$awsbox" --network "$net" -v "$root/$tmp:/work" -w /work \
   -e AWS_ACCESS_KEY_ID="$key_id" -e AWS_SECRET_ACCESS_KEY="$key_secret" -e AWS_DEFAULT_REGION=us-east-1 -e AWS_MAX_ATTEMPTS=2 \
   --entrypoint sleep amazon/aws-cli 2000000 >/dev/null
 # Parts of 5 MiB: the 15 MiB files of the load are uploaded in three.
+# The classic transfer client: the CRT one hides which error a
+# CompleteMultipartUpload answered, and a 503 must be told from a 500.
+docker exec "$awsbox" aws configure set default.s3.preferred_transfer_client classic
 docker exec "$awsbox" aws configure set default.s3.multipart_threshold 5MB
 docker exec "$awsbox" aws configure set default.s3.multipart_chunksize 5MB
 s3() { docker exec "$awsbox" timeout 120 aws --endpoint-url http://lb:9000 --cli-connect-timeout 5 --cli-read-timeout 60 "$@"; }
@@ -149,43 +184,52 @@ printf 'smoke-pass' | dk login "$reg" -u ci --password-stdin >/dev/null 2>&1 || 
 # ---- load ----
 
 stopping() { [ -e "$tmp/stop" ]; }
-# record OP KEY RESULT
-record() { echo "$(now) $1 $2 $3" >> "$work/load.log"; }
-# why OUTPUT: "503" for a refusal without a quorum, else the error on one line.
+# record OP KEY START RESULT: START and now (seconds since 1970) say which
+# faults the operation met.
+record() { echo "$(now) $1 $2 $3 $(date +%s) $4" >> "$work/load.log"; }
+# why STATUS OUTPUT: "503" for a refusal without a quorum, "timeout" for a
+# command the test cut off, else the error on one line.
 why() {
-  if grep -qE 'ServiceUnavailable|\(503\)|503 Service Unavailable' <<<"$1"; then
+  if grep -qE 'ServiceUnavailable|\(503\)|503 Service Unavailable' <<<"$2"; then
     echo 503
+  elif [ "$1" = 124 ]; then
+    echo timeout
   else
-    echo "error: $(tr '\r\n' '  ' <<<"$1" | tail -c 300)"
+    echo "error: $(tr '\r\n' '  ' <<<"$2" | tail -c 300)"
   fi
 }
-# put KEY SIZE OP COMMAND...: uploads SIZE random bytes as KEY with COMMAND
-# (which reads /work/obj) and writes KEY and its sha256 down once acknowledged.
+# put W KEY SIZE OP COMMAND...: writer W uploads SIZE random bytes as KEY with
+# COMMAND (which reads /work/obj-W) and writes KEY and its sha256 down once
+# acknowledged.
 put() {
-  local key="$1" size="$2" op="$3" out sum
-  shift 3
-  head -c "$size" /dev/urandom > "$tmp/obj"
-  sum="$(sha256sum "$tmp/obj" | cut -d' ' -f1)"
-  if out="$(s3 "$@" 2>&1)"; then
+  local w="$1" key="$2" size="$3" op="$4" out sum t rc=0
+  shift 4
+  head -c "$size" /dev/urandom > "$tmp/obj-$w"
+  sum="$(sha256sum "$tmp/obj-$w" | cut -d' ' -f1)"
+  t="$(date +%s)"
+  out="$(s3 "$@" 2>&1)" || rc=$?
+  if [ "$rc" = 0 ]; then
     echo "$key $sum" >> "$work/written.log"
     live+=("$key")
-    record "$op" "$key" ok
+    record "$op" "$key" "$t" ok
   else
-    record "$op" "$key" "$(why "$out")"
+    record "$op" "$key" "$t" "$(why "$rc" "$out")"
   fi
 }
 # remove: deletes one acknowledged key. A delete that was not acknowledged may
 # or may not have happened: the key is checked neither way (unknown.log).
 remove() {
-  local i="$1" key out
+  local i="$1" key out t rc=0
   key="${live[$i]}"
   live=("${live[@]:0:$i}" "${live[@]:$((i + 1))}")
-  if out="$(s3 s3api delete-object --bucket chaos --key "$key" 2>&1)"; then
+  t="$(date +%s)"
+  out="$(s3 s3api delete-object --bucket chaos --key "$key" 2>&1)" || rc=$?
+  if [ "$rc" = 0 ]; then
     echo "$key" >> "$work/deleted.log"
-    record delete "$key" ok
+    record delete "$key" "$t" ok
   else
     echo "$key" >> "$work/unknown.log"
-    record delete "$key" "$(why "$out")"
+    record delete "$key" "$t" "$(why "$rc" "$out")"
   fi
 }
 # digests REF: the blobs of the manifest REF (a digest) of chaos/app and of
@@ -202,37 +246,45 @@ digests() {
     grep -oE 'sha256:[0-9a-f]{64}' <<<"$body" | cut -d: -f2
   fi
 }
-# push TAG: builds a small image with new content and pushes it as TAG.
+# push W TAG: builds a small image with new content and pushes it as TAG. A
+# push the server acknowledged whose manifests cannot be read back is
+# "unreadable", which fails the run.
 push() {
-  local ref="$reg/docker-hosted/chaos/app:$1" out d tok blobs x
-  head -c 65536 /dev/urandom > "$tmp/img/a.bin"
-  printf 'FROM scratch\nCOPY a.bin /a.bin\n' > "$tmp/img/Dockerfile"
-  docker build -q -t "$ref" "$tmp/img" >/dev/null 2>&1 || { record docker "$1" "error: docker build"; return 0; }
-  if out="$(DOCKER_CONFIG="$root/$tmp/dockercfg" timeout 180 docker push "$ref" 2>&1)"; then
+  local dir="$tmp/img-$1" tag="$2" ref="$reg/docker-hosted/chaos/app:$2" out d tok blobs="" x t rc=0
+  mkdir -p "$dir"
+  head -c 65536 /dev/urandom > "$dir/a.bin"
+  printf 'FROM scratch\nCOPY a.bin /a.bin\n' > "$dir/Dockerfile"
+  t="$(date +%s)"
+  docker build -q -t "$ref" "$dir" >/dev/null 2>&1 || { record docker "$tag" "$t" "error: docker build"; return 0; }
+  out="$(DOCKER_CONFIG="$root/$tmp/dockercfg" timeout 180 docker push "$ref" 2>&1)" || rc=$?
+  if [ "$rc" = 0 ]; then
     d="$(sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p' <<<"$out" | tail -1)"
     # The manifest names the blobs the push left on the server.
     for _ in $(seq 30); do
       tok="$(incurl -f -u ci:smoke-pass "http://lb:$port/v2/token?service=$reg&scope=repository:docker-hosted/chaos/app:pull" | sed 's/.*"token":"\([^"]*\)".*/\1/')" || true
-      if [ -n "$d" ] && blobs="$(digests "$d")"; then
-        for x in $blobs; do echo "docker:$1@$d $x" >> "$work/docker-written.log"; done
-        record docker "$1" ok
-        break
-      fi
+      [ -n "$d" ] && blobs="$(digests "$d")" && break
       blobs=""
       sleep 2
     done
-    [ -n "${blobs:-}" ] || record docker "$1" "error: pushed, but its manifest $d could not be read"
+    if [ -n "$blobs" ]; then
+      for x in $blobs; do echo "docker:$tag@$d $x" >> "$work/docker-written.log"; done
+      record docker "$tag" "$t" ok
+    else
+      [ -z "$d" ] || echo "docker:$tag@$d ${d#sha256:}" >> "$work/docker-written.log"
+      record docker "$tag" "$t" "unreadable: pushed, but its manifest ${d:-(no digest)} could not be read"
+    fi
   else
-    record docker "$1" "$(why "$out")"
+    record docker "$tag" "$t" "$(why "$rc" "$out")"
   fi
   docker rmi "$ref" >/dev/null 2>&1 || true
 }
-# load: one operation after another until $tmp/stop. Of 100: 60 PutObject
-# (1 KiB to 8 MiB, each power of two as likely as the next), 15 DeleteObject,
-# 15 multipart uploads (15 MiB, three parts), 10 docker pushes.
+# load W: writer W's operations one after another until $tmp/stop. Of 100: 60
+# PutObject (1 KiB to 8 MiB, each power of two as likely as the next), 15
+# DeleteObject (of its own keys), 15 multipart uploads (15 MiB, three parts),
+# 10 docker pushes.
 load() {
-  local n=0 r base size live=()
-  RANDOM=$((seed + 1))
+  local w="$1" n=0 r base size live=()
+  RANDOM=$((seed + w))
   while ! stopping; do
     n=$((n + 1))
     r=$((RANDOM % 100))
@@ -240,13 +292,13 @@ load() {
     if [ "$r" -lt 60 ]; then
       base=$((1 << (10 + RANDOM % 13)))
       size=$((base + (RANDOM * 32768 + RANDOM) % base))
-      put "put/$n" "$size" put s3api put-object --bucket chaos --key "put/$n" --body /work/obj
+      put "$w" "put/$w-$n" "$size" put s3api put-object --bucket chaos --key "put/$w-$n" --body "/work/obj-$w"
     elif [ "$r" -lt 75 ]; then
       remove $((RANDOM % ${#live[@]}))
     elif [ "$r" -lt 90 ]; then
-      put "mp/$n" $((15 << 20)) multipart s3 cp --no-progress /work/obj "s3://chaos/mp/$n"
+      put "$w" "mp/$w-$n" $((15 << 20)) multipart s3 cp --no-progress "/work/obj-$w" "s3://chaos/mp/$w-$n"
     else
-      push "t$((RANDOM % 5))"
+      push "$w" "w${w}t$((RANDOM % 5))"
     fi
     sleep "$pause"
   done
@@ -271,6 +323,8 @@ back() {
   poll 300 ready "$1" || broken "$1 is not ready 300s after $2"
   note "$1 ready again"
 }
+# window start KIND | window end: when a fault was on (fault-windows.log).
+window() { echo "$1 $(date +%s) ${2:-}" >> "$work/fault-windows.log"; }
 # wipe NODE: the disk replacement of the smoke test's check 6: the node
 # stopped, its replica decommissioned, its volume removed, started again on an
 # empty one. Done once all replicas are active again: only then may the next
@@ -280,6 +334,7 @@ wipe() {
   for n in cc1 cc2 cc3; do poll 600 all_active "$n" || broken "not all replicas active on $n before wiping $node"; done
   old="$(replica_id "$node")" || broken "no replica id on $node"
   note "fault $k: wiping the disk of $node (replica $old)"
+  window start wipe
   dc logs --no-color -t "$node" > "$work/$node-before-wipe-$k.log" 2>&1 || true
   dc stop "$node" >/dev/null 2>&1 || broken "stop $node"
   code="$(incurl -o /dev/null -w '%{http_code}' -u admin:smoke-pass -H 'X-Command-Center-UI: 1' -X POST "http://lb:$port/-/api/replicas/$old/decommission")" || true
@@ -292,6 +347,7 @@ wipe() {
   [ "$new" != "$old" ] || broken "$node kept its replica id $old"
   poll 600 all_active "$node" || broken "replica $new of $node not active 600s after the wipe"
   note "$node: replica $new active"
+  window end
 }
 # faults: one fault at a time until $tmp/stop. Every draw is made here, in the
 # same order whatever happens, so the seed fixes the sequence: the gap
@@ -313,58 +369,100 @@ faults() {
       wipe "$node" "$k"
     elif [ "$r" -lt 55 ]; then
       note "fault $k: kill $node for ${down}s"
+      window start kill
       docker kill "$proj-$node-1" >/dev/null || broken "docker kill $node"
       nap "$down"
       docker start "$proj-$node-1" >/dev/null || broken "docker start $node"
       back "$node" "it was killed"
+      window end
     else
       note "fault $k: $node off the network for ${down}s"
+      window start network
       docker network disconnect "$net" "$proj-$node-1" || broken "disconnect $node"
       nap "$down"
       docker network connect --alias "$node" "$net" "$proj-$node-1" || broken "connect $node"
       back "$node" "its network came back"
+      window end
     fi
   done
   note "faults stopped after $k draws"
 }
 
-note "load and faults for ${duration}s (seed $seed)"
-load &
-loadpid=$!
+note "load and faults for ${duration}s (seed $seed, $writers writers)"
+for ((w = 1; w <= writers; w++)); do
+  load "$w" &
+  loadpids="$loadpids $!"
+done
 faults &
 faultpid=$!
 end=$((SECONDS + duration))
 while [ "$SECONDS" -lt "$end" ]; do
   [ ! -e "$tmp/failed" ] || fail "$(cat "$tmp/failed")"
-  kill -0 "$loadpid" 2>/dev/null || fail "the load loop died"
+  for p in $loadpids; do kill -0 "$p" 2>/dev/null || fail "a load loop died"; done
   kill -0 "$faultpid" 2>/dev/null || fail "the fault loop died"
   sleep 5
 done
 touch "$tmp/stop"
 wait "$faultpid" || fail "$(cat "$tmp/failed" 2>/dev/null || echo "the fault loop died")"
 faultpid=""
-wait "$loadpid" || fail "the load loop died"
-loadpid=""
+for p in $loadpids; do wait "$p" || fail "a load loop died"; done
+loadpids=""
+
+# ---- what the load and the faults saw ----
+
+reasons=()
+# count OP RESULT: how many operations of the load ended that way.
+count() { awk -v o="$1" -v r="$2" '$2 == o && index($6, r) == 1' "$work/load.log" | wc -l | tr -d ' '; }
+for op in put delete multipart docker; do
+  echo "load $op: $(count "$op" ok) ok, $(count "$op" 503) without a quorum, $(($(count "$op" error:) + $(count "$op" timeout))) errors, $(count "$op" unreadable:) unreadable"
+done
+kinds="" faults_seen=0
+for kind in kill network wipe; do
+  c="$(grep -c "^start [0-9]* $kind$" "$work/fault-windows.log" || true)"
+  faults_seen=$((faults_seen + c))
+  kinds="$kinds $c $kind"
+done
+echo "faults:$kinds"
+[ "$faults_seen" -gt 0 ] || reasons+=("no fault happened in ${duration}s")
+for op in put delete multipart docker; do
+  [ "$(count "$op" ok)" -gt 0 ] || reasons+=("no $op succeeded")
+done
+# A failed operation is excused only while it met a fault (from its start to
+# 10s after the node was back): a 503, or a broken connection to the load
+# balancer or a lost upload session. Never a 500, another 4xx or an
+# acknowledged push that cannot be read back.
+: > "$work/bad.log"
+: > "$work/excused.log"
+awk -v bad="$work/bad.log" -v excused="$work/excused.log" '
+  FILENAME == ARGV[1] { if ($1 == "start") { n++; from[n] = $2; to[n] = 1e12 } else to[n] = $2 + 10; next }
+  $6 == "ok" { next }
+  {
+    met = 0
+    for (i = 1; i <= n; i++) if ($4 <= to[i] && $5 >= from[i]) met = 1
+    r = tolower($0)
+    lost = $6 == "503" || $6 == "timeout" || ($6 == "error:" && r ~ /\(502\)|\(504\)|bad gateway|gateway time-?out|could not connect to the endpoint|connection was closed|read timeout|connect timeout|connection reset|broken pipe|unexpected eof|: eof|nosuchupload|blob upload unknown/)
+    print > (met && lost ? excused : bad)
+  }' "$work/fault-windows.log" "$work/load.log"
+echo "failed operations: $(wc -l < "$work/excused.log" | tr -d ' ') excused during a fault, $(wc -l < "$work/bad.log" | tr -d ' ') not"
+if [ -s "$work/bad.log" ]; then
+  echo "== first failed operations that no fault excuses (all in $work/bad.log)"
+  head -5 "$work/bad.log" | cut -c1-400
+  reasons+=("$(wc -l < "$work/bad.log" | tr -d ' ') failed operations no fault excuses")
+fi
 
 # ---- convergence ----
 
-# count OP RESULT: how many operations of the load ended that way.
-count() { awk -v o="$1" -v r="$2" '$2 == o && index($4, r) == 1' "$work/load.log" | wc -l | tr -d ' '; }
-for op in put delete multipart docker; do
-  echo "load $op: $(count "$op" ok) ok, $(count "$op" 503) without a quorum, $(count "$op" error:) failed"
-done
-for op in put delete multipart docker; do
-  [ "$(count "$op" ok)" -gt 0 ] || fail "no $op succeeded: the run proves nothing about it"
-done
-
-# What must be there: "<key> <sha256>" of every acknowledged upload not deleted
-# since, and the raw keys that must answer 200 (live) and 404 (deleted).
-awk 'FILENAME == ARGV[1] { gone[$1]; next } !($1 in gone)' <(cat "$work/deleted.log" "$work/unknown.log") "$work/written.log" > "$work/live.log"
-cat "$work/live.log" "$work/docker-written.log" > "$work/expected.log"
+# expect: what must be there: "<key> <sha256>" of every acknowledged upload not
+# deleted since (and the probes' blobs), and the raw keys that must answer 200
+# (live) and 404 (deleted).
+expect() {
+  awk 'FILENAME == ARGV[1] { gone[$1]; next } !($1 in gone)' <(cat "$work/deleted.log" "$work/unknown.log") "$work/written.log" > "$work/live.log"
+  cat "$work/live.log" "$work/docker-written.log" "$work/probe-written.log" > "$work/expected.log"
+  awk '{ print $1, 200 }' "$work/live.log" > "$tmp/head.keys"
+  awk '{ print $1, 404 }' "$work/deleted.log" >> "$tmp/head.keys"
+}
+expect
 echo "checking $(wc -l < "$work/live.log") live objects, $(wc -l < "$work/docker-written.log") docker blobs, $(wc -l < "$work/deleted.log") deleted keys"
-: > "$tmp/head.keys"
-awk '{ print $1, 200 }' "$work/live.log" >> "$tmp/head.keys"
-awk '{ print $1, 404 }' "$work/deleted.log" >> "$tmp/head.keys"
 
 # check: one look at the cluster; what is wrong goes to $work/problems.log.
 check() {
@@ -398,19 +496,73 @@ check() {
   [ ! -s "$work/problems.log" ]
 }
 
+# converge SECONDS: check until it passes or SECONDS went by.
+converge_within() {
+  local t0=$SECONDS
+  until check; do
+    if [ $((SECONDS - t0)) -ge "$1" ]; then
+      echo "== still wrong after ${1}s ($(wc -l < "$work/problems.log") lines, all in $work/problems.log)"
+      head -40 "$work/problems.log"
+      echo "== backlog per replica"
+      replicas cc1 || true
+      reasons+=("not converged: $(grep -c ': missing ' "$work/problems.log" || true) missing and $(grep -c ': corrupt ' "$work/problems.log" || true) corrupt copies, $(grep -c ': HEAD ' "$work/problems.log" || true) wrong HEAD answers")
+      return 1
+    fi
+    sleep 10
+  done
+}
+# s3at NODE ARGS...: aws cli against NODE's own S3 port.
+s3at() {
+  local n="$1"
+  shift
+  docker exec "$awsbox" timeout 120 aws --endpoint-url "http://$n:9000" --cli-connect-timeout 5 --cli-read-timeout 60 "$@" > "$work/probe.out" 2>&1
+}
+# probe: the healthy cluster must take writes again. On every node: a
+# PutObject and a multipart upload, each read back from the next node, and
+# deleted; then a docker push through the load balancer.
+probe() {
+  local n next kind key size sum got
+  for n in cc1 cc2 cc3; do
+    case "$n" in cc1) next=cc2 ;; cc2) next=cc3 ;; *) next=cc1 ;; esac
+    for kind in put multipart; do
+      key="probe/$kind-$n" size=1048576
+      [ "$kind" = put ] || size=$((15 << 20))
+      head -c "$size" /dev/urandom > "$tmp/probe"
+      sum="$(sha256sum "$tmp/probe" | cut -d' ' -f1)"
+      if [ "$kind" = put ]; then
+        s3at "$n" s3api put-object --bucket chaos --key "$key" --body /work/probe
+      else
+        s3at "$n" s3 cp --no-progress /work/probe "s3://chaos/$key"
+      fi || { echo "probe: $kind on $n failed: $(tail -c 300 "$work/probe.out")"; return 1; }
+      echo "$key $sum" >> "$work/probe-written.log"
+      s3at "$next" s3api get-object --bucket chaos --key "$key" /work/probe.got ||
+        { echo "probe: GET $key from $next failed: $(tail -c 300 "$work/probe.out")"; return 1; }
+      got="$(docker exec "$awsbox" sha256sum /work/probe.got | cut -d' ' -f1)"
+      [ "$got" = "$sum" ] || { echo "probe: GET $key from $next gave other content"; return 1; }
+      s3at "$n" s3api delete-object --bucket chaos --key "$key" ||
+        { echo "probe: DELETE $key on $n failed: $(tail -c 300 "$work/probe.out")"; return 1; }
+      echo "$key" >> "$work/deleted.log"
+    done
+  done
+  push 0 probe
+  tail -1 "$work/load.log" | grep -q ' docker probe [0-9]* [0-9]* ok$' || { echo "probe: docker push failed: $(tail -1 "$work/load.log")"; return 1; }
+}
+
 echo "faults lifted; converging (bound ${converge}s)"
 t0=$SECONDS
-until check; do
-  if [ $((SECONDS - t0)) -ge "$converge" ]; then
-    echo "== still wrong after ${converge}s ($(wc -l < "$work/problems.log") lines, all in $work/problems.log)"
-    head -40 "$work/problems.log"
-    echo "== backlog per replica"
-    replicas cc1 || true
-    fail "not converged: $(grep -c ': missing ' "$work/problems.log" || true) missing and $(grep -c ': corrupt ' "$work/problems.log" || true) corrupt copies, $(grep -c ': HEAD ' "$work/problems.log" || true) wrong HEAD answers"
+if converge_within "$converge"; then
+  echo "converged in $((SECONDS - t0))s"
+  if probe; then
+    expect # the probes' blobs on every disk, their keys gone
+    converge_within 60 && echo "probes: ok"
+  else
+    reasons+=("the healthy cluster does not take writes")
   fi
-  sleep 10
-done
+fi
+if [ "${#reasons[@]}" -gt 0 ]; then
+  fail "$(printf '%s; ' "${reasons[@]}" | sed 's/; $//')"
+fi
+verdict=1
 save_logs
-echo "converged in $((SECONDS - t0))s"
 echo "seed $seed; logs in $work/"
 echo "chaos: ok"
