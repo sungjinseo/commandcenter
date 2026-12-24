@@ -89,7 +89,10 @@ func (u *UI) checkGroupMembers(ctx context.Context, snap *repo.Snapshot, group s
 			if bs == nil {
 				continue
 			}
-			full, err := holdsBlobs(bs)
+			full, err := u.holdsBlobs(ctx, group, bs, cfg)
+			if errors.Is(err, tasks.ErrReplicaNotReady) {
+				return repo.Errorf(http.StatusConflict, "member %q: %v", m.Name, err)
+			}
 			if err != nil {
 				return fmt.Errorf("member %q: %w", m.Name, err)
 			}
@@ -107,9 +110,43 @@ func (u *UI) checkGroupMembers(ctx context.Context, snap *repo.Snapshot, group s
 
 var errHasBlob = errors.New("holds a blob")
 
-// holdsBlobs reports whether bs holds at least one blob.
-func holdsBlobs(bs *blob.Store) (bool, error) {
+// holdsBlobs reports whether bs, a member the group's new configuration
+// cfg drops, holds at least one blob. This node's copy of a replicated
+// member may lack blobs the peers' copies have: then, on a node whose
+// replica is ready (tasks.BlobReplica), it also holds each blob the
+// group's repositories reference that no member of cfg has here and bs
+// has on some replica.
+func (u *UI) holdsBlobs(ctx context.Context, group string, bs *blob.Store, cfg blob.GroupConfig) (bool, error) {
+	replicated := bs.Replicated() && u.BlobReplica != nil
+	if replicated {
+		if err := u.BlobReplica.ReplicaReady(ctx); err != nil {
+			return false, err
+		}
+	}
 	err := bs.Walk(func(string, time.Time) error { return errHasBlob })
+	if !replicated || err != nil {
+		if errors.Is(err, errHasBlob) {
+			return true, nil
+		}
+		return false, err
+	}
+	err = u.BlobReplica.GroupBlobs(ctx, group, func(sha string, _ int64) error {
+		for _, m := range cfg.Members {
+			if o := u.Store.StoreByName(m.Name); o != nil {
+				if _, err := o.LocalOnly().Stat(sha); err == nil {
+					return nil
+				}
+			}
+		}
+		_, err := bs.Stat(sha)
+		switch {
+		case err == nil:
+			return errHasBlob
+		case errors.Is(err, blob.ErrNotFound):
+			return nil
+		}
+		return err
+	})
 	if errors.Is(err, errHasBlob) {
 		return true, nil
 	}
@@ -221,17 +258,6 @@ func (u *UI) convertBlobStore(w http.ResponseWriter, r *http.Request) {
 		if store == nil {
 			return fmt.Errorf("blob store %q is not open", name)
 		}
-		cfg := blob.GroupConfig{Members: []blob.GroupMember{{Name: member}}, FillPolicy: blob.FillRoundRobin}
-		g, err := repo.OpenGroup(u.DataDir, meta.BlobStore{Name: name, Path: row.Path, Type: meta.BlobStoreGroup, Group: &cfg},
-			func(n string) *blob.Store {
-				if n == member {
-					return store
-				}
-				return nil
-			})
-		if err != nil {
-			return err
-		}
 		// The member keeps the store's root: its path as stored, but for the
 		// default store, whose root is the data directory whatever its row
 		// says, "." (relative to the data directory, so it follows a move).
@@ -239,11 +265,36 @@ func (u *UI) convertBlobStore(w http.ResponseWriter, r *http.Request) {
 		if name == repo.DefaultStore {
 			memberPath = "."
 		}
-		if err := u.DB.ConvertBlobStoreToGroup(ctx, name, member, memberPath, cfg); err != nil {
+		// A replicated store replicates under its name: the member opens
+		// afresh under its own, as the other nodes open it, and the old
+		// store closes once replaced.
+		ms := store
+		if store.Replicated() {
+			memberRow := row
+			memberRow.Name, memberRow.Path = member, memberPath
+			if ms, err = repo.OpenStoreWith(u.DataDir, memberRow, u.Store.Peers); err != nil {
+				return err
+			}
+		}
+		cfg := blob.GroupConfig{Members: []blob.GroupMember{{Name: member}}, FillPolicy: blob.FillRoundRobin}
+		g, err := repo.OpenGroup(u.DataDir, meta.BlobStore{Name: name, Path: row.Path, Type: meta.BlobStoreGroup, Group: &cfg},
+			func(n string) *blob.Store {
+				if n == member {
+					return ms
+				}
+				return nil
+			})
+		if err == nil {
+			err = u.DB.ConvertBlobStoreToGroup(ctx, name, member, memberPath, cfg)
+		}
+		if err != nil {
+			if ms != store {
+				ms.Close()
+			}
 			return err
 		}
-		u.Store.AddStore(member, store)
-		u.Store.AddStore(name, g)
+		u.Store.AddStore(member, ms)
+		u.Store.AddStore(name, g) // closes the replicated store replaced
 		return nil
 	})
 	if err != nil {

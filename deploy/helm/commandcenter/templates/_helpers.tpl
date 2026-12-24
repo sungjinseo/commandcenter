@@ -50,7 +50,28 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 
 {{/* "true" when replicaCount asks for more than one pod: a Deployment on one shared claim. */}}
 {{- define "commandcenter.ha" -}}
-{{- if gt (int .Values.replicaCount) 1 }}true{{ end }}
+{{- if and (gt (int .Values.replicaCount) 1) (not .Values.replication.enabled) }}true{{ end }}
+{{- end }}
+
+{{/* "true" with blob replication: a StatefulSet whose pods each have a volume of their own. */}}
+{{- define "commandcenter.replication" -}}
+{{- if .Values.replication.enabled }}true{{ end }}
+{{- end }}
+
+{{/* The pods of replication: replicaCount, where 1 (the default) means 3. */}}
+{{- define "commandcenter.replicas" -}}
+{{- $n := int .Values.replicaCount }}
+{{- if eq $n 1 }}3{{ else if lt $n 3 }}{{ fail "replication needs replicaCount >= 3: a write needs 2 replicas, and 3 keep it going while one is down" }}{{ else }}{{ $n }}{{ end }}
+{{- end }}
+
+{{/* The headless Service that gives the replication pods their stable names. */}}
+{{- define "commandcenter.peerService" -}}
+{{- include "commandcenter.fullname" . }}-replicas
+{{- end }}
+
+{{/* Where replication's TLS Secret is mounted. */}}
+{{- define "commandcenter.clusterTLSDir" -}}
+/etc/commandcenter-cluster-tls
 {{- end }}
 
 {{/* The claim the pod mounts at /data: existingClaim, or with more than one pod the shared one. */}}
@@ -63,7 +84,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- define "commandcenter.affinity" -}}
 {{- if .Values.affinity }}
 {{- toYaml .Values.affinity }}
-{{- else if include "commandcenter.ha" . -}}
+{{- else if or (include "commandcenter.ha" .) (include "commandcenter.replication" .) -}}
 podAntiAffinity:
   preferredDuringSchedulingIgnoredDuringExecution:
     - weight: 100
@@ -127,6 +148,21 @@ app.kubernetes.io/part-of: {{ include "commandcenter.name" . }}
 {{- if and (include "commandcenter.ha" .) (not (has "ReadWriteMany" .Values.persistence.accessModes)) (not .Values.persistence.existingClaim) }}
 {{- fail "replicaCount above 1 needs one volume every pod mounts: set persistence.accessModes to [ReadWriteMany] (NFS, CephFS, EFS, ...) or persistence.existingClaim to such a claim" }}
 {{- end }}
+{{- if include "commandcenter.replication" . }}
+{{- $_ := include "commandcenter.replicas" . }}
+{{- if or .Values.persistence.existingClaim (has "ReadWriteMany" .Values.persistence.accessModes) }}
+{{- fail "replication.enabled gives every pod a volume of its own (ReadWriteOnce): unset persistence.existingClaim and keep ReadWriteMany out of persistence.accessModes. One volume shared by several pods is replicaCount above 1 without replication" }}
+{{- end }}
+{{- $key := or .Values.secretKey.existingSecret (hasKey (.Values.config.extra | default dict) "secretKeyFile") }}
+{{- range .Values.extraEnv }}{{ if eq (.name | default "") "COMMANDCENTER_SECRET_KEY" }}{{ $key = true }}{{ end }}{{ end }}
+{{- if not $key }}
+{{- fail "replication needs the secret key, the same in every pod: set secretKey.existingSecret (or config.extra.secretKeyFile, or COMMANDCENTER_SECRET_KEY in extraEnv)" }}
+{{- end }}
+{{- $port := int .Values.replication.port }}
+{{- if or (eq $port 8081) (and .Values.s3.enabled (eq $port (int .Values.s3.port))) }}
+{{- fail "replication.port must differ from the HTTP port 8081 and from s3.port" }}
+{{- end }}
+{{- end }}
 {{- /* The pods' controller-revision-hash label is the StatefulSet's name plus 11 characters. */}}
 {{- if gt (len (include "commandcenter.fullname" .)) 52 }}
 {{- fail "the name is longer than 52 characters, too long for a StatefulSet: set fullnameOverride, or use a shorter release name" }}
@@ -149,6 +185,14 @@ first and the chart's keys go on top: listen and dataDir must match the pod's po
 {{- end }}
 {{- with .Values.config.repositories }}{{ $_ := set $c "repositories" . }}{{ end -}}
 {{- if .Values.s3.enabled }}{{ $_ := set $c "s3" (dict "listen" (printf ":%v" .Values.s3.port) "region" .Values.s3.region) }}{{ end -}}
+{{- if .Values.replication.enabled }}
+{{- $cl := dict "replication" true "listen" (printf ":%v" .Values.replication.port) }}
+{{- if .Values.replication.tls.secretName }}
+{{- $dir := include "commandcenter.clusterTLSDir" . }}
+{{- $_ := set $cl "tls" (dict "certFile" (printf "%s/tls.crt" $dir) "keyFile" (printf "%s/tls.key" $dir) "caFile" (printf "%s/ca.crt" $dir)) }}
+{{- end }}
+{{- $_ := set $c "cluster" $cl }}
+{{- end -}}
 {{- toYaml $c }}
 {{- end }}
 

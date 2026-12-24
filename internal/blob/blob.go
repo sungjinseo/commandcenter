@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -40,6 +41,12 @@ type Sums struct {
 type Store struct {
 	root string
 	be   backend
+	// replica: s is the local copy of a replicated store (LocalOnly), whose
+	// RemoveIfOlder keeps a copy refreshed at or after the cutoff.
+	replica bool
+	// swept, when set (OnSessionSwept), is told about each upload session
+	// SweepTmp removes.
+	swept atomic.Pointer[func(name string)]
 }
 
 // backend holds committed blobs. put stores the closed, synced temp file tmp
@@ -63,6 +70,17 @@ type metaBackend interface {
 	listMeta(prefix string, fn func(key string) error) error // keys starting with prefix, lexical order
 	removeMeta(key string) error                             // a missing key is not an error
 }
+
+// ErrInvalidID matches the error for a malformed blob id or meta key.
+var ErrInvalidID = errors.New("invalid blob id or meta key")
+
+// invalidError is a malformed id or key, with its own message.
+type invalidError string
+
+func (e invalidError) Error() string        { return string(e) }
+func (e invalidError) Is(target error) bool { return target == ErrInvalidID }
+
+func invalidf(format string, args ...any) error { return invalidError(fmt.Sprintf(format, args...)) }
 
 // ErrNoMeta refuses a meta object on a store whose backend keeps none.
 var ErrNoMeta = errors.New("this blob store keeps no meta objects")
@@ -108,7 +126,7 @@ func (s *Store) metaBackend() (metaBackend, error) {
 // named object beside the blobs that Walk, Usage and GC never see.
 func (s *Store) PutMeta(key string, data []byte) error {
 	if !validMetaKey(key) {
-		return fmt.Errorf("invalid meta object key %q", key)
+		return invalidf("invalid meta object key %q", key)
 	}
 	mb, err := s.metaBackend()
 	if err != nil {
@@ -120,7 +138,7 @@ func (s *Store) PutMeta(key string, data []byte) error {
 // GetMeta reads the meta object key; ErrNotFound when there is none.
 func (s *Store) GetMeta(key string) ([]byte, error) {
 	if !validMetaKey(key) {
-		return nil, fmt.Errorf("invalid meta object key %q", key)
+		return nil, invalidf("invalid meta object key %q", key)
 	}
 	mb, err := s.metaBackend()
 	if err != nil {
@@ -133,7 +151,7 @@ func (s *Store) GetMeta(key string) ([]byte, error) {
 // prefix, in lexical order, until fn returns an error.
 func (s *Store) ListMeta(prefix string, fn func(key string) error) error {
 	if !validMetaPrefix(prefix) {
-		return fmt.Errorf("invalid meta object prefix %q", prefix)
+		return invalidf("invalid meta object prefix %q", prefix)
 	}
 	mb, err := s.metaBackend()
 	if err != nil {
@@ -145,7 +163,7 @@ func (s *Store) ListMeta(prefix string, fn func(key string) error) error {
 // RemoveMeta deletes the meta object key; a missing one is not an error.
 func (s *Store) RemoveMeta(key string) error {
 	if !validMetaKey(key) {
-		return fmt.Errorf("invalid meta object key %q", key)
+		return invalidf("invalid meta object key %q", key)
 	}
 	mb, err := s.metaBackend()
 	if err != nil {
@@ -245,11 +263,30 @@ func (s *Store) SweepTmpOlderThan(age time.Duration) (int, error) {
 		}
 		if err := os.Remove(filepath.Join(dir, e.Name())); err == nil {
 			n++
+			if name, ok := sessionName(e.Name()); ok {
+				if fn := s.swept.Load(); fn != nil {
+					(*fn)(name)
+				}
+			}
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, err)
 		}
 	}
 	return n, errors.Join(errs...)
+}
+
+// OnSessionSwept has SweepTmp call fn with the name of each upload session
+// whose sidecar (SessionPath(name + ".json")) it removed. A sweep that ran
+// before (the one at open) told no one.
+func (s *Store) OnSessionSwept(fn func(name string)) { s.swept.Store(&fn) }
+
+// sessionName is the session a tmp file is the sidecar of.
+func sessionName(file string) (string, bool) {
+	name, ok := strings.CutPrefix(file, sessionPrefix)
+	if !ok {
+		return "", false
+	}
+	return strings.CutSuffix(name, ".json")
 }
 
 // SessionPath is the file an upload session id (hex, the caller's to
@@ -333,12 +370,35 @@ func hashTo(w io.Writer, r io.Reader) (Sums, error) {
 }
 
 // put moves the closed, synced file tmp with digests sums to its blob path.
+// It holds the blob's lock stripe (shaLock) for the size check and the
+// rename only: a tmp on another filesystem is copied into d's own tmp
+// outside it, so that a long copy holds up no other blob of the stripe.
 func (d dir) put(tmp string, sums Sums) error {
 	defer os.Remove(tmp)
 	dst := d.path(sums.SHA256)
+	mu := shaLock(sums.SHA256)
+	mu.Lock()
+	err := commitTo(tmp, dst, sums.Size, rename)
+	mu.Unlock()
+	if !errors.Is(err, syscall.EXDEV) { // a group's temp file, on another filesystem than this member
+		return err
+	}
+	local, err := d.copyIn(tmp)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(local) // a no-op after the rename
+	mu.Lock()
+	defer mu.Unlock()
+	return commitTo(local, dst, sums.Size, os.Rename)
+}
+
+// commitTo moves tmp to dst with mv, unless dst holds size bytes already:
+// then it only refreshes dst's mtime. The caller holds dst's lock stripe.
+func commitTo(tmp, dst string, size int64, mv func(from, to string) error) error {
 	// A size mismatch means the stored blob is corrupt (e.g. truncated by a
 	// crash); do not dedup against it, replace it with the fresh copy.
-	if info, err := os.Stat(dst); err == nil && info.Size() == sums.Size {
+	if info, err := os.Stat(dst); err == nil && info.Size() == size {
 		// Refresh mtime so GC's age guard protects a re-upload that is not yet
 		// recorded as an asset.
 		now := time.Now()
@@ -347,47 +407,49 @@ func (d dir) put(tmp string, sums Sums) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	err := rename(tmp, dst)
-	if errors.Is(err, syscall.EXDEV) { // a group's temp file, on another filesystem than this member
-		return d.copyIn(tmp, dst)
-	}
-	return err
+	return mv(tmp, dst)
 }
 
 // rename is os.Rename; a test makes it fail across filesystems.
 var rename = os.Rename
 
-// copyIn copies src to dst through a temp file in d's own tmp directory, for
-// a src that cannot be renamed into d because it is on another filesystem.
-func (d dir) copyIn(src, dst string) error {
+// afterCopyIn, when set, runs once copyIn copied a file (a test hook).
+var afterCopyIn func()
+
+// copyIn copies src, which cannot be renamed into d because it is on
+// another filesystem, to a temp file in d's own tmp directory, and returns
+// that file's path.
+func (d dir) copyIn(src string) (string, error) {
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer in.Close()
 	f, err := os.CreateTemp(filepath.Join(d.root, "tmp"), tmpPrefix+"*")
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer os.Remove(f.Name()) // a no-op after the rename
-	if _, err := io.Copy(f, in); err != nil {
-		f.Close()
-		return err
+	_, err = io.Copy(f, in)
+	if err == nil {
+		err = f.Sync()
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
+	if cerr := f.Close(); err == nil {
+		err = cerr
 	}
-	if err := f.Close(); err != nil {
-		return err
+	if err != nil {
+		os.Remove(f.Name())
+		return "", err
 	}
-	return os.Rename(f.Name(), dst)
+	if afterCopyIn != nil {
+		afterCopyIn()
+	}
+	return f.Name(), nil
 }
 
 // Open opens the blob with the given SHA-256 for reading.
 func (s *Store) Open(sha string) (File, error) {
 	if !validSHA(sha) {
-		return nil, fmt.Errorf("invalid blob id %q", sha)
+		return nil, invalidf("invalid blob id %q", sha)
 	}
 	return s.be.open(sha)
 }
@@ -401,8 +463,18 @@ func (d dir) open(sha string) (File, error) {
 }
 
 // LocalPath is the file that holds blob sha in a filesystem store (to hard-link
-// it); ok is false for an S3 store.
+// it); ok is false for an S3 store, and for a replicated store whose copy
+// here is missing.
 func (s *Store) LocalPath(sha string) (path string, ok bool) {
+	if r, isRep := s.be.(*replicated); isRep {
+		if !validSHA(sha) {
+			return "", false
+		}
+		if _, err := r.d.stat(sha); err != nil {
+			return "", false
+		}
+		return r.d.path(sha), true
+	}
 	d, isDir := s.be.(dir)
 	if !isDir || !validSHA(sha) {
 		return "", false
@@ -413,9 +485,52 @@ func (s *Store) LocalPath(sha string) (path string, ok bool) {
 // Remove deletes the blob. Removing a missing blob is not an error.
 func (s *Store) Remove(sha string) error {
 	if !validSHA(sha) {
-		return fmt.Errorf("invalid blob id %q", sha)
+		return invalidf("invalid blob id %q", sha)
 	}
 	return s.be.remove(sha)
+}
+
+// Replicated reports whether s is a replicated store.
+func (s *Store) Replicated() bool {
+	_, ok := s.be.(*replicated)
+	return ok
+}
+
+// LocalOnly is s without its peers: a replicated store's local copy, which
+// reads, writes and removes on this node only; any other store is s itself.
+func (s *Store) LocalOnly() *Store {
+	if r, ok := s.be.(*replicated); ok {
+		return r.local
+	}
+	return s
+}
+
+// RemoveIfOlder removes blob sha from every replica whose copy was not
+// modified at or after cutoff; on a replicated store's LocalOnly, from this
+// node only, on the same condition; on any other store it is Remove. Only
+// the local removal's error is returned: a peer that cannot be reached
+// keeps its copy for its own full check to remove.
+func (s *Store) RemoveIfOlder(sha string, cutoff time.Time) error {
+	if !validSHA(sha) {
+		return invalidf("invalid blob id %q", sha)
+	}
+	if r, ok := s.be.(*replicated); ok {
+		return r.removeIfOlder(sha, cutoff)
+	}
+	if d, ok := s.be.(dir); ok && s.replica {
+		_, err := local{s, d}.RemoveIfOlder(sha, cutoff)
+		return err
+	}
+	return s.be.remove(sha)
+}
+
+// Close stops a replicated store's peer uploads still running and waits for
+// them; for any other store it does nothing. Writes fail after Close.
+func (s *Store) Close() error {
+	if r, ok := s.be.(*replicated); ok {
+		r.close()
+	}
+	return nil
 }
 
 func (d dir) remove(sha string) error {
@@ -479,7 +594,7 @@ func mapErr(err error) error {
 // is missing.
 func (s *Store) Stat(sha string) (Info, error) {
 	if !validSHA(sha) {
-		return Info{}, fmt.Errorf("invalid blob id %q", sha)
+		return Info{}, invalidf("invalid blob id %q", sha)
 	}
 	return s.be.stat(sha)
 }

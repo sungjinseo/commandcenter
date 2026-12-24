@@ -74,6 +74,7 @@ func (u *UI) apiRoutes(mux *http.ServeMux) {
 	u.vulnerabilityRoutes(mux)
 	u.samlRealmRoutes(mux)
 	u.replicationRoutes(mux)
+	u.replicaRoutes(mux)
 	u.reconcileRoutes(mux)
 	u.configRoutes(mux)
 	u.dashboardRoutes(mux)

@@ -11,6 +11,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -150,6 +151,13 @@ type Config struct {
 	// own; off while S3.Listen is empty.
 	S3 S3 `yaml:"s3"`
 
+	// Cluster replicates the file blob stores between nodes that each have
+	// a dataDir of their own; off unless Cluster.Replication.
+	Cluster Cluster `yaml:"cluster"`
+
+	// Recovery is how the server starts after a database restore.
+	Recovery Recovery `yaml:"recovery"`
+
 	// Present names the top-level keys the file sets, so the app can warn
 	// about keys that the database has superseded.
 	Present map[string]bool `yaml:"-"`
@@ -177,6 +185,52 @@ type Config struct {
 type S3 struct {
 	Listen string `yaml:"listen"`
 	Region string `yaml:"region"`
+}
+
+// ClusterAdvertiseURLEnv overrides cluster.advertiseURL, so that nodes can
+// share one file (in Kubernetes, the URL is built from the Pod name). Parse
+// reads it, so that what it validates is the value in effect.
+const ClusterAdvertiseURLEnv = "COMMANDCENTER_CLUSTER_ADVERTISE_URL"
+
+// ClusterReplicationEnv (a bool: true, false, 1, 0, ...) and ClusterListenEnv
+// override cluster.replication and cluster.listen when set, so that an
+// installer (the Helm chart) can turn replication on whatever config file
+// the node reads.
+const (
+	ClusterReplicationEnv = "COMMANDCENTER_CLUSTER_REPLICATION"
+	ClusterListenEnv      = "COMMANDCENTER_CLUSTER_LISTEN"
+)
+
+// RecoveryAtStartEnv (a bool) overrides recovery.atStart when set, so that
+// an operator can start the nodes on a restored database without editing
+// their config file.
+const RecoveryAtStartEnv = "COMMANDCENTER_RECOVERY_AT_START"
+
+// Recovery is how the server starts after a database restore.
+type Recovery struct {
+	// AtStart turns recovery mode on in the database at start, before the
+	// scheduled tasks and the blob repair run, so that neither removes the
+	// blobs a restored database does not reference. It never turns
+	// recovery mode off; remove it once the restore is reconciled.
+	AtStart bool `yaml:"atStart"`
+}
+
+// Cluster is blob replication between nodes. With Replication false the
+// other keys are ignored.
+type Cluster struct {
+	Replication   bool       `yaml:"replication"`
+	Listen        string     `yaml:"listen"`       // the port between nodes (default ":8082")
+	AdvertiseURL  string     `yaml:"advertiseURL"` // where the other nodes reach this one; see ClusterAdvertiseURLEnv
+	TLS           ClusterTLS `yaml:"tls"`
+	RepairEvery   Duration   `yaml:"repairEvery"`   // how often every blob is checked (default 24h)
+	RepairRateMiB int        `yaml:"repairRateMiB"` // cap on receiving repaired blobs in MiB/s (default 100; 0: unlimited)
+}
+
+// ClusterTLS are the files of optional TLS between nodes.
+type ClusterTLS struct {
+	CertFile string `yaml:"certFile"`
+	KeyFile  string `yaml:"keyFile"`
+	CAFile   string `yaml:"caFile"`
 }
 
 type User struct {
@@ -468,7 +522,9 @@ func Parse(b []byte) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
-	var c Config
+	// Defaults a key's absence sets, where its zero value means something
+	// of its own: decoding leaves them unless the key is there.
+	c := Config{Cluster: Cluster{RepairRateMiB: 100}}
 	if err := decodeStrict(rest, &c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
@@ -476,6 +532,9 @@ func Parse(b []byte) (*Config, error) {
 		c.RepositoriesErr = decodeRepositories(reposNode, &c.Repositories)
 	}
 	c.Present = topLevelKeys(b)
+	if err := c.applyClusterEnv(); err != nil {
+		return nil, err
+	}
 	c.applyDefaults()
 	if err := c.validate(); err != nil {
 		return nil, err
@@ -530,6 +589,29 @@ func decodeRepositories(n *yaml.Node, out *[]Repository) error {
 	return nil
 }
 
+// applyClusterEnv applies ClusterReplicationEnv, ClusterListenEnv and
+// RecoveryAtStartEnv; the advertise URL is applyDefaults'.
+func (c *Config) applyClusterEnv() error {
+	if v := os.Getenv(ClusterReplicationEnv); v != "" {
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("%s must be true or false", ClusterReplicationEnv)
+		}
+		c.Cluster.Replication = on
+	}
+	if v := os.Getenv(ClusterListenEnv); v != "" {
+		c.Cluster.Listen = v
+	}
+	if v := os.Getenv(RecoveryAtStartEnv); v != "" {
+		on, err := strconv.ParseBool(v)
+		if err != nil {
+			return fmt.Errorf("%s must be true or false", RecoveryAtStartEnv)
+		}
+		c.Recovery.AtStart = on
+	}
+	return nil
+}
+
 func (c *Config) applyDefaults() {
 	if c.Listen == "" {
 		c.Listen = ":8081"
@@ -552,6 +634,16 @@ func (c *Config) applyDefaults() {
 	}
 	if c.S3.Region == "" {
 		c.S3.Region = "us-east-1"
+	}
+	if v := os.Getenv(ClusterAdvertiseURLEnv); v != "" {
+		c.Cluster.AdvertiseURL = v
+	}
+	c.Cluster.AdvertiseURL = strings.TrimRight(c.Cluster.AdvertiseURL, "/")
+	if c.Cluster.Listen == "" {
+		c.Cluster.Listen = ":8082"
+	}
+	if c.Cluster.RepairEvery == 0 {
+		c.Cluster.RepairEvery = Duration(24 * time.Hour)
 	}
 	for i := range c.Repositories {
 		ApplyRepositoryDefaults(&c.Repositories[i])
@@ -652,6 +744,12 @@ func (c *Config) validate() error {
 	if c.S3.Listen != "" && c.S3.Listen == c.Listen {
 		add("s3.listen must differ from listen")
 	}
+	if c.Cluster.Replication {
+		errs = append(errs, c.Cluster.validate())
+		if c.Cluster.Listen == c.Listen || c.Cluster.Listen == c.S3.Listen {
+			add("cluster.listen must differ from listen and s3.listen")
+		}
+	}
 	// baseURL and maxUploadMiB are import-only (plan 12): a problem is
 	// reported in SettingsErr and only matters before the first import.
 	var serrs []error
@@ -678,6 +776,28 @@ func (c *Config) validate() error {
 	// (plan 12), so their problems are reported in AccessErr, like
 	// repositories, and the app decides whether they matter.
 	c.AccessErr = ValidateAccess(c.Users, c.Roles)
+	return errors.Join(errs...)
+}
+
+// validate checks a section with replication on. advertiseURL follows the
+// rules of baseURL (peers' URLs are built by appending paths to it) and names
+// a host. The error does not repeat it: it may hold a password.
+func (c Cluster) validate() error {
+	var errs []error
+	if c.AdvertiseURL == "" {
+		errs = append(errs, errors.New("cluster.advertiseURL is required with cluster.replication"))
+	} else if u, err := url.Parse(c.AdvertiseURL); err != nil || u.Hostname() == "" || ValidateBaseURL(c.AdvertiseURL) != nil {
+		errs = append(errs, errors.New("cluster.advertiseURL must be an absolute http(s) URL with a host name, without user info, query or fragment"))
+	}
+	if (c.TLS.CertFile == "") != (c.TLS.KeyFile == "") {
+		errs = append(errs, errors.New("cluster.tls.certFile and cluster.tls.keyFile must be set together"))
+	}
+	if c.RepairEvery <= 0 {
+		errs = append(errs, errors.New("cluster.repairEvery must be a positive duration"))
+	}
+	if c.RepairRateMiB < 0 {
+		errs = append(errs, errors.New("cluster.repairRateMiB must not be negative"))
+	}
 	return errors.Join(errs...)
 }
 

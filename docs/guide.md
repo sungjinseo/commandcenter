@@ -174,6 +174,7 @@ Kubernetes에는 Helm 차트로 설치합니다. 차트는 기본으로 서버 P
 - **`config.baseURL`(필수)**: 클라이언트가 접속하는 주소입니다. TLS를 Ingress에서 끝내면 그 `https://` 주소입니다("TLS와 리버스 프록시" 참고).
 - **`config.adminPasswordHash`(필수)**: `admin` 사용자의 bcrypt 해시(`hash-password`의 출력)입니다. 필수 값이 비어 있으면 차트가 설치를 거부합니다.
 - **`replicaCount`(기본 `1`)**: 1이면 지금과 같은 StatefulSet(Pod 하나)을 만듭니다. 2 이상이면 Deployment(롤링 업데이트는 새 Pod를 먼저 띄우고 이전 Pod를 하나씩 멈춥니다. `maxSurge: 1`, `maxUnavailable: 0`), 모든 Pod가 마운트하는 ReadWriteMany PVC 하나(`<이름>-data`. `helm.sh/resource-policy: keep`이라 `helm uninstall`로 지워지지 않습니다. `persistence.existingClaim`을 주면 그 PVC), PodDisruptionBudget(`maxUnavailable: 1`), 그리고 `affinity`가 비어 있으면 Pod를 서로 다른 노드에 두려는 preferred podAntiAffinity(`kubernetes.io/hostname`)를 만듭니다. 2 이상인데 `persistence.accessModes: [ReadWriteMany]`(또는 `persistence.existingClaim`)가 없으면 차트가 설치를 거부합니다.
+- **`replication.enabled`(기본 `false`), `replication.port`(기본 `8082`), `replication.tls.secretName`(기본 `""`)**: 복제 모드로 Pod마다 ReadWriteOnce 볼륨을 두고 Pod끼리 blob을 복제합니다("공유 스토리지 없이(복제 모드)" 참고). **테스트와 검증용이며 새 설치만** 됩니다. 켜면 `replicaCount` 1(기본)은 3으로 보고 2는 거부합니다. StatefulSet(`podManagementPolicy: Parallel`), headless Service `<이름>-replicas`(내부 포트는 여기에만), 내부 포트를 같은 릴리스의 Pod에만 여는 NetworkPolicy, PodDisruptionBudget(`maxUnavailable: 1`)을 만들고 readinessProbe를 `/-/api/status/ready`로 바꿉니다. 비밀값 키(`secretKey.existingSecret` 등)가 없거나, `persistence.existingClaim`이나 ReadWriteMany를 주거나, `replication.port`가 8081·`s3.port`와 같으면 설치를 거부합니다. `replication.tls.secretName`은 `tls.crt`, `tls.key`, `ca.crt`가 든 Secret(`*.<이름>-replicas.<네임스페이스>.svc`의 인증서)이며, 주면 Pod끼리 https로 통신합니다. `helm test`는 모든 Pod가 쓰기를 받는지 확인합니다.
 - **`postgresql.*`(기본: 차트가 띄움)**: `database.existingSecret`이 비어 있으면 차트가 PostgreSQL(`postgres:17-alpine`) Pod 하나를 StatefulSet `<이름>-postgresql`로 띄우고, 그 볼륨(`postgresql.persistence`, 기본 `8Gi`)에 메타데이터를 둡니다. 비밀번호는 설치할 때 만들어 Secret `<이름>-postgresql`(키 `password`, 서버가 읽는 URL은 키 `url`)에 두고 업그레이드해도 그대로 씁니다. 이 Secret과 볼륨은 `helm uninstall` 뒤에도 남습니다. Pod 하나라 고가용성은 아닙니다. OpenShift에서는 `postgresql.podSecurityContext`의 `runAsUser`, `runAsGroup`, `fsGroup`을 `null`로 둡니다.
 - **`postgresql.persistence.storageClass`(반드시 정하기)**: 차트가 띄우는 PostgreSQL 볼륨의 StorageClass입니다. **블록 스토리지만 됩니다.** 비워 두면 클러스터의 기본 StorageClass를 쓰는데 그것이 NFS인 클러스터도 있으니 이름을 직접 적으세요. `kubectl get storageclass`의 PROVISIONER를 보고 고릅니다.
   - 됩니다: 클라우드 블록 디스크(AWS EBS `ebs.csi.aws.com`, GCE PD `pd.csi.storage.gke.io`, Azure Disk `disk.csi.azure.com`, NKS의 `nks-block-storage`), Ceph RBD, Longhorn, iSCSI, 로컬 볼륨
@@ -428,7 +429,7 @@ nginx는 기본적으로 요청 본문을 끝까지 받은 다음 서버로 넘�
 - **메타데이터는 PostgreSQL에**: 저장소 정의, 컴포넌트·에셋 목록, 사용자, 설정, 작업 기록은 PostgreSQL에 있고 `dataDir`(기본 `/data`)에는 default blob store(`blobs/`)와 업로드 임시 파일만 있습니다. PostgreSQL의 데이터 디렉터리는 블록 스토리지에 두고, `dataDir`와 blob store는 블록 스토리지나 NFS에 둘 수 있습니다.
 - **blob은 NFS에도**: blob은 내용 주소 방식이라 한 번 쓰면 바뀌지 않으므로, `dataDir`와 이름 붙은 blob store("Blob Store" 참고)는 NFS 경로에 둘 수 있습니다. compact 작업이 파일의 수정 시각으로 진행 중인 업로드를 보호하므로 NFS 서버와 시계를 맞춰 두세요(NTP). 여러 노드는 `dataDir` 전체를 공유 스토리지에 둡니다("고가용성(여러 노드)" 참고).
 - **blob store 경로는 영구 볼륨에**: 컨테이너 안의 경로(예: `/tmp/…`)에 store를 만들면 컨테이너를 다시 만들 때 blob이 사라지고 DB 기록만 남습니다.
-- **인스턴스 수**: 노드 여러 대가 같은 PostgreSQL DB와 같은 `dataDir`(ReadWriteMany 공유 스토리지)를 함께 써서 모두 요청을 받을 수 있습니다(active-active, "고가용성(여러 노드)" 참고). 한 대로 돌려도 재시작은 빠릅니다(중지와 기동 모두 보통 1초 안쪽).
+- **인스턴스 수**: 노드 여러 대가 같은 PostgreSQL DB와 같은 `dataDir`(ReadWriteMany 공유 스토리지)를 함께 써서 모두 요청을 받을 수 있습니다(active-active, "고가용성(여러 노드)" 참고). 공유 스토리지 없이 노드마다 자기 디스크를 쓰려면 복제 모드를 씁니다("공유 스토리지 없이(복제 모드)" 참고). 한 대로 돌려도 재시작은 빠릅니다(중지와 기동 모두 보통 1초 안쪽).
 - **디스크 여유**: proxy 캐시는 계속 커집니다. Cleanup 정책과 compact 작업으로 정리하고, Blob Store 화면에서 파일시스템의 남은 용량을 지켜보세요.
 
 ### 리소스
@@ -459,13 +460,15 @@ Docker의 기본 중지 대기 시간은 10초라서, 그 안에 끝나지 않�
   - 작업을 실행하던 노드가 결과를 기록하기 전에 죽으면 잠금이 풀립니다. 작업은 여전히 예정 시각이 지난 상태이므로 다음 리더가 다시 실행합니다(최소 한 번 실행). compact, cleanup, 메타데이터 재생성은 다시 실행해도 결과가 같습니다. 죽은 노드가 남긴 실행 표시는 무시됩니다.
   - `lastDownloadedDays`를 쓰는 cleanup(미리보기 포함)과 SNAPSHOT 정리는 시작할 때 다른 노드들에게 메모리에 쌓인 다운로드 수를 DB에 쓰게 하고 2초 기다립니다. cleanup 정책을 고치면, 어느 노드에서 실행 중인 cleanup이든 다음 컴포넌트 전에 정책을 다시 읽습니다. `PUT /-/api/logging`으로 바꾼 로그 레벨은 모든 노드에 적용됩니다.
   - webhook 전달은 노드 하나가 60초 동안 가져가서(claim) 보내므로, 노드가 여럿이어도 한 번만 나갑니다. 보낸 뒤 기록하기 전에 노드가 죽으면 60초 뒤 다른 노드가 다시 보냅니다(최소 한 번 전달).
-- **준비 상태(readiness)**: `GET /service/rest/v1/status/writable`은 서버가 요청을 받아도 될 때만 200을, 아니면 503을 돌려줍니다. DB가 응답하고, 노드가 종료 중(draining)이 아니며, DB 스키마가 이 버전이 돌 수 있는 것이고, 잠금 연결과 변경 알림 연결(`LISTEN cc_changed`)이 살아 있어야 200입니다. 더 새 버전이 DB를 업그레이드해 이 버전이 함께 돌 수 없게 되면, 실행 중인 노드는 다음 하트비트에서 이를 알아채고 오류 로그를 남긴 뒤 준비되지 않은 상태가 됩니다. Helm 차트와 참조 매니페스트의 readinessProbe가 이 경로를 씁니다(startupProbe는 `/service/rest/v1/status`, livenessProbe는 TCP 연결 그대로입니다). 관리자 화면 시스템 상태의 `Cluster` 항목(`/service/rest/v1/status/check`, `commandcenter_health_check{name="Cluster"}`에도 나옵니다)이 살아 있는 노드와 리더를 보여 주고, 이 노드가 준비되지 않았으면 실패로 표시합니다.
+- **준비 상태(readiness)**: `GET /service/rest/v1/status/writable`은 서버가 요청을 받아도 될 때만 200을, 아니면 503을 돌려줍니다. DB가 응답하고, 노드가 종료 중(draining)이 아니며, DB 스키마가 이 버전이 돌 수 있는 것이고, 잠금 연결과 변경 알림 연결(`LISTEN cc_changed`)이 살아 있어야 200입니다. 더 새 버전이 DB를 업그레이드해 이 버전이 함께 돌 수 없게 되면, 실행 중인 노드는 다음 하트비트에서 이를 알아채고 오류 로그를 남긴 뒤 준비되지 않은 상태가 됩니다. Helm 차트와 참조 매니페스트의 readinessProbe가 이 경로를 씁니다(startupProbe는 `/service/rest/v1/status`, livenessProbe는 TCP 연결 그대로입니다). 관리자 화면 시스템 상태의 `Cluster` 항목(`/service/rest/v1/status/check`, `commandcenter_health_check{name="Cluster"}`에도 나옵니다)이 살아 있는 노드와 리더를 보여 주고, 이 노드가 준비되지 않았으면 실패로 표시합니다. 복제 모드에서는 `writable`이 쓰기 정족수까지 보므로, 로드밸런서와 readinessProbe는 정족수를 보지 않는 `GET /-/api/status/ready`를 씁니다("공유 스토리지 없이(복제 모드)" 참고).
 - **종료 순서(drain)**: SIGTERM을 받으면 먼저 노드를 draining으로 표시해 준비 상태를 503으로 바꿉니다. 그 뒤 5초 동안 요청을 계속 받으며 Service 엔드포인트와 로드밸런서가 이 Pod를 빼기를 기다립니다(이미지에 셸이 없어 preStop `sleep`을 쓸 수 없으므로 서버가 직접 기다립니다). 이어서 이전과 같이 진행 중인 요청을 최대 30초 기다리고 통계, 메일, 활동 기록을 쓴 다음, 노드 행을 지우고 임대를 내놓습니다. 모두 합쳐 약 45초로 `terminationGracePeriodSeconds: 60` 안에 끝납니다.
 - **DB 연결 수**: 노드 하나는 연결 풀(기본 10개) 외에 잠금 연결 1개와 알림 연결 1개를 더 씁니다. 두 연결은 TCP keepalive(30초 뒤 10초 간격으로 3회)를 켜 두므로, DB와 끊긴 노드의 잠금은 약 1분 안에 풀립니다.
 
 ### 고가용성(여러 노드)
 
 서버 여러 대(노드)를 같은 PostgreSQL DB와 같은 저장소 데이터로 함께 띄워 모두 요청을 받게 할 수 있습니다(active-active). 앞에 로드밸런서를 두고, 세션 고정(sticky session)은 필요 없습니다. 노드 하나가 죽거나 업그레이드로 내려가도 다른 노드가 계속 응답합니다. 쓰기는 PostgreSQL에서 하나씩 처리되므로 노드를 늘리면 가용성과 읽기 처리량이 늘고 쓰기 처리량은 늘지 않습니다.
+
+저장소 데이터(blob)를 노드들이 함께 보는 방법은 두 가지입니다. 이 절은 모든 노드가 `dataDir` 하나를 공유 파일시스템(ReadWriteMany)으로 마운트하는 방법입니다. 공유 파일시스템 없이 노드마다 자기 디스크에 blob 전체를 두고 노드끼리 복제하는 방법은 아래 "공유 스토리지 없이(복제 모드)"를 보세요. VM마다 블록 스토리지를 붙이는 환경에서 MinIO 대신 S3 저장소로 쓰려면 복제 모드가 맞습니다. 두 방법의 PostgreSQL 요구 사항, 같은 설정과 비밀값 키, 같은 버전, 노드 사이에 맞추는 것은 같습니다.
 
 **요구 사항**
 
@@ -501,6 +504,190 @@ Docker의 기본 중지 대기 시간은 10초라서, 그 안에 끝나지 않�
 3. 모든 노드를 같은 설정, 같은 비밀값 키, 같은 DB와 공유 볼륨으로 띄웁니다. Helm이라면 `--set replicaCount=3,persistence.existingClaim=<RWX PVC>`로 `helm upgrade`합니다. Helm이 StatefulSet을 Deployment로 바꾸고, 이전 PVC `data-commandcenter-0`은 직접 지울 때까지 남습니다.
 
 다시 한 대로 돌아가려면 `replicaCount: 1`로 둡니다. 그러면 같은 PostgreSQL DB를 쓰는 StatefulSet이 다시 만들어집니다(볼륨은 새 claim 템플릿, 또는 `persistence.existingClaim`).
+
+#### 공유 스토리지 없이(복제 모드)
+
+복제 모드(`cluster.replication: true`)에서는 노드마다 자기 디스크(블록 볼륨)에 blob 전체를 두고, 노드끼리 내부 포트로 blob을 복제합니다. 공유 파일시스템(NFS, CephFS)도 별도의 저장 서버도 필요 없습니다. 메타데이터는 지금처럼 모든 노드가 같은 PostgreSQL DB에 둡니다. 주 용도는 VM 3대에서 MinIO를 대신하는 S3 저장소입니다(CloudNativePG의 barman-cloud, Velero 백업 등, "S3 호환 API" 참고).
+
+- **S3 용도는 VM 구성을 권장합니다.** Kubernetes를 백업하는 저장소가 그 클러스터 안에 있으면 클러스터 장애 때 백업도 함께 쓸 수 없기 때문입니다. Helm 차트의 복제 모드(`replication.enabled`)는 테스트와 검증용입니다(아래 "Kubernetes에서").
+- **새 설치만** 복제 모드로 띄웁니다. 이미 쓰고 있는 설치(한 대, 또는 공유 `dataDir`의 여러 대)를 복제 모드로 바꾸는 절차는 없습니다.
+- 복제 모드를 켜지 않은 설치는 이전과 똑같이 동작합니다.
+
+**동작**
+
+- **복제하는 것**: default blob store(`<dataDir>/blobs`), 이름 붙은 파일 store, 그 `meta/`(reconcile 저널)입니다. 이름 붙은 파일 store의 경로는 모든 노드에 같은 경로로, 각 노드의 로컬 디스크에 둡니다. S3·Azure·google store는 원래 공유 저장소이므로 복제하지 않고 지금처럼 씁니다. 업로드 임시 파일(`tmp/`)도 복제하지 않습니다.
+- **쓰기**: 업로드를 받은 노드가 자기 디스크와 다른 복제본에 함께 씁니다. **쓰기 정족수**만큼의 `active` 복제본(자기 포함)이 저장을 확인해야 성공으로 답하므로, 성공(2xx)으로 응답한 업로드는 항상 2대 이상에 있습니다. 정족수는 `active` 복제본 수의 과반과 2 중 큰 값입니다(3대면 2, 4대면 3, 5대면 3). 정족수를 못 채우면 그 업로드는 실패하고 DB에 기록되지 않습니다. 응답은 503이며 포맷의 오류 형식을 따릅니다(S3는 `ServiceUnavailable`). 정족수는 채웠지만 일부 복제본에 보내지 못한 사본은 DB의 복제 대기열(`replication_backlog`)에 넣고, 그 복제본의 노드가 다른 노드에서 받아 채웁니다.
+- **읽기**: 로컬 디스크에 있으면 로컬에서, 없으면 다른 복제본에서 받아 응답하면서 로컬에도 저장합니다(Range 요청이면 저장하지 않고 대기열에 넣습니다).
+- **업로드 세션**: Docker 청크 업로드와 S3 멀티파트 업로드의 조각은 업로드를 시작한 노드의 `tmp/`에 모입니다. 다른 노드가 그 세션의 요청(Docker PATCH/PUT, S3 UploadPart/CompleteMultipartUpload 등)을 받으면 내부 포트로 시작한 노드에 그대로 넘기고 응답을 돌려줍니다. 그래서 세션 고정이 필요 없습니다. 시작한 노드가 죽으면 그 업로드는 `BLOB_UPLOAD_UNKNOWN`(Docker), `NoSuchUpload`(S3)로 끝나고 클라이언트가 처음부터 다시 올립니다(Docker, barman-cloud, Velero는 스스로 다시 올립니다).
+- **복제본**: 디스크 하나가 복제본 하나입니다. 첫 시작 때 `<dataDir>/replica-id`에 무작위 ID를 쓰고 이후 그 ID로 등록합니다. 디스크를 바꾸면 새 복제본입니다. 같은 ID를 쓰는 살아 있는 다른 노드가 있으면 시작을 거부하므로, 실수로 `dataDir`를 공유하면 여기서 걸립니다. 복제본의 상태는 셋입니다.
+  - `joining`: 새 디스크로 들어온 복제본입니다. 쓰기를 받지만 정족수에 세지 않습니다. 들어오고 1분이 지난 뒤 시작한 전체 점검(아래)을 마치면 스스로 `active`가 됩니다. 빈 새 설치라면 1분 남짓입니다.
+  - `active`: 정족수에 셉니다.
+  - `decommissioned`: 관리자가 제거한 복제본입니다. 쓰기 대상과 정족수에서 빠지고, 그 디스크로는 다시 시작하지 못합니다(`start it with an empty data directory`).
+- **복구**: 노드마다 자기 디스크를 스스로 채웁니다. 대기열은 2초마다 처리합니다. **전체 점검**은 시작할 때, 복제본이 `joining`일 때, 복구 모드를 끌 때, 복제본을 폐기해 `active` 수가 줄었을 때, 그리고 `cluster.repairEvery`(기본 하루)마다 돌며, DB가 참조하는 모든 blob과 로컬 디스크를 비교해 빠진 것을 받고, 다른 노드에만 있는 `meta/` 객체를 받습니다. 아무것도 참조하지 않고 1시간이 지난 로컬 blob은 `cluster.repairEvery`마다 도는 점검만 지웁니다. 시작할 때, `joining`일 때, 복구 모드를 끌 때, `active` 수가 줄었을 때의 점검은 채우기만 합니다(백업에서 복원한 DB로 노드가 뜨면 복구 모드를 켜기 전에 백업 뒤의 blob을 지우지 않도록). 지우는 조건은 compact 작업과 같습니다(복구 모드에서는 지우지 않고, reconcile 저널이 남기는 blob, store의 GC 범위, 진행 중인 Blob Store 이동을 똑같이 지킵니다). 다른 노드에서 받는 속도는 `cluster.repairRateMiB`(기본 100 MiB/s, `0`이면 제한 없음)로 제한합니다. 실패한 전체 점검은 1시간 뒤 다시 돕니다. `cluster.repairEvery`보다 자주 재시작하는 노드는 지우는 점검을 한 번도 돌리지 않습니다. 안전한 쪽이며, 참조 없는 blob은 다음 정기 점검까지 남아 있을 뿐입니다.
+- **compact**: 지금처럼 클러스터 전체에서 하나만 돌고, 지울 blob을 모든 복제본에서 "그 시각보다 오래됐으면" 지웁니다. 그사이 같은 내용이 다시 올라와 갱신된 사본은 남습니다.
+
+**장애 때 동작**(3대 기준)
+
+| 상황 | 다운로드 | 업로드 | `/-/api/status/ready` | `/service/rest/v1/status/writable` |
+|---|---|---|---|---|
+| 3대 정상 | 됨 | 됨 | 200 | 200 |
+| 1대 멈춤 | 됨 | 됨(2대에 쓰고, 멈춘 노드의 몫은 대기열에) | 남은 노드 200 | 남은 노드 200 |
+| 2대 멈춤 | 됨(남은 노드에 있는 것) | 503 | 남은 노드 200 | 503 |
+
+- 멈췄던 노드는 다시 시작하면 같은 복제본으로 돌아와 대기열과 시작할 때의 전체 점검으로 빠진 사본을 채웁니다. 재부팅, 업그레이드, 디스크를 그대로 둔 VM 교체는 따로 할 일이 없습니다. 롤링 업그레이드는 한 대씩 합니다.
+- 업로드를 받던 노드가 죽으면 그 업로드는 실패하고 클라이언트가 다시 올립니다. 진행 중이던 업로드 세션은 위와 같이 처음부터 다시 합니다.
+- 노드가 2대뿐이면 한 대 장애로 쓰기가 멈추므로 권장하지 않습니다. 복제 모드를 노드 한 대로 돌리는 구성은 쓰기를 받지 않으므로 지원하지 않습니다. 4대 이상도 되지만 모든 노드가 blob 전체를 가지므로 사본 수가 노드 수만큼 늘고, 정족수도 커집니다(4대면 3).
+- 새로 설치하면 처음 1분 남짓은 모든 복제본이 `joining`이라 쓰기가 503입니다. 두 복제본이 `active`가 되면 받습니다.
+- DB와 끊긴 노드는 지금처럼 쓰지 못하고 준비 상태가 503이 되므로, 메타데이터가 갈라지지 않습니다.
+
+**구성: VM 3대**
+
+각 VM에 Command Center 노드 하나와 블록 볼륨 하나를 둡니다. PostgreSQL은 별도의 복제 구성(Patroni 등)이나 관리형 서비스로 운영합니다(Command Center는 PostgreSQL의 고가용성을 다루지 않습니다). 앞에 로드밸런서를 둡니다.
+
+```
+             클라이언트
+                 │ 443(HTTP), 9000(S3)
+            로드밸런서 ── 헬스 체크 GET /-/api/status/ready
+        ┌────────┼────────┐
+      cc-1      cc-2      cc-3      8081, 9000: 로드밸런서에서만
+   (블록 볼륨) (블록 볼륨) (블록 볼륨)  8082: 세 노드끼리만
+        └────────┼────────┘
+       PostgreSQL(Patroni 등, 5432)
+```
+
+1. **블록 볼륨**: 볼륨을 붙이고 파일시스템을 만들어 마운트합니다. 컨테이너 이미지는 UID 65532로 돌므로 그 소유로 둡니다.
+
+   ```sh
+   mkfs.ext4 /dev/vdb                       # 새 볼륨일 때만
+   mkdir -p /var/lib/commandcenter
+   echo "UUID=$(blkid -s UUID -o value /dev/vdb) /var/lib/commandcenter ext4 defaults,nofail 0 2" >> /etc/fstab
+   mount /var/lib/commandcenter
+   chown 65532:65532 /var/lib/commandcenter
+   ```
+
+2. **`config.yaml`**: 세 VM에 같은 파일을 둡니다. VM마다 다른 것은 `advertiseURL`(다른 노드가 이 노드의 내부 포트에 닿는 주소)뿐이며, 환경 변수로 줍니다.
+
+   ```yaml
+   baseURL: "https://cc.example.com"    # 첫 시작에만 가져옵니다
+   s3: { listen: ":9000" }
+   cluster:
+     replication: true
+     listen: ":8082"
+     # advertiseURL: VM마다 COMMANDCENTER_CLUSTER_ADVERTISE_URL로
+     # tls: { certFile: /etc/commandcenter/cluster.crt, keyFile: /etc/commandcenter/cluster.key, caFile: /etc/commandcenter/cluster-ca.crt }
+   ```
+
+3. **compose 파일**(VM마다, `COMMANDCENTER_CLUSTER_ADVERTISE_URL`만 다름). 비밀값 키는 세 노드에 **같은 값**을 줍니다. 복제 모드는 비밀값 키가 없으면 시작하지 않습니다(노드끼리의 요청을 그 키에서 파생한 키로 서명합니다).
+
+   ```yaml
+   services:
+     commandcenter:
+       image: ghcr.io/sungjinseo/commandcenter:<버전>
+       restart: unless-stopped
+       stop_grace_period: 60s
+       mem_limit: 1g
+       ports: ["8081:8081", "9000:9000", "8082:8082"]
+       environment:
+         GOMEMLIMIT: 600MiB
+         COMMANDCENTER_DATABASE_URL: postgres://cc:<비밀번호>@pg.internal:5432/cc?sslmode=require
+         COMMANDCENTER_SECRET_KEY: <세 노드에 같은 키>
+         COMMANDCENTER_CLUSTER_ADVERTISE_URL: http://10.0.0.11:8082   # cc-2는 10.0.0.12, cc-3은 10.0.0.13
+       volumes:
+         - /var/lib/commandcenter:/data
+         - ./config.yaml:/etc/commandcenter/config.yaml:ro
+   ```
+
+   릴리스 바이너리를 systemd로 돌린다면 서비스 파일에 `ExecStart=/usr/local/bin/commandcenter serve -config /etc/commandcenter/config.yaml`, `User=`(볼륨 소유자), 위와 같은 환경 변수(`Environment=` 또는 `EnvironmentFile=`)를 두고, `config.yaml`의 `dataDir`를 마운트한 경로로 둡니다.
+
+4. **방화벽**: 8081(웹 UI·포맷 API)과 9000(S3)은 로드밸런서(와 관리용 사설망)에서만, 8082(내부 포트)는 세 노드끼리만 엽니다. **내부 포트는 외부에 열지 않습니다.** 노드에서 PostgreSQL(5432)로 나가는 연결이 필요합니다. 노드의 시계는 NTP로 맞춥니다(노드끼리의 요청 서명은 ±5분 안의 시각만 받습니다).
+
+5. **로드밸런서**: 세션 고정 없이 라운드 로빈 등으로 세 노드에 나눕니다. 헬스 체크는 `GET /-/api/status/ready`(200이면 정상)로 둡니다. 공유 `dataDir` 구성에서 쓰는 `/service/rest/v1/status/writable`은 쓰기 정족수가 없으면 503이므로, 그것을 보면 2대가 멈췄을 때 남은 1대까지 빠져 다운로드도 멈춥니다. `/-/api/status/ready`는 DB가 응답하고, 노드가 종료 중이 아니며, 스키마가 맞고, 잠금·알림 연결이 살아 있으면 200입니다(정족수는 보지 않습니다). 정족수가 없을 때의 업로드는 노드가 503으로 답합니다. 9000 포트의 헬스 체크도 8081의 이 경로로 합니다. 큰 업로드를 위해 본문 크기 제한과 본문 버퍼링을 꺼 둡니다("TLS와 리버스 프록시" 참고). HAProxy 예:
+
+   ```
+   backend cc_http
+     balance roundrobin
+     option httpchk GET /-/api/status/ready
+     server cc-1 10.0.0.11:8081 check inter 2s fall 2 rise 2
+     server cc-2 10.0.0.12:8081 check inter 2s fall 2 rise 2
+     server cc-3 10.0.0.13:8081 check inter 2s fall 2 rise 2
+   backend cc_s3
+     balance roundrobin
+     option httpchk GET /-/api/status/ready
+     server cc-1 10.0.0.11:9000 check port 8081 inter 2s fall 2 rise 2
+     server cc-2 10.0.0.12:9000 check port 8081 inter 2s fall 2 rise 2
+     server cc-3 10.0.0.13:9000 check port 8081 inter 2s fall 2 rise 2
+   ```
+
+   오픈 소스 nginx에는 능동 헬스 체크가 없어 연결이 실패한 노드만 건너뜁니다(`proxy_next_upstream error timeout`). 노드 주소를 DNS로 다시 찾는 구성(`server ... resolve`)을 시험해 보니 노드가 멈춘 직후 다른 두 노드가 살아 있는데도 일부 요청이 502·504로 끝났으므로, 능동 헬스 체크가 있는 로드밸런서(HAProxy, 클라우드 로드밸런서 등)를 권장합니다. nginx를 쓴다면 `proxy_next_upstream`에 `http_503`은 넣지 마세요. 정족수가 없을 때의 503을 다른 노드로 다시 보내게 됩니다.
+
+6. **첫 시작**: 노드 하나를 먼저 띄웁니다(첫 시작이 `config.yaml`의 사용자·저장소를 DB로 가져옵니다). 그다음 나머지 두 대를 띄우고, 세 복제본이 모두 `active`가 될 때까지(1분 남짓) 기다립니다(`GET /-/api/replicas`).
+
+**노드 사이의 보안(cluster TLS)**: 노드끼리의 요청은 비밀값 키에서 파생한 키의 HMAC 서명으로 인증합니다. 서명은 요청을 보낸 노드를 확인할 뿐 내용을 감추지 않습니다. 다른 노드로 넘기는 업로드 요청에는 클라이언트의 인증 정보(`Authorization` 헤더의 비밀번호·토큰, SigV4 서명)와 본문이 그대로 실립니다. 그래서 세 VM이 믿을 수 있는 같은 사설망에 있지 않거나, 노드 사이가 다른 네트워크를 지나면 `cluster.tls`를 켭니다.
+
+- `certFile`, `keyFile`: 이 노드의 인증서와 키입니다. 인증서에는 `advertiseURL`의 호스트 이름(또는 IP)이 들어 있어야 합니다. 둘 중 하나만 주면 시작하지 않습니다.
+- `caFile`: 다른 노드의 인증서를 확인할 CA입니다. 비우면 시스템의 CA를 씁니다.
+- TLS를 켜면 `advertiseURL`을 `https://`로 줍니다. 세 노드를 함께 바꿉니다.
+
+**메모리**: 서버는 컨테이너 메모리 한도에서 `GOMEMLIMIT`을 뺀 나머지로 동시 연결 수를 정합니다("TLS와 리버스 프록시"의 연결 제한). 복제 모드의 내부 포트는 다른 노드가 보내는 blob 사본과 넘겨받은 업로드를 위해 HTTP 포트와 같은 수의 연결(S3 API를 켜면 그 몫인 4분의 1을 뺀 HTTP 포트의 몫)을 따로 받으므로, 모두 차면 소켓 버퍼가 한 대 구성의 두 배 가까이 됩니다. 한도와 `GOMEMLIMIT`의 차이를 한 대 구성의 두 배 이상으로 두세요. 위의 예(한도 1 GiB, `GOMEMLIMIT=600MiB`)는 VM에서 쓸 만한 값입니다. 128 MiB 한도의 기본 구성은 복제 모드에 쓰지 마세요.
+
+**설정**(`config.yaml`의 `cluster`)
+
+| 키 | 기본값 | 설명 |
+|---|---|---|
+| `cluster.replication` | `false` | 복제 모드. 끄면 아래 키는 무시합니다. |
+| `cluster.listen` | `":8082"` | 내부 포트의 수신 주소입니다. |
+| `cluster.advertiseURL` | 없음(복제 모드에서 필수) | 다른 노드가 이 노드의 내부 포트에 닿는 주소(`http(s)://호스트:포트`). 호스트 이름이 있어야 하고 사용자 정보, 쿼리, 조각은 안 됩니다. |
+| `cluster.tls.certFile`, `keyFile`, `caFile` | 없음 | 위의 cluster TLS |
+| `cluster.repairEvery` | `24h` | 전체 점검 주기 |
+| `cluster.repairRateMiB` | `100` | 복구가 다른 노드에서 받는 속도의 상한(MiB/s). `0`은 제한 없음 |
+
+환경 변수 `COMMANDCENTER_CLUSTER_REPLICATION`(`true`, `false`, `1`, `0` 등), `COMMANDCENTER_CLUSTER_LISTEN`, `COMMANDCENTER_CLUSTER_ADVERTISE_URL`이 있으면 파일의 `cluster.replication`, `cluster.listen`, `cluster.advertiseURL`보다 우선합니다. `COMMANDCENTER_CLUSTER_REPLICATION=false`이면 파일에 `replication: true`가 있어도 복제 모드가 꺼집니다. 모든 노드에 같은 값을 주세요(Helm 차트는 이 변수들로 복제 모드를 켭니다).
+
+**상태 확인과 경보**
+
+- 관리자 화면의 노드 목록과 `GET /-/api/replicas`(관리자 또는 `metrics` 권한)가 복제본마다 `id`, `node`(지금 그 복제본을 쓰는 노드), `advertiseURL`, `state`, `alive`(그 노드가 살아 있는지), `lastSeen`, `createdAt`, `backlog`(그 복제본에 보낼 대기열 길이), `diskFree`(마지막 하트비트 때의 디스크 여유)를 보여 줍니다. `self`는 응답한 노드의 복제본, `quorum`은 지금 쓰기 정족수가 되는지입니다. `GET /-/api/nodes`에도 같은 `replicas`가 들어갑니다. 복제 모드가 꺼져 있으면 `GET /-/api/replicas`는 404이고, `GET /-/api/nodes`에는 `replicas`가 없습니다.
+- 상태 검사의 `Blob replication` 항목(시스템 상태 화면, `GET /service/rest/v1/status/check`, `commandcenter_health_check{name="Blob replication"}`)은 다음이면 실패입니다: `active` 복제본의 노드가 2분 넘게 살아 있지 않음, 어떤 복제본의 대기열이 10분 동안 줄지 않음, 이 노드 몫의 대기열이 10000을 넘음, 이 노드의 복제본을 다른 노드가 쓰고 있음(`dataDir` 공유), 이 노드의 마지막 전체 점검이 실패했거나 어떤 복제본에도 없는 참조 blob을 찾음, 쓰기 정족수 없음. 이 노드의 복제본이 `joining`이면 통과하되 경고를 붙입니다. **이 항목에 경보를 거세요.**
+- `/-/metrics/prometheus`의 지표(노드마다 따로 수집합니다):
+
+  | 지표 | 내용 |
+  |---|---|
+  | `commandcenter_replication_quorum` | 쓰기 정족수가 되면 1. **0이면 업로드가 503입니다.** |
+  | `commandcenter_replication_replicas{state}`, `commandcenter_replication_replicas_alive` | 상태별 복제본 수, 노드가 살아 있는 복제본 수 |
+  | `commandcenter_replication_backlog{replica}` | 복제본마다 보낼 대기열 길이. 계속 늘면 그 노드가 멈췄거나 따라오지 못하는 것입니다. |
+  | `commandcenter_replication_missing_blobs` | 마지막 전체 점검에서 어떤 복제본에도 없던 참조 blob 수. **0보다 크면** 백업에서 그 blob을 되돌립니다("저장소 점검(verify-blobs)" 참고). |
+  | `commandcenter_replication_last_check_fetched_blobs`, `commandcenter_replication_last_check_removed_blobs` | 마지막 전체 점검이 받은 사본과 지운 참조 없는 blob 수 |
+  | `commandcenter_replication_repaired_blobs_total`, `commandcenter_replication_repaired_bytes_total` | 복구가 다른 노드에서 받은 사본 수와 바이트 |
+  | `commandcenter_replication_peer_write_failures_total{replica}`, `commandcenter_replication_peer_remove_failures_total{replica}` | 이 노드가 그 복제본에 쓰거나 지우지 못한 수 |
+  | `commandcenter_replication_quorum_failures_total` | 정족수가 모자라 거절한 쓰기 수 |
+  | `commandcenter_replication_forwarded_requests_total{kind,result}` | 세션을 가진 노드로 넘긴 업로드 요청(`kind` docker·s3, `result` ok·error) |
+
+  복제 상태를 DB에서 (2초 안에) 읽지 못한 수집에는 `commandcenter_replication_*` 지표가 빠지고, 다른 지표는 그대로 나옵니다. 이때 `commandcenter_health_check{name="Blob replication"}`은 0이며 상태 점검에 읽지 못한 이유가 나옵니다.
+
+- **매일의 전체 점검**: 별도 작업 없이 노드마다 `cluster.repairEvery`(기본 24시간)마다 돕니다. 대기열을 잃었거나(DB 복원 등) 디스크 일부가 손상된 경우의 안전망입니다. 결과는 위 지표와 로그(`full check`)에 남습니다.
+
+**복제본 추가, 교체, 제거**
+
+- **추가**: 새 VM에 빈 볼륨으로 같은 설정의 노드를 띄웁니다. 새 복제본 ID로 `joining` 상태로 들어와 쓰기를 받으면서 전체 점검으로 채우고, 들어온 지 1분 이상 지나 점검을 마치면 `active`가 됩니다. 채우는 동안에는 정족수에 세지 않습니다. 노드가 4대가 되면 정족수가 3으로 커집니다.
+- **교체**(디스크나 VM을 잃음): 순서를 지킵니다.
+  1. 그 노드를 멈춥니다(아직 돌고 있다면). 살아 있는 노드의 복제본을 제거하면, 다른 노드의 복제본 목록이 갱신되는 동안(최대 5초) 사본 하나뿐인 업로드를 성공으로 답할 수 있습니다.
+  2. 다른 노드에서 이전 복제본을 제거합니다: 관리자 화면의 노드 목록, 또는 `POST /-/api/replicas/<이전 ID>/decommission`(관리자, 비밀번호나 세션 로그인. 웹 UI 밖에서 부르면 `X-Command-Center-UI: 1` 헤더도 붙입니다). 이전 ID는 `GET /-/api/replicas`에서 `alive: false`인 복제본, 또는 남은 디스크의 `replica-id` 파일에 있습니다. 노드 자신의 복제본은 그 노드에서 제거할 수 없습니다(409).
+  3. 빈 디스크로 노드를 띄웁니다. 새 복제본으로 들어와 채운 뒤 `active`가 됩니다(추가와 같음).
+- **제거**(대수 줄이기): 노드를 멈추고 그 복제본을 제거합니다. 남는 `active` 복제본이 2개보다 적어지는 제거는 거부합니다(409 `at least 2 active replicas must remain`). `joining` 복제본은 언제든 제거할 수 있습니다. 제거한 복제본의 대기열은 함께 지워지고, 그 디스크로는 다시 시작하지 못합니다.
+- **`joining`의 뜻**: 그 디스크가 아직 blob을 다 갖추지 못했을 수 있다는 표시입니다. 업로드는 그 복제본에도 쓰지만 정족수에 세지 않고, 다운로드는 로컬에 없으면 다른 노드에서 받으므로 그 노드로 가는 요청도 정상으로 답합니다.
+
+**PostgreSQL을 이전 백업으로 복원한 경우**: 복원은 지원합니다. 복원하면 복제본 목록(`replicas`), 대기열, 업로드 세션 기록도 백업 시점으로 돌아가므로, "DB 복원 뒤 blob store와 맞추기"의 절차를 따르고 다음을 더합니다.
+
+1. 모든 노드를 멈추고 DB를 복원한 뒤, **모든 노드를** `COMMANDCENTER_RECOVERY_AT_START=true`(또는 설정 파일의 `recovery.atStart: true`)로 시작합니다. 노드는 작업 스케줄러와 복구를 시작하기 전에 복구 모드를 켭니다. 이 스위치 없이 시작하면, 복원한 DB에서는 compact 작업의 다음 실행 시각이 이미 지났으므로 리더가 시작하고 30초쯤 뒤 첫 스케줄러 틱에서 compact를 돌려 백업 뒤에 올린 blob을 모든 노드에서 지웁니다. 노드가 시작할 때 도는 전체 점검은 채우기만 하고 지우지 않습니다. 복구 모드에서는 compact도 전체 점검도 blob을 지우지 않습니다. 첫 노드가 이 스위치로 시작해 복구 모드를 켜기 전에는 복원한 DB에 `commandcenter gc`를 돌리지 마세요. `gc`는 이 스위치를 보지 않으므로, 복구 모드가 꺼진 복원 DB에서는 백업 뒤에 올린 blob을 모든 노드에서 지웁니다.
+2. 각 노드는 시작할 때 자기 디스크의 `replica-id`와 주소로 복제본을 다시 등록합니다. `GET /-/api/replicas`로 목록을 확인합니다. 백업 시점 뒤에 제거했던 복제본이 `active`로 되살아나 있으면(노드가 없으므로 `alive: false`이고, 2분 뒤 상태 검사가 실패로 보여 줍니다) **다시 제거합니다.** 그대로 두면 없는 복제본이 정족수 계산을 부풀립니다(3대에 가짜 하나가 더해지면 정족수가 3이 되어, 한 대만 멈춰도 쓰기가 멈춥니다). 백업 뒤에 들어온 복제본은 시작할 때 `joining`으로 다시 들어옵니다.
+3. 대기열은 잃어도 됩니다. 모든 노드가 시작할 때와 복구 모드를 끌 때 전체 점검을 돌려 빠진 사본을 채웁니다(지우지는 않습니다. 참조 없는 blob은 그 뒤의 정기 점검이 지웁니다).
+4. 진행 중이던 업로드 세션은 찾지 못하므로 클라이언트가 다시 올립니다.
+5. reconcile 계획과 실행을 마치고 관리 화면에서 복구 모드를 끕니다(위 절차의 2~5단계). 다음 재시작 전에 스위치를 빼세요. 스위치는 복구 모드를 끄지 않으므로, 남겨 두면 재시작할 때마다 복구 모드가 다시 켜집니다.
+
+**내보내기와 가져오기**: `repository.export`·`repository.import` 작업은 어느 노드에서 돌지 모릅니다. `exportRoot`가 노드의 로컬 디스크이면 결과는 작업을 돌린 노드에만 생기고, 가져오기는 그 노드에 있는 파일만 읽습니다. 작업 결과와 로그에 실행한 노드가 남으므로 결과를 그 노드에서 가져가거나, `exportRoot`를 모든 노드가 보는 공유 경로에 둡니다.
+
+**Kubernetes에서**: Helm 차트의 `replication.enabled: true`는 같은 구조를 StatefulSet의 Pod 3개(Pod마다 ReadWriteOnce 볼륨)로 띄웁니다. **테스트와 검증용입니다.** S3 용도의 운영은 위의 VM 구성으로 합니다. 새 설치만 되며, 이미 설치한 릴리스(Pod 하나, 또는 ReadWriteMany의 Deployment)를 복제 모드로 바꾸거나 되돌릴 수 없습니다. 차트는 `COMMANDCENTER_CLUSTER_REPLICATION`, `COMMANDCENTER_CLUSTER_LISTEN`, `COMMANDCENTER_CLUSTER_ADVERTISE_URL`(`http://<Pod 이름>.<이름>-replicas.<네임스페이스>.svc:8082`)을 Pod에 주고, readinessProbe를 `/-/api/status/ready`로 바꾸며, 내부 포트는 headless Service `<이름>-replicas`에만 열고 NetworkPolicy로 같은 릴리스의 Pod에만 허용합니다. 값과 제약은 "차트 값"의 `replication.*`과 차트 README의 "Blob replication (testing)"을 보세요.
+
+**smoke 테스트**: `test/smoke/replication-smoke.sh`가 노드 3대, PostgreSQL, 앞단 HAProxy(라운드 로빈, 헬스 체크 `/-/api/status/ready`)를 docker compose로 띄워 위의 동작(세 복제본 `active`, 업로드가 모든 디스크에, 1대·2대 장애, 노드를 건너는 Docker 청크 업로드, 디스크 교체)과 barman-cloud·Velero의 백업·복원을 확인합니다.
 
 ## Nexus에서 이전하기
 
@@ -1057,6 +1244,8 @@ commandcenter config apply -config /etc/commandcenter/config.yaml -f cc.yaml -pr
 | `metricsFlushSeconds` | 정수 | `30` | (숨은 설정) 다운로드 수와 요청 통계를 DB에 반영하는 주기(초). 허용 범위 1..3600. "다운로드 수·요청 추이" 참고. |
 | `secretKeyFile` | 경로 | 없음 | 저장된 비밀값(SMTP 비밀번호, LDAP bind 비밀번호, OIDC client secret, Crowd 애플리케이션 비밀번호, SAML SP 개인키, proxy `remoteAuth`, S3 blob store의 `secretAccessKey`, Azure blob store의 `accountKey`·`sasToken`·`clientSecret`, google blob store의 `accountKey` 등)을 암호화하는 키가 든 파일. 환경변수 `COMMANDCENTER_SECRET_KEY`로 줄 수도 있으며, 둘 다 주면 시작하지 않습니다. 없으면 비밀값을 평문으로 저장합니다. "저장된 비밀값 암호화" 참고. |
 | `exportRoot` | 경로 | 없음 | 저장소 내보내기·가져오기 작업이 읽고 쓰는 디렉터리(절대 경로). 환경변수 `COMMANDCENTER_EXPORT_ROOT`로 줄 수도 있으며, 둘 다 주면 시작하지 않습니다. 비우면 두 작업을 쓸 수 없습니다("저장소 내보내기와 가져오기" 참고). |
+| `recovery.atStart` | 불리언 | `false` | 시작할 때 작업 스케줄러보다 먼저 복구 모드를 켭니다(끄지는 않습니다). DB를 백업에서 복원한 뒤에 씁니다. 환경 변수 `COMMANDCENTER_RECOVERY_AT_START`가 파일보다 우선합니다("DB 복원 뒤 blob store와 맞추기" 참고). |
+| `cluster.*` | 맵 | 꺼짐 | 노드 간 blob 복제(복제 모드): `replication`, `listen`(`":8082"`), `advertiseURL`, `tls`, `repairEvery`(`24h`), `repairRateMiB`(`100`, `0`은 제한 없음). 환경 변수 `COMMANDCENTER_CLUSTER_REPLICATION`, `COMMANDCENTER_CLUSTER_LISTEN`, `COMMANDCENTER_CLUSTER_ADVERTISE_URL`이 파일보다 우선합니다("공유 스토리지 없이(복제 모드)" 참고). |
 | `users` | 목록 | 없음 | (첫 시작 가져오기 전용) 사용자: `name`, `passwordHash`(bcrypt), `roles`. 가져온 사용자는 로컬 사용자가 됩니다. bcrypt 해시가 아닌 값(예: `config.example.yaml`의 `<commandcenter hash-password 출력값>`)은 비밀번호가 없는 것으로 봅니다. 그 사용자는 비밀번호로 로그인할 수 없고, 사용자 API의 `hasPassword`는 `false`이며, 서버가 시작할 때마다 그런 활성 사용자마다 WARN 로그(`local user cannot sign in with a password`)가 남습니다. 웹 UI나 `user reset-password`로 비밀번호를 정하세요. |
 | `roles` | 맵 | 없음 | (첫 시작 가져오기 전용) 역할 이름 → `write: [저장소 이름…]`. `"*"`는 모든 저장소. 가져올 때 항목마다 `repo:<이름>`(또는 `*`) 대상에 browse·read·add·edit·delete 전부를 주는 권한이 됩니다(예전의 쓰기는 삭제를 포함했습니다). |
 | `repositories` | 목록 | 없음 | 저장소 정의(아래 표). **첫 시작 때만** 읽어 DB로 가져옵니다. 이후에는 무시되므로 UI에서 관리합니다("저장소 관리" 참고). |
@@ -2693,7 +2882,7 @@ s3:
 
 ### 클라이언트 설정 예
 
-다음 예에서 서버는 `http://cc.example:9000`, 버킷은 `s3-data`입니다. 검증한 클라이언트는 aws-cli 2.41, boto3 1.44, s3cmd 2.4, rclone 1.76, restic 0.19, Terraform 1.17입니다(`test/smoke/s3-smoke.sh`). mc(MinIO Client)는 MinIO 프로젝트가 보관 처리되어 검증하지 못했습니다.
+다음 예에서 서버는 `http://cc.example:9000`, 버킷은 `s3-data`입니다. 검증한 클라이언트는 aws-cli 2.41, boto3 1.44, s3cmd 2.4, rclone 1.76, restic 0.19, Terraform 1.17입니다(`test/smoke/s3-smoke.sh`). 백업 도구는 barman-cloud 3.20(CloudNativePG의 백업. 베이스 백업, WAL 보관, 복원, 백업 삭제)과 Velero 1.19(`velero-plugin-for-aws` 1.14. 백업, 복원, 백업 삭제. 볼륨 스냅샷과 파일 시스템 백업은 확인하지 않았습니다)를 확인했습니다(`test/smoke/s3-backup-tools.sh`). mc(MinIO Client)는 MinIO 프로젝트가 보관 처리되어 검증하지 못했습니다.
 
 aws cli:
 
@@ -2740,6 +2929,22 @@ restic:
 export AWS_ACCESS_KEY_ID=<액세스 키 ID> AWS_SECRET_ACCESS_KEY=<비밀 키>
 restic -r s3:http://cc.example:9000/s3-data/restic init
 ```
+
+Velero(`velero-plugin-for-aws`). `s3Url`은 클러스터의 파드가 접속할 수 있는 주소여야 하고, `velero backup logs` 등이 쓰는 미리 서명된 URL 때문에 `velero`를 실행하는 곳에서도 접속할 수 있어야 합니다:
+
+```sh
+velero install --provider aws --plugins velero/velero-plugin-for-aws:v1.14.5 \
+  --bucket s3-data --prefix velero --secret-file ./credentials --use-volume-snapshots=false \
+  --backup-location-config region=us-east-1,s3ForcePathStyle=true,s3Url=http://cc.example:9000
+```
+
+barman-cloud(CloudNativePG는 `endpointURL`과 `destinationPath: s3://s3-data/barman`):
+
+```sh
+barman-cloud-backup --cloud-provider aws-s3 --endpoint-url http://cc.example:9000 s3://s3-data/barman <서버 이름>
+```
+
+덮어쓰고 지우는 도구이므로 버킷의 writePolicy는 `allow`, 키 사용자에게는 편집·삭제 권한이 필요합니다.
 
 Terraform S3 backend(상태 잠금은 `use_lockfile`):
 
@@ -3064,11 +3269,11 @@ blob은 SHA-256 이름만 있고 저장소 경로를 모릅니다. 그래서 blo
 - **저널**: 에셋·패키지 버전·dist-tag 행을 쓰거나 지우는 모든 커밋은 커밋 직후 그 저장소의 blob store에 작은 JSON 레코드를 남깁니다. 위치는 파일 store가 `<store>/meta/journal/YYYY/MM/DD/HH/<나노초>-<난수>.json`, S3·Azure·google store가 `<prefix>/meta/journal/...`입니다. 레코드에는 저장소, 경로, SHA-256 등 체크섬, 크기, Content-Type, 생성·수정 시각, 올린 사람, 포맷의 버전 문서가 들어 있습니다. 시각은 PostgreSQL 서버의 시계라서 여러 노드의 레코드도 커밋 순서대로 정렬됩니다. 쓰기는 비동기라 업로드를 기다리게 하지 않고(측정값: 4 KiB 업로드 평균 0.8 ms에 약 0.05 ms 증가), 저널을 쓰지 못해도 업로드는 성공합니다. 실패는 서버 로그와 `commandcenter_reconcile_journal_writes_total{result="failed"}`에 남습니다. blob store 그룹은 쓰기 가능한 모든 멤버에 같은 레코드를 쓰고, 읽을 때는 모든 멤버의 합집합을 봅니다. 커밋마다 작은 객체가 하나 더 쓰이므로 S3 계열 store는 PUT 요청이 하나 늘어납니다(proxy 캐시 저장 포함).
 - **보관 기간**: 기본 30일이며 `PUT /-/api/recovery`의 `journalRetentionDays`(1~3650)로 바꿉니다. compact 작업이 돌 때 기간이 지난 레코드를 지웁니다. **reconcile은 저널에 남아 있는 것만 되살립니다.** 백업 주기보다 길게 두세요. compact 작업을 끄면 저널도 정리되지 않습니다. `meta/` 아래도 blob과 함께 백업하세요.
 - **복구 모드**: 켜져 있는 동안 모든 노드가 다운로드와 proxy는 그대로 서비스합니다. 업로드와 삭제(모든 포맷, Docker push, 컴포넌트 삭제와 스테이징 API)는 503과 이유를 돌려줍니다. compact, cleanup, `maven.purge-snapshots`, blob store 변경, 그룹 멤버 제거, 가져오기 작업은 돌지 않고 "skipped"로 끝납니다. 준비 상태(`/service/rest/v1/status/writable`)는 바뀌지 않으므로 로드 밸런서에서 노드가 빠지지 않습니다. 설정은 DB에 있어 모든 노드가 곧바로(늦어도 5초 안에) 따릅니다. `GET /-/api/recovery`는 상태와 이 노드의 저널 쓰기 수를 돌려줍니다.
-- **compact와의 관계**: 복원한 DB는 백업 뒤에 올린 blob을 하나도 참조하지 않으므로, compact가 되살릴 수 있는 blob을 지우게 됩니다. 그래서 복구 모드에서는 compact가 돌지 않습니다. 복구 모드가 아니어도 compact는 실행하지 않은 계획이 추가할 blob과, 지난 25시간(최소 나이 1시간 + 24시간) 동안 저널이 마지막으로 올렸다고 기록했지만 DB에 그 행이 없는 blob은 남깁니다. 그보다 오래된 것은 지우므로, 복원하면 다음 compact(기본 매일 03:00) 전에 복구 모드를 켜야 합니다.
+- **compact와의 관계**: 복원한 DB는 백업 뒤에 올린 blob을 하나도 참조하지 않으므로, compact가 되살릴 수 있는 blob을 지우게 됩니다. 그래서 복구 모드에서는 compact가 돌지 않습니다. 복구 모드가 아니어도 compact는 실행하지 않은 계획이 추가할 blob과, 지난 25시간(최소 나이 1시간 + 24시간) 동안 저널이 마지막으로 올렸다고 기록했지만 DB에 그 행이 없는 blob은 남깁니다. 그보다 오래된 것은 지웁니다. 복원한 DB에서는 compact의 다음 실행 시각이 이미 지났으므로, 서버를 그냥 시작하면 30초쯤 뒤 첫 스케줄러 틱에서 compact가 돕니다. 그래서 복원한 뒤에는 아래 절차대로 복구 모드를 켠 채로 시작합니다.
 
 **절차**
 
-1. DB를 백업에서 복원합니다("백업과 복원" 참고). 복원한 DB에는 백업할 때의 설정이 들어 있으므로, 서버를 시작하면 **바로** 복구 모드를 켭니다: `PUT /-/api/recovery {"enabled":true,"message":"10월 29일 백업 복원 중"}`.
+1. 모든 노드를 멈추고 DB를 백업에서 복원합니다("백업과 복원" 참고). 복원한 DB에는 백업할 때의 설정이 들어 있으므로, 모든 노드를 환경 변수 `COMMANDCENTER_RECOVERY_AT_START=true`(또는 설정 파일의 `recovery.atStart: true`)로 시작합니다. 노드는 작업 스케줄러를 시작하기 전에 복구 모드를 켜고 감사 로그에 남깁니다(`settings.update`, 서버 로그 "recovery mode turned on at start"). 이미 켜져 있으면 그대로 둡니다. 환경 변수가 파일보다 우선합니다. 메시지를 남기려면 `PUT /-/api/recovery {"message":"10월 29일 백업 복원 중"}`를 보냅니다. 첫 노드가 이렇게 시작해 복구 모드를 켜기 전에는 복원한 DB에 `commandcenter gc`를 돌리지 마세요. `gc`는 `recovery.atStart`를 보지 않으므로, 복구 모드가 꺼진 복원 DB에서는 백업 뒤에 올린 blob을 지웁니다. 복구 모드가 켜져 있으면 `gc`도 아무것도 지우지 않습니다.
 2. 노드의 큐에 남은 레코드가 쓰이도록 몇 초 기다린 뒤 `blobstore.reconcile-plan` 작업을 만들어 실행합니다. 범위는 `since`(백업 시각보다 조금 이전, RFC 3339), `sinceHours`(기본 24), 또는 저널 전체를 보는 `all`로 정합니다. `blobStore`를 비우면 모든 store를 봅니다. 계획은 아무것도 바꾸지 않습니다.
 3. `GET /-/api/reconcile/plans`로 계획을, `GET /-/api/reconcile/plans/<ID>/items`로 항목을 확인합니다.
    - **ADD**: DB에 없거나 더 오래된 행이고 blob이 있습니다.
@@ -3077,7 +3282,8 @@ blob은 SHA-256 이름만 있고 저장소 경로를 모릅니다. 그래서 blo
    - **CONFLICT**: DB에 저널보다 새로운 행이 있습니다.
    - 저장소가 없어 SKIP이면 같은 이름·포맷·blob store로 만들고 다시 계획합니다.
 4. `blobstore.reconcile-execute` 작업을 `planId`로 실행합니다. 각 행을 트랜잭션 안에서 다시 확인하고 업로드와 같은 코드로 쓰며, 끝나면 바뀐 hosted 저장소의 인덱스 문서(maven-metadata.xml, npm 패키지 문서, helm index.yaml, yum·apt·conda·R·RubyGems 인덱스)를 다시 만듭니다. 실패한 항목은 FAILED로 남고 다시 실행하면 그것만 재시도합니다. 끝난 항목을 두 번 쓰지는 않습니다.
-5. 계획을 한 번 더 만들어 ADD와 DELETE가 0인지 확인한 뒤 복구 모드를 끕니다: `{"enabled":false}`.
+5. 계획을 한 번 더 만들어 ADD와 DELETE가 0인지 확인한 뒤 관리 화면(또는 `PUT /-/api/recovery {"enabled":false}`)에서 복구 모드를 끕니다.
+6. 다음 재시작 전에 `COMMANDCENTER_RECOVERY_AT_START`(또는 `recovery.atStart`)를 뺍니다. 이 스위치는 복구 모드를 켜기만 하고 끄지 않으므로, 남겨 두면 재시작할 때마다 복구 모드가 다시 켜집니다.
 
 **한계**: 저장소의 생성과 삭제는 저널에 남지 않습니다. 이 버전 이전에 올린 파일, 저널 쓰기에 실패한 커밋, 보관 기간이 지난 레코드는 되살릴 수 없습니다. 패키지 행과 dist-tag에는 수정 시각이 없어 충돌을 일부만 알아봅니다. 계획은 다른 노드의 큐에 남은 레코드를 기다리지 않으므로, 복구 모드를 켜고 몇 초 뒤에 계획하세요. 저널 범위의 행마다 최신 레코드를 메모리에 들고 있으므로 바쁜 인스턴스의 30일 전체(`all`)는 수백 MB가 필요할 수 있습니다. `since`를 백업 시각 가까이 두세요.
 
@@ -3256,6 +3462,8 @@ test/smoke/terraform-smoke.sh # terraform, tofu
 test/smoke/import-config-smoke.sh # import-nexus -config: 두 서버의 설정이 같아지는지
 test/smoke/import-content-smoke.sh # import-nexus: 포맷마다 두 서버 사이에 복사한 뒤 실제 클라이언트로 설치
 test/smoke/s3-smoke.sh        # S3 호환 API: aws cli, boto3, s3cmd, rclone, restic, Terraform S3 backend
+test/smoke/s3-backup-tools.sh # S3 호환 API: barman-cloud(PostgreSQL), Velero(k3s, --privileged)
+test/smoke/replication-smoke.sh # 복제 모드: 노드 3대(compose) + HAProxy, 장애·교체, barman-cloud와 Velero(SMOKE_REPLICATION_BACKUP_TOOLS=0이면 뺌)
 test/smoke/purge-smoke.sh     # repository.purge-unused: npm, pip, go, 공개 레지스트리
 test/compat/jenkins.sh        # 실제 도구: Jenkins, Gradle, sbt, nexus3-cli
 test/compat/gradle.sh

@@ -1,0 +1,3 @@
+replicaCount: 3
+database: {existingSecret: commandcenter-database}
+persistence: {accessModes: [ReadWriteMany]}

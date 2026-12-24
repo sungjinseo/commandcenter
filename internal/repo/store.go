@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"commandcenter/internal/blob"
+	"commandcenter/internal/cluster"
 	"commandcenter/internal/config"
 	"commandcenter/internal/logsafe"
 	"commandcenter/internal/meta"
@@ -38,6 +39,12 @@ type Store struct {
 	// with why (SetUnopened): their repositories answer 503 until a later
 	// SyncStores opens them.
 	unopened map[string]string
+	// Peers, when not nil (cluster.replication), are the other replicas a
+	// file store opened by SyncStores or the UI writes to (OpenStoreWith).
+	Peers blob.Peers
+	// Sessions, when not nil (cluster.replication), records which replica
+	// holds each upload session (WatchSessions).
+	Sessions SessionRegistry
 
 	DB  *meta.DB
 	Now func() time.Time
@@ -155,6 +162,13 @@ func StoreRoot(dataDir string, bs meta.BlobStore) string {
 // or for an S3 or azure row the bucket or container it names. A group opens
 // with OpenGroup.
 func OpenStore(dataDir string, bs meta.BlobStore) (*blob.Store, error) {
+	return OpenStoreWith(dataDir, bs, nil)
+}
+
+// OpenStoreWith is OpenStore, but a directory store opens as this node's
+// replica of it, replicated to peers, when peers is not nil. S3, Azure and
+// Google stores are shared already and open as with OpenStore.
+func OpenStoreWith(dataDir string, bs meta.BlobStore, peers blob.Peers) (*blob.Store, error) {
 	root := StoreRoot(dataDir, bs)
 	if bs.Type == meta.BlobStoreGroup {
 		return nil, fmt.Errorf("blob store %q is a group: open it with OpenGroup", bs.Name)
@@ -176,6 +190,9 @@ func OpenStore(dataDir string, bs meta.BlobStore) (*blob.Store, error) {
 			return nil, fmt.Errorf("blob store %q has no google configuration", bs.Name)
 		}
 		return blob.OpenGCS(root, *bs.Google)
+	}
+	if peers != nil {
+		return blob.OpenReplicated(root, bs.Name, peers)
 	}
 	return blob.Open(root)
 }
@@ -319,22 +336,46 @@ func (s *Store) StoreNames() []string {
 	return out
 }
 
-// AddStore adds (or replaces) a live blob store; it is concurrency-safe.
+// AddStore adds (or replaces) a live blob store; it is concurrency-safe. A
+// store it replaces is closed (a replicated one stops, then waits for, its
+// peer uploads) unless it is still live under another name.
 func (s *Store) AddStore(name string, bs *blob.Store) {
 	s.blobMu.Lock()
 	if s.Blobs == nil {
 		s.Blobs = map[string]*blob.Store{}
 	}
+	old := s.Blobs[name]
 	s.Blobs[name] = bs
 	delete(s.unopened, name)
+	if old != nil && old != bs {
+		for _, other := range s.Blobs {
+			if other == old {
+				old = nil
+				break
+			}
+		}
+	} else {
+		old = nil
+	}
 	s.blobMu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	if s.Sessions != nil {
+		bs.OnSessionSwept(s.sessionSwept)
+	}
 }
 
-// RemoveStore removes a live blob store; it is concurrency-safe.
+// RemoveStore removes a live blob store and closes it (a replicated one
+// stops, then waits for, its peer uploads); it is concurrency-safe.
 func (s *Store) RemoveStore(name string) {
 	s.blobMu.Lock()
+	bs := s.Blobs[name]
 	delete(s.Blobs, name)
 	s.blobMu.Unlock()
+	if bs != nil {
+		bs.Close()
+	}
 }
 
 // SyncStores brings the live blob stores in line with the stored rows, which
@@ -376,7 +417,7 @@ func (s *Store) SyncStores(ctx context.Context, dataDir string) error {
 				continue
 			}
 		}
-		bs, err := OpenStore(dataDir, row)
+		bs, err := OpenStoreWith(dataDir, row, s.Peers)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("open blob store %q: %w", row.Name, err))
 			s.SetUnopened(row.Name, err)
@@ -686,4 +727,56 @@ func (s *streamWriter) Write(p []byte) (int, error) {
 		s.err = err
 	}
 	return n, err
+}
+
+// Upload sessions: a Docker chunked upload or an S3 multipart upload keeps
+// its files in the tmp directory of its repository's blob store
+// (blob.Store.SessionPath). In replication mode that directory is the
+// node's own, and the database records which replica holds each session,
+// for the nodes that forward its requests there (cluster.Forwarder).
+
+// SessionRegistry records the upload sessions of this node's replica.
+type SessionRegistry interface {
+	// Start records a new session of repo; info is what the format lists it
+	// with (meta.UploadSession.Info).
+	Start(ctx context.Context, kind, id, repo, info string) error
+	End(ctx context.Context, kind, id string) error
+	List(ctx context.Context, kind, repo string) ([]meta.UploadSession, error) // S3 ListMultipartUploads
+}
+
+// WatchSessions sets Sessions, which the tmp sweep of every live store (and
+// of every store added later) tells about the sessions it removes. Call it
+// before the Store is shared.
+func (s *Store) WatchSessions(reg SessionRegistry) {
+	s.Sessions = reg
+	s.blobMu.RLock()
+	defer s.blobMu.RUnlock()
+	for _, bs := range s.Blobs {
+		bs.OnSessionSwept(s.sessionSwept)
+	}
+}
+
+// sessionSwept forgets the session the tmp sweep removed: ses-s3-<id>.json
+// is an S3 upload's sidecar (s3api), ses-<id>.json a Docker session's.
+func (s *Store) sessionSwept(name string) {
+	kind, id := cluster.KindDocker, name
+	if rest, ok := strings.CutPrefix(name, "s3-"); ok {
+		kind, id = cluster.KindS3, rest
+	}
+	s.EndSession(kind, id)
+}
+
+// EndSession forgets a session that ended (finished, cancelled, expired);
+// without Sessions it does nothing. A failure is logged: the row left
+// behind sends the session's later requests to this node, which answers
+// that it does not know the session, as it would have.
+func (s *Store) EndSession(kind, id string) {
+	if s.Sessions == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := s.Sessions.End(ctx, kind, id); err != nil {
+		slog.Warn("could not forget an upload session", "kind", kind, "id", id, "err", logsafe.Err(err))
+	}
 }

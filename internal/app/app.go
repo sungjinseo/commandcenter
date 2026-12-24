@@ -20,6 +20,7 @@ import (
 	"commandcenter/internal/auth"
 	"commandcenter/internal/blob"
 	"commandcenter/internal/cleanup"
+	"commandcenter/internal/cluster"
 	"commandcenter/internal/config"
 	"commandcenter/internal/events"
 	"commandcenter/internal/format/apt"
@@ -51,7 +52,7 @@ import (
 	"commandcenter/internal/metrics"
 	"commandcenter/internal/nexusapi"
 	"commandcenter/internal/proxy"
-	"commandcenter/internal/replication"
+	pullrepl "commandcenter/internal/replication"
 	"commandcenter/internal/repo"
 	"commandcenter/internal/resolve"
 	"commandcenter/internal/s3api"
@@ -71,7 +72,10 @@ type App struct {
 	Auth     *auth.Authenticator
 	Registry *repo.Registry
 	Handler  http.Handler
-	S3       http.Handler      // the S3-compatible API (s3api.Handler), served on Config.S3.Listen; nil while that is empty
+	S3       http.Handler // the S3-compatible API (s3api.Handler), served on Config.S3.Listen; nil while that is empty
+	// Internal is the API the replicas call each other on (cluster.NewServer),
+	// served on Config.Cluster.Listen; nil without cluster.replication.
+	Internal http.Handler
 	Metrics  *metrics.Recorder // download and request counters; flushed by Serve
 	Mail     *mail.Sender      // failure and test e-mail; Close drains its queue
 	Events   *events.Recorder  // activity events; written by a goroutine that Close stops
@@ -87,6 +91,8 @@ type App struct {
 	// every start), in every log record ("node") and in the metrics.
 	Node   string
 	member *meta.Member // the node's registration: Join (AsServer, or Serve) until Serve returns
+	repl   *replication // this node's replica of the file blob stores; nil without cluster.replication
+	repair *repairer    // fills and cleans repl's disk while Serve runs; nil without cluster.replication
 	log    *slog.Logger
 
 	// syncNodes's requests waiting for answers, by id, and answerSync's
@@ -182,9 +188,22 @@ func New(cfg *config.Config, log *slog.Logger, opts ...Option) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := useSecretKey(cfg, log, db); err != nil {
+	key, err := useSecretKey(cfg, log, db)
+	if err != nil {
 		db.Close()
 		return nil, err
+	}
+	// Replication: the key and the replica id first, then the node joins
+	// (a replica is held by a live node) and registers the replica, then
+	// the stores open replicated.
+	var repl *replication
+	var peers blob.Peers // nil (not a nil *replication): stores open as before
+	if cfg.Cluster.Replication {
+		if repl, err = newReplication(cfg, db, node, key, log); err != nil {
+			db.Close()
+			return nil, err
+		}
+		peers = repl
 	}
 	var member *meta.Member
 	if o.serve {
@@ -193,20 +212,52 @@ func New(cfg *config.Config, log *slog.Logger, opts ...Option) (*App, error) {
 			return nil, err
 		}
 	} // db.Close leaves the registry on the error returns below
-	blobs, unopened, err := openBlobStores(cfg, db, log)
-	if err != nil {
+	fail := func(err error) (*App, error) {
+		if repl != nil && member != nil { // the replica stays free for the node that should have it
+			member.Leave(context.Background())
+		}
 		db.Close()
 		return nil, err
 	}
-	a, err := build(cfg, log, blobs, db, o, node)
+	if repl != nil {
+		if member != nil {
+			err = repl.register(context.Background())
+		} else { // a CLI command beside the node serving this replica
+			err = repl.refresh(context.Background())
+		}
+		if err != nil {
+			return fail(err)
+		}
+	}
+	blobs, unopened, err := openBlobStores(cfg, db, peers, log)
 	if err != nil {
-		db.Close()
-		return nil, err
+		return fail(err)
+	}
+	a, err := build(cfg, log, blobs, repl, db, o, node)
+	if err != nil {
+		return fail(err)
 	}
 	for name, err := range unopened {
 		a.Store.SetUnopened(name, err)
 	}
 	a.member = member
+	if repl != nil {
+		a.repl = repl
+		a.repair = newRepairer(a, repl)
+		// The requests of an upload session another replica holds go there,
+		// and the ones forwarded here reach the handler the client called.
+		a.Handler = repl.forwarder("public", cluster.DockerSessionOf, a.Handler)
+		apis := map[string]http.Handler{"public": a.Handler}
+		if a.S3 != nil {
+			a.S3 = repl.forwarder("s3", cluster.S3SessionOf, a.S3)
+			apis["s3"] = a.S3
+		}
+		a.Internal = repl.handler(a.Store, cluster.ForwardTarget(apis))
+		a.UI.Replication = replicationAdmin{a}
+		a.UI.BlobReplica = replicationAdmin{a}
+		a.Tasks.BlobReplica = replicationAdmin{a}
+		repl.start()
+	}
 	return a, nil
 }
 
@@ -258,34 +309,34 @@ const secretKeyEnv = "COMMANDCENTER_SECRET_KEY"
 // it is the key the database was started with (the same on every node,
 // meta.DB.CheckSecretKey) and seals the secrets still stored in
 // plain text. Without a key secrets stay plain text, as before, and one
-// warning says so. The key is never logged.
-func useSecretKey(cfg *config.Config, log *slog.Logger, db *meta.DB) error {
+// warning says so. The key is never logged; it is returned (nil if none).
+func useSecretKey(cfg *config.Config, log *slog.Logger, db *meta.DB) ([]byte, error) {
 	key, err := secretKey(cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if key != nil {
 		if err := db.SetSecretKey(key); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := db.CheckSecretKey(context.Background()); err != nil {
-		return err
+		return nil, err
 	}
 	if key == nil {
 		log.Warn("no secret key is configured: the SMTP password, the LDAP bind password, proxy remoteAuth " +
 			"credentials and the key that signs Docker and Conan tokens are stored in the database in plain text; set " +
 			secretKeyEnv + " or secretKeyFile to encrypt them")
-		return nil
+		return nil, nil
 	}
 	n, err := db.SealSecrets(context.Background())
 	if err != nil {
-		return fmt.Errorf("stored secrets: %w", err)
+		return nil, fmt.Errorf("stored secrets: %w", err)
 	}
 	if n > 0 {
 		log.Info("encrypted the stored secrets that were plain text", "rows", n)
 	}
-	return nil
+	return key, nil
 }
 
 // tokenKey returns the key that signs the Docker and Conan bearer tokens:
@@ -376,8 +427,9 @@ func RotateSecretKey(cfg *config.Config, newKeyFile string) (resealed, plain int
 // the name→store map used for routing and garbage collection. The default
 // store is always present. Any other store that does not open is logged and
 // returned in unopened instead, so the node starts: its repositories answer
-// 503, and the store opens on a later SyncStores once it can.
-func openBlobStores(cfg *config.Config, db *meta.DB, log *slog.Logger) (stores map[string]*blob.Store, unopened map[string]error, err error) {
+// 503, and the store opens on a later SyncStores once it can. With peers
+// (replication) the file stores open replicated.
+func openBlobStores(cfg *config.Config, db *meta.DB, peers blob.Peers, log *slog.Logger) (stores map[string]*blob.Store, unopened map[string]error, err error) {
 	ctx := context.Background()
 	if err := db.SeedBlobStore(ctx, repo.DefaultStore, cfg.DataDir); err != nil {
 		return nil, nil, fmt.Errorf("seed default blob store: %w", err)
@@ -403,7 +455,7 @@ func openBlobStores(cfg *config.Config, db *meta.DB, log *slog.Logger) (stores m
 			groups = append(groups, bs)
 			continue
 		}
-		s, err := repo.OpenStore(cfg.DataDir, bs)
+		s, err := repo.OpenStoreWith(cfg.DataDir, bs, peers)
 		if err != nil {
 			if err := failed(bs, err); err != nil {
 				return nil, nil, err
@@ -421,7 +473,7 @@ func openBlobStores(cfg *config.Config, db *meta.DB, log *slog.Logger) (stores m
 		stores[bs.Name] = s
 	}
 	if stores[repo.DefaultStore] == nil { // defensive: the seed guarantees it
-		s, err := blob.Open(cfg.DataDir)
+		s, err := repo.OpenStoreWith(cfg.DataDir, meta.BlobStore{Name: repo.DefaultStore}, peers)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open default blob store: %w", err)
 		}
@@ -430,13 +482,20 @@ func openBlobStores(cfg *config.Config, db *meta.DB, log *slog.Logger) (stores m
 	return stores, unopened, nil
 }
 
-func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, db *meta.DB, o options, node string) (*App, error) {
+// build wires the components over the opened blob stores; repl is nil
+// without replication.
+func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, repl *replication, db *meta.DB, o options, node string) (*App, error) {
 	hasStore := func(name string) bool { return blobs[name] != nil } // before the map is shared
 	defs, err := loadRepositories(cfg, log, db, hasStore)
 	if err != nil {
 		return nil, err
 	}
 	store := &repo.Store{Blobs: blobs, DB: db, Now: time.Now}
+	if repl != nil {
+		store.Peers = repl // the file stores another node creates open replicated too
+		repl.store = store // its hourly pass sweeps their tmp/
+		store.WatchSessions(sessionRegistry{repl})
+	}
 	// Every commit of content rows is journaled into its blob store, from
 	// the first write on (before anything that writes starts).
 	store.Journal = repo.NewJournal(store, node, log)
@@ -720,6 +779,9 @@ func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, d
 	// MaxUpload is only the fallback for a Server without Auth; the live
 	// maxUploadMiB setting is what is enforced.
 	nexus := &nexusapi.Handler{Repos: registry, Auth: authn, DB: db, BaseURL: baseURL, UI: webUI, TempDir: cfg.DataDir, Store: store}
+	if repl != nil {
+		nexus.Quorum = repl.HasQuorum // writable needs enough live replicas
+	}
 	// Staging selects components with the search API's matching and moves
 	// them with the format handlers that can take one in.
 	webUI.FindComponents = nexus.Find
@@ -753,7 +815,7 @@ func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, d
 	// HEAD that fills the cache: the server's checks and the format handler
 	// apply, and nothing is read back from the blob store or counted as a
 	// download.
-	taskSvc.Replication = &replication.Service{DB: db, Store: store, Fetcher: fetcher,
+	taskSvc.Replication = &pullrepl.Service{DB: db, Store: store, Fetcher: fetcher,
 		Prefetch: func(ctx context.Context, rp *repo.Repository, p, actor string) int {
 			if actor == "" {
 				actor = "system"
@@ -939,6 +1001,30 @@ func warnUnknownRoleRepos(log *slog.Logger, a *auth.Snapshot, s *repo.Snapshot) 
 	}
 }
 
+// recoveryAtStart turns recovery mode on (recovery.atStart), unless it is
+// on already: every node of a cluster does at start, so it is idempotent.
+// It never turns recovery mode off.
+func (a *App) recoveryAtStart(ctx context.Context) error {
+	rm, err := a.DB.LoadRecoveryMode(ctx)
+	if err != nil {
+		return fmt.Errorf("recovery.atStart: reading the recovery mode: %w", err)
+	}
+	if rm.Enabled {
+		a.log.Info("recovery mode is on (recovery.atStart)")
+		return nil
+	}
+	rm = meta.RecoveryMode{Enabled: true, Since: time.Now().UTC().Truncate(time.Second), By: events.System,
+		Message: "turned on at start (recovery.atStart)"}
+	if err := a.DB.SetRecoveryMode(ctx, rm); err != nil {
+		return fmt.Errorf("recovery.atStart: turning recovery mode on: %w", err)
+	}
+	if a.Tasks != nil && a.Tasks.Events != nil {
+		repo.EmitContext(ctx, a.Tasks.Events, "settings.update", events.System, "", "recoveryMode", "on")
+	}
+	a.log.Warn("recovery mode turned on at start", "by", "recovery.atStart")
+	return nil
+}
+
 // shutdownTimeout bounds how long Serve drains requests once ctx is cancelled.
 // docker-compose.yml's stop_grace_period must be longer, or Docker kills the
 // process mid-drain (TestComposeStopGracePeriod).
@@ -964,6 +1050,24 @@ func (a *App) Serve(ctx context.Context) error {
 		a.member = m
 	}
 	defer a.member.Leave(context.Background())
+	if a.Config.Recovery.AtStart {
+		// Before the scheduler and the repair: a restored database's compact
+		// is due at the first tick.
+		if err := a.recoveryAtStart(ctx); err != nil {
+			return err
+		}
+	}
+	if a.repl != nil {
+		if err := a.repl.register(ctx); err != nil { // New did not join
+			return err
+		}
+		// After the listeners and the tasks stopped, before the node leaves:
+		// the stores finish their peer uploads, then the replica is free.
+		defer a.repl.close(a.Store)
+		// The repair stops before the stores close.
+		a.repair.start()
+		defer a.repair.close()
+	}
 	srv := newHTTPServer(a.Handler)
 	// The counters are flushed periodically; the final flush runs on every way
 	// out, after the server stopped taking requests.
@@ -1016,10 +1120,6 @@ func (a *App) Serve(ctx context.Context) error {
 	a.Tasks.Start(ctx)
 	defer a.Tasks.Stop()
 	a.Webhooks.Deliver()
-	ln, err := net.Listen("tcp", a.Config.Listen)
-	if err != nil {
-		return err
-	}
 	conns := connLimit(sysinfo.MemoryLimit(), debug.SetMemoryLimit(-1))
 	if conns < maxConns {
 		a.log.Info("connections limited by the container's memory limit", "connections", conns)
@@ -1029,6 +1129,30 @@ func (a *App) Serve(ctx context.Context) error {
 	if a.S3 != nil {
 		s3conns = conns / 4
 		conns -= s3conns
+	}
+	// The internal port first: the other replicas write to this one as soon
+	// as it is registered.
+	var internal *http.Server
+	if a.Internal != nil {
+		iln, err := a.repl.listen(a.Config.Cluster.Listen)
+		if err != nil {
+			return fmt.Errorf("cluster.listen: %w", err)
+		}
+		internal = newInternalServer(a.Internal)
+		// The public port's budget again: the replicas' blob copies and the
+		// uploads they forward hold socket memory as the clients' do.
+		iln = server.LimitConns(internal, iln, conns)
+		defer internal.Close() // on the error returns; a no-op after Shutdown
+		go func() {
+			a.log.Info("listening", "addr", a.Config.Cluster.Listen, "api", "cluster")
+			if err := internal.Serve(iln); !errors.Is(err, http.ErrServerClosed) {
+				a.log.Error("the internal port stopped; the other replicas cannot reach this one", "err", logsafe.Err(err))
+			}
+		}()
+	}
+	ln, err := net.Listen("tcp", a.Config.Listen)
+	if err != nil {
+		return err
 	}
 	ln = server.LimitConns(srv, sockBufListener{ln, false}, conns)
 	errc := make(chan error, 2)
@@ -1078,6 +1202,11 @@ func (a *App) Serve(ctx context.Context) error {
 	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	if internal != nil { // last: the other replicas write here while this node drains
+		if err := internal.Shutdown(sctx); err != nil {
+			internal.Close()
+		}
+	}
 	return nil
 }
 
@@ -1112,6 +1241,17 @@ func newHTTPServer(h http.Handler) *http.Server {
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    maxHeaderBytes,
+	}
+}
+
+// newInternalServer is the HTTP server of the internal port. Its clients are
+// the other replicas, whose transfers the handlers bound.
+func newInternalServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    maxHeaderBytes,
 	}
 }
@@ -1296,15 +1436,12 @@ func (a *App) GCStore(ctx context.Context, storeName string, minAge time.Duratio
 	if g := a.Store.GroupOf(storeName); g != "" {
 		return 0, 0, fmt.Errorf("blob store %q is a member of the group %q: compact the group", storeName, g)
 	}
-	// Read now, not cached: another node may have just turned it on.
-	if rm, err := a.DB.LoadRecoveryMode(ctx); err != nil {
-		return 0, 0, err
-	} else if rm.Enabled {
-		return 0, 0, errRecoveryGC
-	}
-	keep, err := a.reconcileKeep(ctx, bs, minAge)
+	inUse, skip, err := a.gcInUse(ctx, storeName, minAge)
 	if err != nil {
 		return 0, 0, err
+	}
+	if skip {
+		return 0, 0, errRecoveryGC
 	}
 	defer a.pruneJournal(ctx, storeName, bs)
 	// The walk below sees only blobs; temp files a killed process left are swept here.
@@ -1312,20 +1449,6 @@ func (a *App) GCStore(ctx context.Context, storeName string, minAge time.Duratio
 		a.log.Warn("could not sweep stale temp files", "blobStore", storeName, "removed", n, "err", logsafe.Err(err))
 	} else if n > 0 {
 		a.log.Info("removed stale temp files", "blobStore", storeName, "removed", n)
-	}
-	inUse := func(sha string) (bool, error) { return a.DB.BlobInUse(ctx, sha) }
-	if storeName != repo.DefaultStore {
-		repos := a.gcScope(storeName)
-		inUse = func(sha string) (bool, error) { return a.DB.BlobInUseInRepos(ctx, sha, repos) }
-	}
-	if len(keep) > 0 { // what a reconcile plan may add
-		inDB := inUse
-		inUse = func(sha string) (bool, error) {
-			if keep[sha] {
-				return true, nil
-			}
-			return inDB(sha)
-		}
 	}
 	cutoff := time.Now().Add(-minAge)
 	cfg, isGroup := bs.Group()
@@ -1350,8 +1473,51 @@ func (a *App) GCStore(ctx context.Context, storeName string, minAge time.Duratio
 	return removed, freed, errors.Join(errs...)
 }
 
+// gcInUse decides what compaction of the store (a top-level store or a
+// group, not a member) keeps: inUse reports whether a blob is referenced
+// in the store's scope (gcScope; the default store keeps every blob any
+// asset references) or kept by the reconcile journal and pending reconcile
+// plans (reconcileKeep, over minAge plus gcJournalWindow). skip is true when
+// nothing may be deleted at all (recovery mode). Every path that deletes
+// blobs no asset references decides with it.
+func (a *App) gcInUse(ctx context.Context, storeName string, minAge time.Duration) (inUse func(sha string) (bool, error), skip bool, err error) {
+	bs := a.Store.StoreByName(storeName)
+	if bs == nil {
+		return nil, false, fmt.Errorf("unknown blob store %q", storeName)
+	}
+	// Read now, not cached: another node may have just turned it on.
+	if rm, err := a.DB.LoadRecoveryMode(ctx); err != nil {
+		return nil, false, err
+	} else if rm.Enabled {
+		return nil, true, nil
+	}
+	keep, err := a.reconcileKeep(ctx, bs, minAge)
+	if err != nil {
+		return nil, false, err
+	}
+	inUse = func(sha string) (bool, error) { return a.DB.BlobInUse(ctx, sha) }
+	if storeName != repo.DefaultStore {
+		repos := a.gcScope(storeName)
+		inUse = func(sha string) (bool, error) { return a.DB.BlobInUseInRepos(ctx, sha, repos) }
+	}
+	if len(keep) > 0 { // what a reconcile plan may add
+		inDB := inUse
+		inUse = func(sha string) (bool, error) {
+			if keep[sha] {
+				return true, nil
+			}
+			return inDB(sha)
+		}
+	}
+	return inUse, false, nil
+}
+
 // gcWalk removes the blobs of bs that are older than cutoff and not inUse.
+// On a replicated store the walk and the re-check see this node's copy, and
+// the removal reaches every replica whose own copy is older than cutoff (one
+// a dedup upload refreshed since stays); the counts are this node's.
 func gcWalk(bs *blob.Store, inUse func(string) (bool, error), cutoff time.Time) (int, int64, error) {
+	local := bs.LocalOnly() // a replicated Stat may answer for a peer's copy
 	removed, freed := 0, int64(0)
 	err := bs.Walk(func(sha string, mod time.Time) error {
 		if mod.After(cutoff) {
@@ -1363,7 +1529,7 @@ func gcWalk(bs *blob.Store, inUse func(string) (bool, error), cutoff time.Time) 
 		}
 		// Re-check right before removal: a concurrent upload may have refreshed
 		// the blob or recorded an asset since the walk saw it.
-		info, err := bs.Stat(sha)
+		info, err := local.Stat(sha)
 		if errors.Is(err, blob.ErrNotFound) {
 			return nil
 		}
@@ -1377,7 +1543,7 @@ func gcWalk(bs *blob.Store, inUse func(string) (bool, error), cutoff time.Time) 
 		if err != nil || used {
 			return err
 		}
-		if err := bs.Remove(sha); err != nil {
+		if err := bs.RemoveIfOlder(sha, cutoff); err != nil {
 			return err
 		}
 		removed, freed = removed+1, freed+info.Size
@@ -1388,6 +1554,12 @@ func gcWalk(bs *blob.Store, inUse func(string) (bool, error), cutoff time.Time) 
 
 // Close stops the event writer (it drains its queue first) and closes the database.
 func (a *App) Close() error {
+	if a.repl != nil { // as Serve leaves, when it did not run
+		a.repl.close(a.Store)
+		if a.member != nil {
+			a.member.Leave(context.Background())
+		}
+	}
 	a.Store.Journal.Close() // writes the records still queued
 	a.Mail.Close()          // may still record a failed send as an event
 	a.Webhooks.Close()

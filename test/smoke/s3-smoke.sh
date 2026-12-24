@@ -31,7 +31,8 @@ name="${SMOKE_NAME:-commandcenter-s3-smoke-$$}"
 net="$name-net"
 vol="$name-data"
 mib="${SMOKE_S3_MIB:-1024}"
-. test/postgres.sh
+image=commandcenter:smoke-s3
+. test/smoke/s3-lib.sh
 
 cleanup() {
   docker rm -f -v "$name" "$name-b" "$name-pg" "$name-tls" "$name-py" "$name-c" "$name-tf" >/dev/null 2>&1 || true
@@ -43,9 +44,7 @@ trap cleanup EXIT
 cleanup
 rm -rf "$work" && mkdir -p "$work/tf" && chmod 777 "$work" "$work/tf"
 
-docker build -q -t commandcenter:smoke-s3 . >/dev/null
-hash="$(printf 'smoke-pass\n' | docker run --rm -i commandcenter:smoke-s3 hash-password)"
-secret="$(head -c 32 /dev/urandom | base64)"
+s3_image
 
 cat > "$work/config.yaml" <<EOF
 anonymousRead: false
@@ -65,32 +64,12 @@ EOF
 chmod 644 "$work/config.yaml"
 printf 's3.smoke.test {\n\ttls internal\n\treverse_proxy commandcenter:9000\n}\n' > "$work/Caddyfile"
 
-docker network create "$net" >/dev/null
-docker volume create "$vol" >/dev/null
-docker run --rm -v "$vol:/data" --entrypoint chown alpine:3.20 65532:65532 /data
-start_postgres
-node() { # node NAME ALIAS: a server on the shared volume
-  docker run -d --name "$1" --network "$net" --network-alias "$2" --memory 128m \
-    -e COMMANDCENTER_DATABASE_URL="$pg_url" -e COMMANDCENTER_SECRET_KEY="$secret" -v "$vol:/data" \
-    -v "$root/$work/config.yaml:/etc/commandcenter/config.yaml:ro" commandcenter:smoke-s3 >/dev/null
-}
-ready() {
-  for _ in $(seq 30); do docker exec "$1" commandcenter healthcheck >/dev/null 2>&1 && return; sleep 1; done
-  echo "FAIL: $1 did not become ready"; docker logs "$1"; exit 1
-}
-node "$name" commandcenter
-ready "$name"
-node "$name-b" commandcenter-b # after a: the first start imports the configuration
-ready "$name-b"
+s3_backend
+s3_node "$name" commandcenter
+s3_node "$name-b" commandcenter-b # after a: the first start imports the configuration
 docker run -d --name "$name-tls" --network "$net" --network-alias s3.smoke.test --memory 128m \
   -v "$root/$work/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine >/dev/null
 
-curl_() { docker run --rm --network "$net" -v "$root/$work:/work" curlimages/curl:8.23.0 "$@"; }
-# key USER: an S3 access key made by USER, as "id secret"
-key() {
-  curl_ -fsS -u "$1:smoke-pass" -H 'X-Command-Center-UI: 1' -X POST http://commandcenter:8081/-/api/s3keys |
-    sed -n 's/.*"accessKeyId":"\([^"]*\)".*"secretAccessKey":"\([^"]*\)".*/\1 \2/p'
-}
 read -r ID SECRET <<<"$(key ci)"
 read -r RID RSECRET <<<"$(key reader)"
 read -r XID XSECRET <<<"$(key ci)"

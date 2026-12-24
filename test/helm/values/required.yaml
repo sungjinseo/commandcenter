@@ -1,0 +1,3 @@
+config:
+  baseURL: https://repo.example.com
+  adminPasswordHash: '$2a$10$7EqJtq98hPqEX7fNZaFWoO5bSrV1DmUFq3mvUvVeUoNhLKq0L5k1e'   # well-formed bcrypt test value; the schema checks the shape

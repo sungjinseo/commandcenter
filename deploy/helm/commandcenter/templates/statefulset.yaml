@@ -7,6 +7,15 @@ metadata:
   labels:
     {{- include "commandcenter.labels" . | nindent 4 }}
 spec:
+  {{- if include "commandcenter.replication" . }}
+  # Blob replication: every pod has a claim of its own (the template below) and copies the blobs
+  # to the others. Parallel starts them together, so that the write quorum forms; a rollout still
+  # replaces one pod at a time, as the PodDisruptionBudget lets a drain take one.
+  replicas: {{ include "commandcenter.replicas" . }}
+  podManagementPolicy: Parallel
+  # The headless Service: <pod>.<fullname>-replicas.<namespace>.svc is each pod's advertise URL.
+  serviceName: {{ include "commandcenter.peerService" . }}
+  {{- else }}
   # replicaCount 1: a second pod would get its own empty volume. A StatefulSet stops the old pod
   # before it starts the new one, so the pod's volume is never mounted twice. More pods (one
   # ReadWriteMany volume) are deployment.yaml.
@@ -17,6 +26,7 @@ spec:
   # Immutable, like serviceName, selector and volumeClaimTemplates.
   podManagementPolicy: Parallel
   serviceName: {{ include "commandcenter.fullname" . }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "commandcenter.selectorLabels" . | nindent 6 }}

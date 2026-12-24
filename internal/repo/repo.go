@@ -215,6 +215,8 @@ func StatusOf(err error) int {
 	var ve *ValidationError
 	var tooBig *http.MaxBytesError
 	switch {
+	case errors.Is(err, blob.ErrNoQuorum): // first: never a 404 or 507 of a cause it carries
+		return http.StatusServiceUnavailable
 	case errors.As(err, &e):
 		return e.Status
 	case errors.As(err, &ve):
@@ -248,6 +250,9 @@ func ErrorMessage(r *http.Request, err error) (int, string) {
 		slog.Error("request failed", "id", r.Header.Get("X-Request-Id"), "method", r.Method, "path", logsafe.Path(r.URL.Path), "err", logsafe.Err(err))
 		if status == http.StatusInternalServerError {
 			msg = "internal error (request id " + r.Header.Get("X-Request-Id") + ")"
+		}
+		if errors.Is(err, blob.ErrNoQuorum) { // not the replicas' addresses
+			msg = blob.ErrNoQuorum.Error() + "; try again later"
 		}
 	}
 	return status, msg

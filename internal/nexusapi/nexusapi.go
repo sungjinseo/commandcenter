@@ -55,6 +55,9 @@ type Handler struct {
 	// TempDir holds the files of a component upload while it is processed;
 	// "" is the system's.
 	TempDir string
+	// Quorum, when not nil (cluster.replication), reports whether enough
+	// replicas are alive to store a write: writable needs it too.
+	Quorum func() bool
 
 	once sync.Once
 	mux  *http.ServeMux // this API
@@ -1429,11 +1432,14 @@ func (h *Handler) ownComponent(ctx context.Context, rp *repo.Repository, p strin
 // statusWritable is the readiness check (Kubernetes, load balancers): 200
 // while the node should take requests (meta.DB.Ready: the database answers,
 // the node is not draining, its schema is compatible and
-// its lock connection and listener are up), else 503.
+// its lock connection and listener are up), else 503. With replication it
+// is 503 too while too few replicas are alive to store a write; the
+// readiness of a replicated node is GET /-/api/status/ready, which keeps
+// it serving downloads meanwhile.
 func (h *Handler) statusWritable(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	if err := h.DB.Ready(ctx); err != nil {
+	if err := h.DB.Ready(ctx); err != nil || h.Quorum != nil && !h.Quorum() {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

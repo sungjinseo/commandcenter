@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"commandcenter/internal/blob"
 	"commandcenter/internal/logsafe"
 	"commandcenter/internal/repo"
 )
@@ -56,8 +57,11 @@ func asS3Error(err error) *s3Error {
 		status, code = http.StatusInternalServerError, "InternalError"
 	}
 	msg := err.Error()
-	if status == http.StatusInternalServerError {
+	switch {
+	case status == http.StatusInternalServerError:
 		msg = "internal error"
+	case errors.Is(err, blob.ErrNoQuorum): // not the replicas' addresses
+		msg = blob.ErrNoQuorum.Error() + "; try again later"
 	}
 	return &s3Error{status: status, code: code, msg: msg}
 }

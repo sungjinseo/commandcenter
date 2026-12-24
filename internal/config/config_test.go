@@ -669,3 +669,157 @@ func TestValidateDefinitionMergeMembers(t *testing.T) {
 		}
 	}
 }
+
+func TestClusterConfig(t *testing.T) {
+	t.Setenv(ClusterAdvertiseURLEnv, "")
+	t.Setenv(ClusterReplicationEnv, "")
+	t.Setenv(ClusterListenEnv, "")
+
+	c, err := Parse([]byte("{}\n"))
+	if err != nil || c.Cluster.Replication {
+		t.Fatalf("no section: %+v %v", c.Cluster, err)
+	}
+	if c.Cluster.Listen != ":8082" || c.Cluster.RepairEvery != Duration(24*time.Hour) || c.Cluster.RepairRateMiB != 100 {
+		t.Fatalf("defaults = %+v", c.Cluster)
+	}
+	// repairRateMiB defaults to 100 only when absent: 0 is unlimited.
+	for doc, want := range map[string]int{"cluster: {listen: \":8081\"}\n": 100, "cluster: {repairRateMiB: 0}\n": 0} {
+		if c, err := Parse([]byte(doc)); err != nil || c.Cluster.RepairRateMiB != want {
+			t.Fatalf("%q: repairRateMiB %d (%v), want %d", doc, c.Cluster.RepairRateMiB, err, want)
+		}
+	}
+	// With replication off the other keys are not checked.
+	if _, err := Parse([]byte("cluster: {listen: \":8081\"}\n")); err != nil {
+		t.Fatalf("off, same port: %v", err)
+	}
+	if _, err := Parse([]byte("cluster: {advertiseURL: nope, repairRateMiB: -1, tls: {certFile: c.pem}}\n")); err != nil {
+		t.Fatalf("off: %v", err)
+	}
+
+	c, err = Parse([]byte(`
+cluster:
+  replication: true
+  listen: ":9100"
+  advertiseURL: "https://cc-1.internal:9100/"
+  tls: {certFile: c.pem, keyFile: k.pem, caFile: ca.pem}
+  repairEvery: 1h
+  repairRateMiB: 5
+`))
+	if err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	want := Cluster{Replication: true, Listen: ":9100", AdvertiseURL: "https://cc-1.internal:9100",
+		TLS:         ClusterTLS{CertFile: "c.pem", KeyFile: "k.pem", CAFile: "ca.pem"},
+		RepairEvery: Duration(time.Hour), RepairRateMiB: 5}
+	if c.Cluster != want {
+		t.Fatalf("set = %+v, want %+v", c.Cluster, want)
+	}
+
+	const on = "cluster:\n  replication: true\n"
+	const ok = on + "  advertiseURL: http://cc-1:8082\n"
+	for name, bad := range map[string]struct{ yaml, want string }{
+		"no url":       {on, "cluster.advertiseURL is required with cluster.replication"},
+		"relative":     {on + "  advertiseURL: cc-1:8082\n", "cluster.advertiseURL must be"},
+		"path only":    {on + "  advertiseURL: /cc\n", "cluster.advertiseURL must be"},
+		"other scheme": {on + "  advertiseURL: ftp://cc-1\n", "cluster.advertiseURL must be"},
+		"no host":      {on + "  advertiseURL: \"http://\"\n", "cluster.advertiseURL must be"},
+		"no hostname":  {on + "  advertiseURL: http://:8082\n", "cluster.advertiseURL must be"},
+		"user info":    {on + "  advertiseURL: http://u:hunter2@cc-1:8082\n", "cluster.advertiseURL must be"},
+		"query":        {on + "  advertiseURL: http://cc-1:8082?a=1\n", "cluster.advertiseURL must be"},
+		"empty query":  {on + "  advertiseURL: http://cc-1:8082?\n", "cluster.advertiseURL must be"},
+		"fragment":     {on + "  advertiseURL: \"http://cc-1:8082#x\"\n", "cluster.advertiseURL must be"},
+		"on listen":    {ok + "  listen: \":8081\"\n", "cluster.listen must differ from listen and s3.listen"},
+		"set listen":   {ok + "listen: \":8082\"\n", "cluster.listen must differ from listen and s3.listen"},
+		"on s3.listen": {ok + "s3: {listen: \":8082\"}\n", "cluster.listen must differ from listen and s3.listen"},
+		"cert only":    {ok + "  tls: {certFile: c.pem}\n", "cluster.tls.certFile and cluster.tls.keyFile"},
+		"key only":     {ok + "  tls: {keyFile: k.pem}\n", "cluster.tls.certFile and cluster.tls.keyFile"},
+		"repair off":   {ok + "  repairEvery: 0s\n", "cluster.repairEvery"},
+		"repair never": {ok + "  repairEvery: \"-1\"\n", "cluster.repairEvery"},
+		"rate":         {ok + "  repairRateMiB: -1\n", "cluster.repairRateMiB"},
+	} {
+		_, err := Parse([]byte(bad.yaml))
+		if err == nil || !strings.Contains(err.Error(), bad.want) {
+			t.Errorf("%s: %v, want %q", name, err, bad.want)
+		} else if strings.Contains(err.Error(), "hunter2") || strings.Contains(err.Error(), "cc-1") {
+			t.Errorf("%s: error repeats the URL: %v", name, err)
+		}
+	}
+
+	// The environment variable wins over the file, and is checked like it.
+	t.Setenv(ClusterAdvertiseURLEnv, "http://pod-0.cc:8082")
+	for _, y := range []string{on, ok} {
+		if c, err := Parse([]byte(y)); err != nil || c.Cluster.AdvertiseURL != "http://pod-0.cc:8082" {
+			t.Fatalf("env: %+v %v", c, err)
+		}
+	}
+	t.Setenv(ClusterAdvertiseURLEnv, "http://pod-0.cc:8082/")
+	if c, err := Parse([]byte(on)); err != nil || c.Cluster.AdvertiseURL != "http://pod-0.cc:8082" {
+		t.Fatalf("env trailing slash: %+v %v", c, err)
+	}
+	t.Setenv(ClusterAdvertiseURLEnv, "pod-0:8082")
+	if _, err := Parse([]byte(ok)); err == nil || !strings.Contains(err.Error(), "cluster.advertiseURL must be") {
+		t.Fatalf("bad env: %v", err)
+	}
+}
+
+// The Helm chart turns replication on through the environment, so that a
+// config.yaml of the user's own (config.existingSecret) needs no cluster
+// section: the variables win over the file, and are checked like it.
+func TestClusterEnv(t *testing.T) {
+	t.Setenv(ClusterAdvertiseURLEnv, "http://pod-0.cc:9100")
+	t.Setenv(ClusterReplicationEnv, "true")
+	t.Setenv(ClusterListenEnv, ":9100")
+	for _, y := range []string{"{}\n", "cluster: {replication: false, listen: \":9200\"}\n"} {
+		c, err := Parse([]byte(y))
+		if err != nil || !c.Cluster.Replication || c.Cluster.Listen != ":9100" {
+			t.Fatalf("env over %q: %+v %v", y, c, err)
+		}
+	}
+
+	t.Setenv(ClusterReplicationEnv, "false")
+	if c, err := Parse([]byte("cluster: {replication: true}\n")); err != nil || c.Cluster.Replication {
+		t.Fatalf("env false: %+v %v", c, err)
+	}
+
+	t.Setenv(ClusterReplicationEnv, "yes")
+	if _, err := Parse([]byte("{}\n")); err == nil || !strings.Contains(err.Error(), ClusterReplicationEnv) {
+		t.Fatalf("bad bool: %v", err)
+	}
+
+	t.Setenv(ClusterReplicationEnv, "1")
+	t.Setenv(ClusterListenEnv, ":8081")
+	if _, err := Parse([]byte("{}\n")); err == nil || !strings.Contains(err.Error(), "cluster.listen must differ") {
+		t.Fatalf("env listen on listen: %v", err)
+	}
+
+	// Unset (empty) variables leave the file alone.
+	t.Setenv(ClusterReplicationEnv, "")
+	t.Setenv(ClusterListenEnv, "")
+	if c, err := Parse([]byte("cluster: {replication: true, listen: \":9200\"}\n")); err != nil || !c.Cluster.Replication || c.Cluster.Listen != ":9200" {
+		t.Fatalf("unset: %+v %v", c, err)
+	}
+}
+
+// recovery.atStart, and RecoveryAtStartEnv over it, as for the cluster
+// variables: false unless set, and the variable wins either way.
+func TestRecoveryAtStart(t *testing.T) {
+	t.Setenv(RecoveryAtStartEnv, "")
+	if c, err := Parse([]byte("{}\n")); err != nil || c.Recovery.AtStart {
+		t.Fatalf("default: %+v %v", c.Recovery, err)
+	}
+	if c, err := Parse([]byte("recovery: {atStart: true}\n")); err != nil || !c.Recovery.AtStart {
+		t.Fatalf("file: %+v %v", c.Recovery, err)
+	}
+	t.Setenv(RecoveryAtStartEnv, "true")
+	if c, err := Parse([]byte("{}\n")); err != nil || !c.Recovery.AtStart {
+		t.Fatalf("env true: %+v %v", c.Recovery, err)
+	}
+	t.Setenv(RecoveryAtStartEnv, "false")
+	if c, err := Parse([]byte("recovery: {atStart: true}\n")); err != nil || c.Recovery.AtStart {
+		t.Fatalf("env false over the file: %+v %v", c.Recovery, err)
+	}
+	t.Setenv(RecoveryAtStartEnv, "maybe")
+	if _, err := Parse([]byte("{}\n")); err == nil || !strings.Contains(err.Error(), RecoveryAtStartEnv) {
+		t.Fatalf("bad bool: %v", err)
+	}
+}

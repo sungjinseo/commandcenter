@@ -1,0 +1,29 @@
+imagePullSecrets: [{name: registry-login}]
+config:
+  repositories: [{name: maven-central, format: maven, type: proxy, remote: "https://repo1.maven.org/maven2/"}]
+  extra: {maxUploadMiB: 2048}
+secretKey: {existingSecret: commandcenter-secret-key}
+proxy: {http: "http://proxy.example.com:3128", https: "http://proxy.example.com:3128", noProxy: ".svc,.cluster.local"}
+extraEnv: [{name: TZ, value: Asia/Seoul}]
+persistence: {storageClass: "-", annotations: {example.com/backup: "true"}}
+service: {annotations: {example.com/owner: platform}}
+s3: {enabled: true, port: 9000, region: eu-west-1, httpRoute: {enabled: true, hostnames: [s3.repo.example.com]}}
+httpRoute: {enabled: true, parentRefs: [{name: traefik-gateway, namespace: traefik}], hostnames: [repo.example.com]}
+ingress:
+  enabled: true
+  className: nginx
+  annotations: {nginx.ingress.kubernetes.io/proxy-body-size: "0"}
+  tls: [{secretName: repo-example-com-tls, hosts: [repo.example.com]}]
+serviceAccount: {annotations: {example.com/owner: platform}}
+podAnnotations: {example.com/owner: platform}
+podLabels: {example.com/team: platform}
+nodeSelector: {kubernetes.io/os: linux}
+tolerations: [{key: dedicated, operator: Equal, value: registry, effect: NoSchedule}]
+affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchExpressions: [{key: kubernetes.io/arch, operator: In, values: [amd64, arm64]}]}]}}}
+priorityClassName: registry
+extraVolumes: [{name: blobs, persistentVolumeClaim: {claimName: commandcenter-blobs}}]
+extraVolumeMounts: [{name: blobs, mountPath: /blobs}]
+postgresql:
+  networkPolicy: {enabled: true, allowFrom: [{podSelector: {matchLabels: {app: backup}}}]}
+  image: {digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+  persistence: {storageClass: "-", size: 20Gi, annotations: {example.com/backup: "true"}}

@@ -122,9 +122,35 @@
       "type": "object"
     },
     "replicaCount": {
-      "description": "1: a StatefulSet; above 1: a Deployment on PostgreSQL and one ReadWriteMany claim (high availability)",
+      "description": "1: a StatefulSet; above 1: a Deployment on PostgreSQL and one ReadWriteMany claim (high availability). With replication.enabled: the StatefulSet's pods, 1 meaning 3",
       "type": "integer",
       "minimum": 1
+    },
+    "replication": {
+      "description": "Blob replication between the pods (testing on Kubernetes; VMs are the production layout): a StatefulSet of replicaCount pods (1 means 3), a ReadWriteOnce volume each",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "port": {
+          "description": "The port between the pods, on the headless Service <fullname>-replicas only",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "secretName": {
+              "description": "Secret with tls.crt, tls.key and ca.crt; the pods then talk https",
+              "type": "string"
+            }
+          }
+        }
+      }
     },
     "image": {
       "type": "object",

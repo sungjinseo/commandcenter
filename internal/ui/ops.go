@@ -200,12 +200,22 @@ func (u *UI) prometheusText(ctx context.Context) ([]byte, error) {
 		}
 	}
 	p.family("commandcenter_health_check", "gauge", "1 when the status check passes, 0 when it fails.")
-	for _, c := range u.healthChecks(ctx) {
+	var repl *replicationRead
+	if u.Replication != nil { // once for the check and the replication families
+		repl = u.readReplication(ctx)
+	}
+	for _, c := range u.healthChecksWith(ctx, repl) {
 		v := 0
 		if c.Healthy {
 			v = 1
 		}
 		p.sample("commandcenter_health_check", v, "name", c.Name)
+	}
+	// A status that could not be read (in time) leaves the replication
+	// families out of this scrape, not the others: the "Blob replication"
+	// check above fails with the reason.
+	if repl != nil && repl.err == nil {
+		replicationMetrics(repl.s, &p)
 	}
 	u.reconcileMetrics(&p)
 	return p.b.Bytes(), nil

@@ -63,6 +63,7 @@ var Kinds = []Kind{
 	{"auth.login", "A user signed in to the UI with a password"},
 	{"auth.logout", "A user signed out of the UI"},
 	{"auth.failed", "A UI sign-in failed: wrong user name or password (data.subject: the name given)"},
+	{"cluster.replica.decommission", "A blob replica was decommissioned (data.subject: the replica id)"},
 }
 
 // NexusKinds are the event names of Nexus Repository's webhooks, which a

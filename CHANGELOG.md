@@ -8,6 +8,40 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Blob replication (`cluster.replication: true`): several nodes on one PostgreSQL database without a shared `dataDir`.
+  Every node keeps the file blob stores on a disk of its own and copies each blob to the other nodes over an internal
+  port (`cluster.listen`, default `:8082`, signed with a key derived from the secret key; `cluster.tls` for TLS). An
+  upload succeeds once a write quorum of active replicas stored it (the larger of a majority and 2), so with three
+  nodes reads and writes go on when one stops, and reads go on when two stop. A node that comes back, or a new one on
+  an empty disk, fills its disk itself. Docker chunked and S3 multipart uploads work behind a load balancer without
+  session affinity: other nodes forward a session's requests to the node holding it. New: `GET /-/api/replicas`,
+  `POST /-/api/replicas/{id}/decommission`, the replicas on the admin Nodes page and in `GET /-/api/nodes`, the
+  `Blob replication` status check, the `commandcenter_replication_*` metrics, and `GET /-/api/status/ready`, the
+  readiness of a node that may have no write quorum. The recommended layout is three VMs, each with its own block
+  volume, PostgreSQL replicated separately (for example with Patroni) and a load balancer that checks
+  `/-/api/status/ready`; see "공유 스토리지 없이(복제 모드)" in the guide. New installs only: an existing
+  install cannot be switched to replication.
+  - Replication needs the secret key, the same on every node. `COMMANDCENTER_CLUSTER_REPLICATION`,
+    `COMMANDCENTER_CLUSTER_LISTEN` and `COMMANDCENTER_CLUSTER_ADVERTISE_URL` override `cluster.replication`,
+    `cluster.listen` and `cluster.advertiseURL`; `COMMANDCENTER_CLUSTER_REPLICATION=false` turns replication off.
+  - The first replica registered raises the database's schema to version 10: older versions then refuse to start
+    on it. Installs that do not turn replication on are unchanged.
+  - Helm chart: `replication.enabled` runs a StatefulSet of three pods, each with a ReadWriteOnce volume, for
+    testing; VMs are the layout for production.
+  - The internal port takes as many connections as the HTTP port: give a replicated node about twice the memory
+    headroom above `GOMEMLIMIT` of a single node.
+  - Each node checks its disk against the database at start, on joining, when recovery mode is turned off and
+    every `cluster.repairEvery` (default 24h). Only the checks every `cluster.repairEvery` remove unreferenced
+    local blobs; the others only fill. A node restarted more often than that never removes any; orphans wait.
+- `recovery.atStart: true` (or `COMMANDCENTER_RECOVERY_AT_START=true`, which wins over the file) turns recovery
+  mode on at start, before the task scheduler and the blob repair start; it never turns it off. Use it to start every
+  node after restoring PostgreSQL from a backup. Without it the compact task, whose next run in the restored database
+  has passed, runs at the first scheduler tick (about 30 seconds after start) and removes the blobs uploaded after the
+  backup. Remove the switch once the restore is reconciled and recovery mode is turned off. The guide's restore
+  steps ("DB 복원 뒤 blob store와 맞추기" and the replication section) now say so.
+
 ### Security
 
 - S3 blob stores: the region may hold only letters, digits, dots, underscores and hyphens. An administrator could save
