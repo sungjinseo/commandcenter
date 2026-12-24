@@ -259,25 +259,6 @@ func (u *UI) getBlobStore(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, v)
 }
 
-func pathWithinBase(base, target string) (string, bool) {
-	baseAbs, err := filepath.Abs(base)
-	if err != nil {
-		return "", false
-	}
-	targetAbs, err := filepath.Abs(target)
-	if err != nil {
-		return "", false
-	}
-	rel, err := filepath.Rel(baseAbs, targetAbs)
-	if err != nil {
-		return "", false
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", false
-	}
-	return targetAbs, true
-}
-
 func (u *UI) createBlobStore(w http.ResponseWriter, r *http.Request) {
 	if !requireAdminInteractive(w, r) || !requireUIHeader(w, r) {
 		return
@@ -301,13 +282,7 @@ func (u *UI) createBlobStore(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case filepath.IsAbs(body.Path):
-		cleaned, ok := pathWithinBase(u.DataDir, body.Path)
-		if !ok {
-			u.writeBlobStoreError(w, r, &repo.ValidationError{Errors: []string{
-				"blob store path must be within <dataDir>"}})
-			return
-		}
-		row.Path = cleaned
+		row.Path = filepath.Clean(body.Path)
 	case body.Path != "":
 		u.writeBlobStoreError(w, r, &repo.ValidationError{Errors: []string{
 			"blob store path must be absolute; leave it empty for <dataDir>/blobstores/" + body.Name}})
