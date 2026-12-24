@@ -303,6 +303,9 @@ func (a *Authenticator) setSnapshot(s *Snapshot) {
 	if old != nil && ldapChanged(old, s) {
 		a.clearLDAP()
 	}
+	if old == nil || ldapChanged(old, s) {
+		a.warnLDAPFilters(s)
+	}
 	if old != nil && oidcChanged(old, s) {
 		a.clearOIDC()
 	}

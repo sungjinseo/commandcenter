@@ -1,12 +1,11 @@
-// Package ldap is a minimal LDAPv3 client (plan 12 Task 6) written against
-// the standard library only: simple bind, search, unbind and StartTLS. Each
-// login or check opens one short-lived connection; nothing is pooled. The
-// server is untrusted input: every read is bounded by a deadline and by
-// ber.MaxLen.
+// Package ldap is a small LDAPv3 client on github.com/go-ldap/ldap/v3: simple
+// bind, search, unbind and StartTLS. Each login or check opens one
+// short-lived connection; nothing is pooled. The server is untrusted input:
+// every operation is bounded by a deadline, one message by maxMessageBytes
+// (the decoder's limit) and a search by its entries, references and bytes.
 package ldap
 
 import (
-	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -15,29 +14,17 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
-	"commandcenter/internal/ldap/ber"
+	ber "github.com/go-asn1-ber/asn1-ber"
+	goldap "github.com/go-ldap/ldap/v3"
 )
 
-// Protocol operation identifiers (RFC 4511 4.2-4.12).
-const (
-	opBindRequest     byte = ber.ClassApplication | ber.Constructed | 0
-	opBindResponse    byte = ber.ClassApplication | ber.Constructed | 1
-	opUnbindRequest   byte = ber.ClassApplication | 2
-	opSearchRequest   byte = ber.ClassApplication | ber.Constructed | 3
-	opSearchEntry     byte = ber.ClassApplication | ber.Constructed | 4
-	opSearchDone      byte = ber.ClassApplication | ber.Constructed | 5
-	opSearchReference byte = ber.ClassApplication | ber.Constructed | 19
-	opExtendedRequest byte = ber.ClassApplication | ber.Constructed | 23
-	opExtendedResp    byte = ber.ClassApplication | ber.Constructed | 24
-
-	authSimple byte = ber.ClassContext | 0
-	extName    byte = ber.ClassContext | 0
-)
-
-// StartTLSOID names the StartTLS extended operation.
-const StartTLSOID = "1.3.6.1.4.1.1466.20037"
+// The decoder refuses a message (and any element in it) declared longer
+// than this before reading it. The setting is process-wide; go-ldap is its
+// only user here.
+func init() { ber.MaxPacketLengthBytes = maxMessageBytes }
 
 // Result codes used here.
 const (
@@ -47,9 +34,6 @@ const (
 	ResultUnwillingToPerform  = 53
 	maxEntries                = 2 // the search size limit: two is enough to detect ambiguity
 	defaultTimeout            = 5 * time.Second
-	scopeSingleLevel          = 1
-	scopeWholeSubtree         = 2
-	derefNever                = 0
 	searchTimeLimitSeconds    = 10
 	maxMessagesPerSearchReply = 64 // references + done, beyond the entries the size limit allows; a server may not stream forever
 )
@@ -108,9 +92,8 @@ type DialOptions struct {
 
 // Conn is one LDAP connection. It is not safe for concurrent use.
 type Conn struct {
-	nc      net.Conn
-	r       *bufio.Reader
-	id      int64
+	raw     *meter // the TCP connection under any TLS: its deadline and byte budget bound each operation
+	lc      *goldap.Conn
 	timeout time.Duration
 	host    string
 	ctx     context.Context
@@ -153,22 +136,28 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 		timeout = defaultTimeout
 	}
 	d := net.Dialer{Timeout: timeout}
-	nc, err := d.DialContext(ctx, "tcp", addr)
+	tcp, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("ldap: connect to %s: %w", addr, err)
 	}
-	c := &Conn{nc: nc, timeout: timeout, host: host}
+	raw := &meter{Conn: tcp}
+	raw.budget(opBytes)
+	var nc net.Conn = raw
 	if scheme == "ldaps" {
-		tc := tls.Client(nc, tlsConfig(host, o))
-		nc.SetDeadline(time.Now().Add(timeout))
+		tc := tls.Client(raw, tlsConfig(host, o))
+		raw.SetDeadline(time.Now().Add(timeout))
 		if err := tc.HandshakeContext(ctx); err != nil {
-			nc.Close()
+			raw.Close()
 			return nil, fmt.Errorf("ldap: TLS handshake with %s: %w", addr, err)
 		}
-		c.nc = tc
+		raw.SetDeadline(time.Time{}) // go-ldap reads from now on: no deadline until an operation sets one
+		nc = tc
 	}
-	c.r = bufio.NewReader(c.nc)
+	c := &Conn{raw: raw, timeout: timeout, host: host}
 	c.watch(ctx)
+	c.lc = goldap.NewConn(nc, scheme == "ldaps")
+	c.lc.SetTimeout(timeout)
+	c.lc.Start()
 	return c, nil
 }
 
@@ -177,8 +166,54 @@ func (c *Conn) watch(ctx context.Context) {
 	if c.stop != nil {
 		c.stop()
 	}
-	nc := c.nc
-	c.ctx, c.stop = ctx, context.AfterFunc(ctx, func() { nc.SetDeadline(time.Unix(1, 0)) })
+	raw := c.raw
+	c.ctx, c.stop = ctx, context.AfterFunc(ctx, func() { raw.SetDeadline(time.Unix(1, 0)) })
+}
+
+// begin bounds the next operation by the timeout and by the bytes it may
+// read (opBytes, or maxSearchBytes for a search).
+func (c *Conn) begin(bytes int64) error {
+	c.raw.budget(bytes)
+	c.raw.SetDeadline(time.Now().Add(c.timeout))
+	if err := c.ctx.Err(); err != nil { // the new deadline replaced the one watch set when ctx ended
+		c.raw.SetDeadline(time.Unix(1, 0))
+		return fmt.Errorf("ldap: %w", err)
+	}
+	return nil
+}
+
+// end lifts the deadline of an operation that is over: go-ldap keeps reading
+// between operations, and an expired deadline would end the connection.
+func (c *Conn) end() {
+	c.raw.SetDeadline(time.Time{})
+	if c.ctx.Err() != nil {
+		c.raw.SetDeadline(time.Unix(1, 0))
+	}
+}
+
+// fail turns an error of go-ldap into ours: a result the server sent is a
+// *ResultError; go-ldap's own codes (network, timeout, decoding) are not.
+func (c *Conn) fail(op string, err error) error {
+	if cerr := c.ctx.Err(); cerr != nil {
+		return fmt.Errorf("ldap: %w", cerr)
+	}
+	if err := c.raw.overrun(); err != nil {
+		return err
+	}
+	var le *goldap.Error
+	if errors.As(err, &le) {
+		if le.ResultCode < goldap.ErrorNetwork || le.ResultCode > goldap.ErrorEmptyPassword {
+			re := &ResultError{Op: op, Code: int64(le.ResultCode)}
+			if le.Err != nil {
+				re.Diagnostic = le.Err.Error()
+			}
+			return re
+		}
+		if le.Err != nil {
+			err = le.Err
+		}
+	}
+	return fmt.Errorf("ldap %s: %w", op, err)
 }
 
 func tlsConfig(host string, o DialOptions) *tls.Config {
@@ -191,110 +226,21 @@ func (c *Conn) Close() error {
 	if c.stop != nil {
 		c.stop()
 	}
-	c.nc.SetDeadline(time.Now().Add(time.Second))
-	c.id++
-	c.nc.Write(ber.TLV(ber.TagSequence, ber.Int(ber.TagInteger, c.id), ber.TLV(opUnbindRequest)))
-	return c.nc.Close()
-}
-
-// send writes one LDAPMessage and returns its id.
-func (c *Conn) send(op []byte) (int64, error) {
-	c.id++
-	if err := c.nc.SetDeadline(time.Now().Add(c.timeout)); err != nil {
-		return 0, err
-	}
-	if err := c.ctx.Err(); err != nil { // the new deadline replaced the one watch set when ctx ended
-		return 0, fmt.Errorf("ldap: %w", err)
-	}
-	if _, err := c.nc.Write(ber.TLV(ber.TagSequence, ber.Int(ber.TagInteger, c.id), op)); err != nil {
-		return 0, fmt.Errorf("ldap: write: %w", err)
-	}
-	return c.id, nil
-}
-
-// recv reads one LDAPMessage for id and returns its protocol op identifier
-// and content. Controls are ignored. A message for another id (including an
-// unsolicited notice of disconnection, id 0) is an error.
-func (c *Conn) recv(id int64) (byte, []byte, error) {
-	msg, err := ber.ReadElement(c.r, maxMessageBytes)
-	if err != nil {
-		return 0, nil, fmt.Errorf("ldap: read: %w", err)
-	}
-	body, _, err := ber.Expect(msg, ber.TagSequence)
-	if err != nil {
-		return 0, nil, err
-	}
-	idc, rest, err := ber.Expect(body, ber.TagInteger)
-	if err != nil {
-		return 0, nil, err
-	}
-	got, err := ber.ParseInt(idc)
-	if err != nil {
-		return 0, nil, err
-	}
-	tag, content, _, err := ber.Parse(rest)
-	if err != nil {
-		return 0, nil, err
-	}
-	if got != id {
-		if got == 0 {
-			return 0, nil, errors.New("ldap: the server closed the connection")
-		}
-		return 0, nil, fmt.Errorf("ldap: unexpected message id %d", got)
-	}
-	return tag, content, nil
-}
-
-// parseResult decodes an LDAPResult (resultCode, matchedDN, diagnosticMessage).
-func parseResult(op string, content []byte) error {
-	code, rest, err := ber.Expect(content, ber.TagEnumerated)
-	if err != nil {
-		return err
-	}
-	n, err := ber.ParseInt(code)
-	if err != nil {
-		return err
-	}
-	_, rest, err = ber.Expect(rest, ber.TagOctetString) // matchedDN
-	if err != nil {
-		return err
-	}
-	diag, _, err := ber.Expect(rest, ber.TagOctetString)
-	if err != nil {
-		return err
-	}
-	if n != ResultSuccess {
-		return &ResultError{Op: op, Code: n, Diagnostic: string(diag)}
-	}
-	return nil
+	c.raw.SetDeadline(time.Now().Add(time.Second))
+	c.lc.Unbind() // closes too; fails only when the connection is already closed
+	return c.lc.Close()
 }
 
 // StartTLS upgrades a plain connection.
 func (c *Conn) StartTLS(ctx context.Context, o DialOptions) error {
-	id, err := c.send(ber.TLV(opExtendedRequest, ber.String(extName, StartTLSOID)))
-	if err != nil {
-		return err
-	}
-	tag, content, err := c.recv(id)
-	if err != nil {
-		return err
-	}
-	if tag != opExtendedResp {
-		return fmt.Errorf("%w: unexpected StartTLS response 0x%02x", ber.ErrMalformed, tag)
-	}
-	if err := parseResult("StartTLS", content); err != nil {
-		return err
-	}
-	if c.r.Buffered() > 0 {
-		return errors.New("ldap: unexpected data before the TLS handshake")
-	}
-	tc := tls.Client(c.nc, tlsConfig(c.host, o))
-	if err := tc.HandshakeContext(ctx); err != nil {
-		return fmt.Errorf("ldap: TLS handshake: %w", err)
-	}
-	c.nc = tc
-	c.r = bufio.NewReader(tc)
 	c.watch(ctx)
+	if err := c.begin(opBytes); err != nil {
+		return err
+	}
+	defer c.end()
+	if err := c.lc.StartTLS(tlsConfig(c.host, o)); err != nil {
+		return c.fail("StartTLS", err)
+	}
 	return nil
 }
 
@@ -304,149 +250,161 @@ func (c *Conn) Bind(dn, password string) error {
 	if password == "" {
 		return ErrInvalidCredentials
 	}
-	return c.bind(dn, password)
+	return c.bind(&goldap.SimpleBindRequest{Username: dn, Password: password})
 }
 
-func (c *Conn) bind(dn, password string) error {
-	id, err := c.send(ber.TLV(opBindRequest,
-		ber.Int(ber.TagInteger, 3), ber.String(ber.TagOctetString, dn), ber.String(authSimple, password)))
-	if err != nil {
+// anonymous binds back to anonymous (RFC 4513 5.1.1), which Bind refuses for a mistake.
+func (c *Conn) anonymous() error {
+	return c.bind(&goldap.SimpleBindRequest{AllowEmptyPassword: true})
+}
+
+func (c *Conn) bind(req *goldap.SimpleBindRequest) error {
+	if err := c.begin(opBytes); err != nil {
 		return err
 	}
-	tag, content, err := c.recv(id)
-	if err != nil {
-		return err
+	defer c.end()
+	if _, err := c.lc.SimpleBind(req); err != nil {
+		return c.fail("bind", err)
 	}
-	if tag != opBindResponse {
-		return fmt.Errorf("%w: unexpected bind response 0x%02x", ber.ErrMalformed, tag)
-	}
-	return parseResult("bind", content)
+	return nil
 }
 
 // SearchRequest is a whole-subtree search.
 type SearchRequest struct {
 	BaseDN     string
 	OneLevel   bool   // the direct children of BaseDN, not its whole subtree
-	Filter     string // RFC 4515; compiled with CompileFilter
+	Filter     string // RFC 4515; checked with CheckFilter
 	Attributes []string
 	SizeLimit  int
 }
 
 // Search runs a whole-subtree search and returns the entries. A result of
-// sizeLimitExceeded still returns the entries received, with the error.
+// sizeLimitExceeded still returns the entries received, with the error. The
+// results are taken one at a time, and the search stops at the first that
+// goes past a bound: SizeLimit entries (whatever the server does with the
+// limit), maxMessagesPerSearchReply more results, maxSearchBytes read from
+// the connection, and per entry maxAttrsPerEntry attributes and
+// maxValuesPerAttr values of one attribute, requested or not.
 func (c *Conn) Search(req SearchRequest) ([]Entry, error) {
-	filter, err := CompileFilter(req.Filter)
-	if err != nil {
+	if err := CheckFilter(req.Filter); err != nil {
 		return nil, err
 	}
-	var attrs [][]byte
+	var attrs []string
 	want := map[string]bool{}
 	for _, a := range req.Attributes {
 		if a != "" {
 			want[strings.ToLower(a)] = true
-			attrs = append(attrs, ber.String(ber.TagOctetString, a))
+			attrs = append(attrs, a)
 		}
 	}
-	scope := int64(scopeWholeSubtree)
+	scope := goldap.ScopeWholeSubtree
 	if req.OneLevel {
-		scope = scopeSingleLevel
+		scope = goldap.ScopeSingleLevel
 	}
-	id, err := c.send(ber.TLV(opSearchRequest,
-		ber.String(ber.TagOctetString, req.BaseDN),
-		ber.Int(ber.TagEnumerated, scope),
-		ber.Int(ber.TagEnumerated, derefNever),
-		ber.Int(ber.TagInteger, int64(req.SizeLimit)),
-		ber.Int(ber.TagInteger, searchTimeLimitSeconds),
-		ber.Bool(false),
-		filter,
-		ber.TLV(ber.TagSequence, attrs...)))
-	if err != nil {
+	if err := c.begin(maxSearchBytes); err != nil {
 		return nil, err
 	}
+	defer c.end()
+	ctx, cancel := context.WithCancel(c.ctx)
+	defer cancel() // stops go-ldap's reading of the results when one is past a bound
+	res := c.lc.SearchAsync(ctx, goldap.NewSearchRequest(req.BaseDN, scope, goldap.NeverDerefAliases,
+		req.SizeLimit, searchTimeLimitSeconds, false, req.Filter, attrs, nil), 0)
 	var out []Entry
-	read := 0
-	for i := 0; i < req.SizeLimit+maxMessagesPerSearchReply; i++ {
-		tag, content, err := c.recv(id)
+	for i := 0; res.Next(); i++ {
+		if i == req.SizeLimit+maxMessagesPerSearchReply {
+			return nil, errors.New("ldap: too many search responses")
+		}
+		le := res.Entry()
+		if le == nil {
+			continue // a reference (not followed) or controls
+		}
+		e, err := entry(le, want)
 		if err != nil {
 			return nil, err
 		}
-		if read += len(content); read > maxSearchBytes {
-			return nil, fmt.Errorf("ldap: search result over %d bytes", maxSearchBytes)
-		}
-		switch tag {
-		case opSearchEntry:
-			e, err := parseEntry(content, want)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, e)
-			if req.SizeLimit > 0 && len(out) > req.SizeLimit {
-				return out, &ResultError{Op: "search", Code: ResultSizeLimitExceeded}
-			}
-		case opSearchReference:
-			// referrals are not followed
-		case opSearchDone:
-			return out, parseResult("search", content)
-		default:
-			return nil, fmt.Errorf("%w: unexpected search response 0x%02x", ber.ErrMalformed, tag)
+		out = append(out, e)
+		if req.SizeLimit > 0 && len(out) > req.SizeLimit {
+			return out, &ResultError{Op: "search", Code: ResultSizeLimitExceeded}
 		}
 	}
-	return nil, errors.New("ldap: too many search responses")
+	if err := c.ctx.Err(); err != nil { // go-ldap ends a cancelled search without an error
+		return nil, fmt.Errorf("ldap: %w", err)
+	}
+	if err := res.Err(); err != nil {
+		err = c.fail("search", err)
+		var re *ResultError
+		if errors.As(err, &re) {
+			return out, err
+		}
+		return nil, err
+	}
+	return out, nil
 }
 
-// Bounds of a search result entry.
+// Bounds of what the server sends.
 const (
 	maxAttrsPerEntry = 64
 	maxValuesPerAttr = 1024
-	maxMessageBytes  = 1 << 20 // one LDAPMessage
-	maxSearchBytes   = 4 << 20 // the messages of one search
+	maxMessageBytes  = 1 << 20             // one LDAPMessage
+	maxSearchBytes   = 4 << 20             // read from the connection during one search
+	opBytes          = 2 * maxMessageBytes // read during any other operation
 )
 
-// parseEntry decodes a SearchResultEntry, keeping only the attributes in
-// want (lower-cased; all when want is empty). It walks the elements in
-// place without building intermediate lists, and refuses more than
+// entry converts a go-ldap entry, keeping only the attributes in want
+// (lower-cased; all when want is empty). It refuses more than
 // maxAttrsPerEntry attributes or maxValuesPerAttr values of one attribute,
 // requested or not.
-func parseEntry(content []byte, want map[string]bool) (Entry, error) {
-	dn, rest, err := ber.Expect(content, ber.TagOctetString)
-	if err != nil {
-		return Entry{}, err
+func entry(le *goldap.Entry, want map[string]bool) (Entry, error) {
+	if len(le.Attributes) > maxAttrsPerEntry {
+		return Entry{}, fmt.Errorf("ldap: entry has more than %d attributes", maxAttrsPerEntry)
 	}
-	list, _, err := ber.Expect(rest, ber.TagSequence)
-	if err != nil {
-		return Entry{}, err
-	}
-	e := Entry{DN: string(dn), Attrs: map[string][]string{}}
-	for n := 0; len(list) > 0; n++ {
-		if n == maxAttrsPerEntry {
-			return Entry{}, fmt.Errorf("ldap: entry has more than %d attributes", maxAttrsPerEntry)
+	e := Entry{DN: le.DN, Attrs: map[string][]string{}}
+	for _, a := range le.Attributes {
+		key := strings.ToLower(a.Name)
+		if len(a.Values) > maxValuesPerAttr {
+			return Entry{}, fmt.Errorf("ldap: attribute %.64q has more than %d values", key, maxValuesPerAttr)
 		}
-		var body []byte
-		if body, list, err = ber.Expect(list, ber.TagSequence); err != nil {
-			return Entry{}, err
-		}
-		name, rest, err := ber.Expect(body, ber.TagOctetString)
-		if err != nil {
-			return Entry{}, err
-		}
-		set, _, err := ber.Expect(rest, ber.TagSet)
-		if err != nil {
-			return Entry{}, err
-		}
-		key := strings.ToLower(string(name))
-		keep := len(want) == 0 || want[key]
-		for i := 0; len(set) > 0; i++ {
-			if i == maxValuesPerAttr {
-				return Entry{}, fmt.Errorf("ldap: attribute %.64q has more than %d values", key, maxValuesPerAttr)
-			}
-			var v []byte
-			if v, set, err = ber.Expect(set, ber.TagOctetString); err != nil {
-				return Entry{}, err
-			}
-			if keep {
-				e.Attrs[key] = append(e.Attrs[key], string(v))
-			}
+		if len(want) == 0 || want[key] {
+			e.Attrs[key] = append(e.Attrs[key], a.Values...)
 		}
 	}
 	return e, nil
+}
+
+// meter is the TCP connection, counting what is read from it against the
+// budget of the operation under way. go-ldap reads ahead of what it hands
+// out; past the budget, a read fails, and with it the connection.
+type meter struct {
+	net.Conn
+	mu     sync.Mutex
+	left   int64
+	limit  int64
+	failed error
+}
+
+func (m *meter) budget(n int64) {
+	m.mu.Lock()
+	m.left, m.limit = n, n
+	m.mu.Unlock()
+}
+
+func (m *meter) Read(b []byte) (int, error) {
+	n, err := m.Conn.Read(b)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failed != nil {
+		return 0, m.failed
+	}
+	if m.left -= int64(n); m.left < 0 {
+		m.failed = fmt.Errorf("ldap: the server sent over %d bytes for one operation", m.limit)
+		return 0, m.failed
+	}
+	return n, err
+}
+
+// overrun returns the error of a read past the budget, if one was.
+func (m *meter) overrun() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.failed
 }

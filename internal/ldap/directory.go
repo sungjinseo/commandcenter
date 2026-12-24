@@ -179,7 +179,7 @@ func readGroups(ctx context.Context, c *Conn, cfg meta.LDAP, u *User, userBound 
 	if userBound && cfg.BindDN != "" {
 		err = c.Bind(cfg.BindDN, cfg.BindPassword)
 	} else if userBound {
-		err = c.bind("", "") // an anonymous bind (RFC 4513 5.1.1), which Bind refuses for a mistake
+		err = c.anonymous()
 	}
 	var entries []Entry
 	if err == nil {

@@ -23,6 +23,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   by go-jose. The checks are as before: RS256 and ES256 (P-256) only, RSA keys of at least 2048 bits, the compact
   serialization only, the key chosen by kid (an unknown kid refetches the JWKS at most once a minute), and issuer,
   audience, azp, expiry, issued-at and nonce with one minute of clock skew.
+- LDAP directories are reached with go-ldap instead of our own BER code. The bounds are as before: a message over
+  1 MiB is refused before it is read, an entry with more than 64 attributes or 1024 values of one attribute is
+  refused, a search stops past its size limit (2 users, 1024 static groups) also when the server ignores it and
+  past 64 references, every operation has the timeout, and a caller that leaves stops it. The filters sent are
+  checked as before: and, or, not, equality and presence only. What differs:
+  - A search stops at 4 MiB read from the connection, TLS records included (about 0.2% more than the messages),
+    instead of 4 MiB of messages; any other operation at 2 MiB.
+  - A reply for another message id (also a notice of disconnection) or one that is not an LDAP message is skipped:
+    the operation fails at its timeout, or when the server closes the connection, instead of at once.
+  - go-ldap reads a whole message before the bounds of an entry apply, and takes more memory for it: about 13 times
+    a large value and some 170 bytes a small one. A directory that sends 1 MiB of empty values in one entry costs
+    that login about 150 MiB before it is refused (before: about 1 MiB).
+  - Filter values escape every byte over 0x7f as well (`\c3\bc` for `ü`); the directory matches the same entries.
+- When the LDAP configuration is loaded or changes, a warning is logged if its `userFilter` or static group settings
+  make a filter the client refuses (see below).
 
 ### Removed
 
@@ -52,6 +67,11 @@ OIDC input that go-jose refuses and that was accepted before (Keycloak, Entra ID
   bits, or one with an `x5c` certificate that does not match the key. Other keys in the set work as before.
 - ID tokens whose header has a `crit` parameter naming anything other than `b64`, or a `jwk` or `x5c` parameter that
   go-jose cannot read.
+
+LDAP input that go-ldap refuses and that was accepted before (OpenLDAP and Active Directory are unaffected):
+
+- A `userFilter` or static group setting that is not valid UTF-8 or holds U+FFFD (the replacement character): every
+  login fails on it. A user name that is not UTF-8 still works: it is sent escaped.
 
 S3 API input that was accepted before (AWS SDKs and CLI are unaffected):
 

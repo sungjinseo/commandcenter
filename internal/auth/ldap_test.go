@@ -993,3 +993,35 @@ func TestLDAPGroupsAsRolesNoAdminThroughContainedRole(t *testing.T) {
 		t.Fatalf("mapped: %+v %v", p, err)
 	}
 }
+
+// A stored filter the client refuses (go-ldap refuses what is not UTF-8,
+// which was sent before) is named in the log when the configuration is
+// loaded or changes: every login would fail on it.
+func TestLDAPRefusedFilterWarned(t *testing.T) {
+	f := newLDAPFixture(t)
+	var logs strings.Builder
+	f.a.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	f.settings.LDAP.UserFilter = "(cn={user})"
+	f.apply()
+	if logs.Len() != 0 {
+		t.Fatalf("a filter that works: %s", logs.String())
+	}
+	f.settings.LDAP.UserFilter = "(cn={user}\ufffd)"
+	f.apply()
+	if !strings.Contains(logs.String(), "ldap userFilter is refused") {
+		t.Fatalf("logs: %s", logs.String())
+	}
+	logs.Reset()
+	f.apply() // unchanged: said once
+	if logs.Len() != 0 {
+		t.Fatalf("unchanged: %s", logs.String())
+	}
+	f.settings.LDAP.UserFilter = "(cn={user})"
+	f.useStaticGroups(bobDN)
+	logs.Reset()
+	f.settings.LDAP.GroupMemberAttr = "memb\xffer"
+	f.apply()
+	if s := logs.String(); strings.Contains(s, "userFilter") || !strings.Contains(s, "ldap group settings are refused") {
+		t.Fatalf("logs: %s", s)
+	}
+}
