@@ -1776,13 +1776,13 @@ Nexus 호환 API에서는 `GET/PUT/DELETE /service/rest/v1/security/saml`로 같
 | `groupsAttribute` | 없음 | 그룹 목록을 담은 속성(값이 여럿) |
 | `groupMappings`, `defaultRoles` | 없음 | LDAP와 같은 그룹 → 역할 매핑(대소문자 구분 없이 비교) |
 | `validateResponseSignature`, `validateAssertionSignature` | `true`, `true` | Response의 서명과 assertion의 서명을 검사합니다. 둘 다 끌 수는 없습니다. 켠 위치에 있는 서명은 모두 맞아야 하고, 그런 서명이 적어도 하나 있어야 합니다. |
-| `allowSHA1Signatures` | `false` | RSA-SHA1 서명도 받습니다(기본은 RSA-SHA256과 ECDSA-SHA256). |
+| `allowSHA1Signatures` | `false` | RSA-SHA1 서명도 받습니다(기본은 RSA-SHA256과 ECDSA-SHA256). ECDSA 서명은 ASN.1 DER 형식만 받습니다(CHANGELOG 참고). |
 | `allowIdpInitiated` | `false` | IdP에서 시작한 로그인(이 서버가 보낸 요청에 대한 답이 아닌 응답)도 받습니다. |
 | `clockSkewSeconds` | `120` | 유효 기간 검사에서 허용하는 시계 차이(0~600초) |
 | `signAuthnRequests` | `false` | AuthnRequest에 SP 키로 서명합니다(RSA-SHA256). IdP가 서명된 요청을 요구하면(메타데이터의 `WantAuthnRequestsSigned`) 켜세요. |
 
 - **SP 키와 메타데이터.** 처음 저장할 때 SP 키 쌍(RSA 2048비트, 10년짜리 자체 서명 인증서)을 만듭니다. 개인키는 저장만 되고(비밀값 키를 정하면 암호화해서, "저장된 비밀값 암호화" 참고) API·로그·이벤트에 나오지 않으며, 인증서는 `spCertificate`와 `spCertificateInfo`(주체, SHA-256 지문, 유효 기간)로 보입니다. 이 키로 암호화된 assertion을 풀고 요청에 서명합니다. IdP에 등록할 SP 메타데이터(entity ID, ACS `<baseURL>/-/sso/saml/acs`, 인증서)는 `GET <baseURL>/-/sso/saml/metadata`(IdP 메타데이터를 넣은 뒤, 인증 없이)나 `GET /-/api/realms/saml/sp-metadata`(관리자, 언제나)에서 받습니다. GET 응답의 `idp`는 읽어 들인 IdP 메타데이터(entity ID, SSO 주소, 인증서와 만료 여부)이고, 읽지 못하면 `idpError`에 이유가 나옵니다.
-- **검증.** 응답은 256 KiB 이하이고 Response 바로 아래에 assertion이 정확히 하나 있어야 하며, DTD가 있으면 거부합니다. 서명은 IdP 메타데이터의 인증서로만 확인하고 서명이 덮는 부분만 읽으므로 서명 감싸기(signature wrapping) 공격이 통하지 않습니다. 그 밖에 Destination과 SubjectConfirmation의 Recipient가 ACS 주소인지, InResponseTo가 이 로그인이 보낸 요청인지, Issuer가 IdP인지, audience가 `entityId`인지, NotBefore·NotOnOrAfter·SessionNotOnOrAfter를 확인하고, 이미 받은 assertion ID는 거부합니다(재전송 방지). 암호화된 assertion(RSA-OAEP와 AES-CBC·AES-GCM)도 받습니다. 실패하면 로그인 실패 페이지(400)에 이유가 나오고 서버 로그에 경고가 남습니다.
+- **검증.** 응답은 256 KiB 이하이고 Response 바로 아래에 assertion이 정확히 하나 있어야 하며, DTD가 있으면 거부합니다. 서명은 IdP 메타데이터의 인증서로만 확인하고 서명이 덮는 부분만 읽으므로 서명 감싸기(signature wrapping) 공격이 통하지 않습니다. 그 밖에 Destination과 SubjectConfirmation의 Recipient가 ACS 주소인지, InResponseTo가 이 로그인이 보낸 요청인지, Issuer가 IdP인지, audience가 `entityId`인지, NotBefore·NotOnOrAfter·SessionNotOnOrAfter를 확인하고, 이미 받은 assertion ID는 거부합니다(재전송 방지). 암호화된 assertion(RSA-OAEP와 AES-CBC·AES-GCM)도 받습니다. 단 RSA-OAEP는 SHA-1 digest만, AES-CBC는 128·256비트만 받고, 암호화된 assertion은 SP 인증서(`spCertificate`)가 유효 기간 안일 때만 풉니다. IdP 서명 인증서도 유효 기간 안이어야 하고, 응답에 있는 서명은 켠 위치가 아니어도 모두 확인합니다(CHANGELOG 참고). 실패하면 로그인 실패 페이지(400)에 이유가 나오고 서버 로그에 경고가 남습니다.
 - **사용자와 역할.** 세션과 토큰의 소유자는 `saml:<id>`이고 `/-/api/me`의 `realm`은 `SAML`입니다. 역할은 그룹 매핑, 이 Realm의 `defaultRoles`, 일반 설정의 `defaultRoles`, 같은 ID의 `source: saml` 덮어쓰기 행(역할을 더하고, `disabled`면 로그인 거부 403)으로 정해집니다. 최근 로그인한 SAML 사용자는 사용자 목록에 `directory` 행으로 보입니다. 그룹 매핑이나 기본 역할에 쓰인 역할은 지울 수 없습니다(409).
 - **상태 저장.** 진행 중인 로그인(10분)과 재전송 방지 기록은 데이터베이스에 두므로 노드가 바뀌어도 동작합니다. SAML 사용자의 항목도 데이터베이스에 두어 재시작과 다른 노드에서도 유지됩니다("세션과 SSO 상태" 참고). 받아 둔 IdP 메타데이터는 노드마다 따로 받습니다.
 - **로그아웃.** Single Logout(SLO)은 없습니다. 로그아웃은 Command Center 세션만 끝내고 IdP 세션은 그대로 둡니다.

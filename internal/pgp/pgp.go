@@ -43,6 +43,9 @@ const (
 // maxArmored bounds a key block read from the configuration.
 const maxArmored = 1 << 20
 
+// ErrPassphrase is ParsePrivateKey's error for a passphrase-protected key.
+var ErrPassphrase = errors.New("the private key is passphrase-protected; give its passphrase or export it without one")
+
 // Key is a parsed private key block: the key that signs (a signing subkey,
 // or the primary key) and the public key block.
 type Key struct {
@@ -60,6 +63,8 @@ type Key struct {
 // passphrase-protected (see Unlock). The self-signatures and subkey
 // bindings must verify, and the primary key and its user ID must be valid
 // now. Every key's public part goes into the public key block.
+//
+// A passphrase-protected key is refused with ErrPassphrase.
 func ParsePrivateKey(armored string) (*Key, error) {
 	raw, err := unarmor(armored, "PGP PRIVATE KEY BLOCK")
 	if err != nil {
@@ -89,7 +94,7 @@ func ParsePrivateKey(armored string) (*Key, error) {
 	case k.PrivateKey == nil || k.PrivateKey.Dummy():
 		return nil, errors.New("the block holds no secret part of a signing key (exported with --export-secret-subkeys without a signing subkey?)")
 	case k.PrivateKey.Encrypted:
-		return nil, errors.New("the private key is passphrase-protected; give its passphrase or export it without one")
+		return nil, ErrPassphrase
 	}
 	if err := checkSigner(k.PublicKey); err != nil {
 		return nil, err

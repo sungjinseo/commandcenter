@@ -16,14 +16,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `config.example.yaml` now has `anonymousRead: false`; existing config files are unchanged.
-- SAML responses are parsed and verified with gosaml2/goxmldsig instead of our own XML code. XML Signatures are
-  verified by goxmldsig and encrypted assertions decrypted by gosaml2; the checks around them (one assertion, where
-  signatures may be, exclusive canonicalization, RSA-SHA256/ECDSA-SHA256 and SHA-1 only with
+- SAML responses are read with etree, their XML Signatures verified by goxmldsig and encrypted assertions decrypted
+  by gosaml2, instead of our own XML parser, canonicalization and decryption. The checks around them (one assertion,
+  where signatures may be, exclusive canonicalization, RSA-SHA256/ECDSA-SHA256 and SHA-1 only with
   `allowSHA1Signatures`, RSA-OAEP key transport only, one decryption error) are as before.
   ECDSA signatures in ASN.1 DER form, which goxmldsig reads, are now accepted.
-- When the SAML realm is loaded, a warning is logged for each certificate that makes logins fail: an SP certificate
-  (`spCertificate`) or IdP signing certificate outside its validity period, and an ECDSA IdP signing certificate
-  (see below). The login error names the expired certificate too.
+- When the SAML realm is loaded, a warning is logged for each certificate that makes logins fail or may make them
+  fail: an SP certificate (`spCertificate`) or IdP signing certificate outside its validity period, and an ECDSA IdP
+  signing certificate, whose signatures are accepted in ASN.1 DER form only (see below). The login error names the
+  expired certificate too.
 - OIDC ID tokens are parsed and verified with go-jose instead of our own JWS code, and the provider's JWKS is read
   by go-jose. The checks are as before: RS256 and ES256 (P-256) only, RSA keys of at least 2048 bits, the compact
   serialization only, the key chosen by kid (an unknown kid refetches the JWKS at most once a minute), and issuer,
@@ -46,7 +47,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Filter values escape every byte over 0x7f as well (`\c3\bc` for `ü`); the directory matches the same entries.
 - When the LDAP configuration is loaded or changes, a warning is logged if its `userFilter` or static group settings
   make a filter the client refuses (see below).
-
 - apt metadata is signed with ProtonMail/go-crypto instead of our own OpenPGP code. Keys and signatures are as
   before (v4, RSA of at least 2048 bits, ECDSA P-256/P-384/P-521 or Ed25519, SHA-256), except:
   - ECDSA P-384 keys sign with SHA-384 and P-521 keys with SHA-512 (apt and dnf accept both).

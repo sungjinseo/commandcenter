@@ -211,9 +211,9 @@ func (m *Member) live(ctx context.Context) (bool, error) {
 }
 
 // beat renews the row (recreating it if it went), renews or takes the
-// scheduler lease, prunes old rows as leader and re-reads the schema
-// version and compat, turning the node unready when compat rose above this
-// build's schemaVersion.
+// scheduler lease, re-reads the schema version and compat, turning the node
+// unready when compat rose above this build's schemaVersion, and prunes old
+// rows as leader.
 func (m *Member) beat(ctx context.Context) error {
 	d := m.d
 	now := dbNow
@@ -232,17 +232,8 @@ ON CONFLICT(id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at, draining = e
 		return err
 	}
 	m.leader.Store(leader)
-	if leader {
-		if _, err := d.sql.execFree(ctx, `DELETE FROM nodes WHERE heartbeat_at < `+now+` - ?`, nodePrune.Milliseconds()); err != nil {
-			return err
-		}
-		if t := time.Now(); t.Sub(m.authPruned) >= authPruneEvery {
-			if err := d.pruneAuthState(ctx, t); err != nil {
-				return err
-			}
-			m.authPruned = t
-		}
-	}
+	// The schema check before the prunes: a slow prune that fails the beat
+	// must not skip it.
 	version, compat, err := readSchema(ctx, d.sql)
 	if err != nil {
 		return err
@@ -254,6 +245,17 @@ ON CONFLICT(id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at, draining = e
 		}
 	} else {
 		m.incompatible.Store(nil)
+	}
+	if leader {
+		if _, err := d.sql.execFree(ctx, `DELETE FROM nodes WHERE heartbeat_at < `+now+` - ?`, nodePrune.Milliseconds()); err != nil {
+			return err
+		}
+		if t := time.Now(); t.Sub(m.authPruned) >= authPruneEvery {
+			if err := d.pruneAuthState(ctx, t); err != nil {
+				return err
+			}
+			m.authPruned = t
+		}
 	}
 	return nil
 }

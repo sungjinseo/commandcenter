@@ -190,7 +190,8 @@ func (u *UI) samlSP(ctx context.Context) (*saml.SP, error) {
 }
 
 // samlWarn logs, once each time they change, the certificate problems that
-// make SAML logins fail.
+// make SAML logins fail or may make them fail (an ECDSA IdP signing
+// certificate, whose signatures are accepted in ASN.1 DER form only).
 func (u *UI) samlWarn(sp *saml.SP) {
 	w := sp.CertificateWarnings(time.Now())
 	key := strings.Join(w, "\n")

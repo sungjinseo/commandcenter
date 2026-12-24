@@ -905,10 +905,16 @@ func (m *migration) repository(r, cur obj) item {
 		// its passphrase. A key that needs none is given to a new
 		// repository; any other is the administrator's to enter.
 		if sg := sub(r, "aptSigning"); sg != nil && typ == "hosted" && sub(cur, "aptSigning") == nil {
-			if _, err := pgp.ParsePrivateKey(str(sg, "keypair")); err == nil && cur == nil {
+			// A source that does not answer the key (Command Center) sends none.
+			kp := str(sg, "keypair")
+			_, err := pgp.ParsePrivateKey(kp)
+			switch {
+			case err == nil && cur == nil:
 				create["aptSigning"] = obj{"keypair": sg["keypair"]}
 				it.note("with its apt signing key, which has no passphrase")
-			} else {
+			case err != nil && kp != "" && !errors.Is(err, pgp.ErrPassphrase):
+				it.todo("repository %s: enter an apt signing key: the one exported from Nexus is refused (%v); until then its metadata is not signed", name, err)
+			default:
 				it.todo("repository %s: enter its apt signing key and passphrase (they are not readable from Nexus); until then its metadata is not signed", name)
 			}
 		} else if sg != nil && typ == "proxy" {
