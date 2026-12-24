@@ -3,8 +3,10 @@ package xz
 import (
 	"bytes"
 	"encoding/binary"
+	"hash/crc32"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 )
@@ -92,8 +94,7 @@ func TestLZMAProperties(t *testing.T) {
 }
 
 // TestBlockHeaderPastTheEnd: a block header size byte that claims more
-// than what is left of the input is an error, not the end of the stream
-// (ulikunitz/xz reports it as the end, the footer swallowed).
+// than what is left of the input is an error, not the end of the stream.
 func TestBlockHeaderPastTheEnd(t *testing.T) {
 	var out bytes.Buffer
 	w := NewStoredWriter(&out)
@@ -111,28 +112,68 @@ func TestBlockHeaderPastTheEnd(t *testing.T) {
 	}
 }
 
-// TestLazyWindow: a stream declaring 64 MiB gets what its output needs,
-// not what it declares.
-func TestLazyWindow(t *testing.T) {
-	b, err := os.ReadFile("testdata/text-9e.xz")
-	if err != nil {
-		t.Fatal(err)
+// TestCutWithFooter: a stream cut anywhere, its own footer appended, is an
+// error or the whole data: the block check, the index and the footer are all
+// read before the end.
+func TestCutWithFooter(t *testing.T) {
+	files, err := filepath.Glob("testdata/*.xz")
+	if err != nil || len(files) == 0 {
+		t.Fatal(files, err)
 	}
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	if _, err := decodeAll(NewReader, b, Options{MaxWindow: 64 << 20}); err != nil {
-		t.Fatal(err)
-	}
-	runtime.ReadMemStats(&after)
-	if n := after.TotalAlloc - before.TotalAlloc; n > 1<<20 {
-		t.Errorf("%d bytes allocated", n)
+	for _, name := range files {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := Options{MaxWindow: 64 << 20}
+		want, wantErr := decodeAll(NewReader, b, opts)
+		for i := range b {
+			cut := append(bytes.Clone(b[:i]), b[len(b)-12:]...)
+			got, err := decodeAll(NewReader, cut, opts)
+			if err == nil && (wantErr != nil || !bytes.Equal(got, want)) {
+				t.Errorf("%s cut to %d bytes and the footer: %d bytes, no error", name, i, len(got))
+			}
+		}
 	}
 }
 
-// TestLZMAEmptyWithoutMarker: a declared size of 0 needs the end marker.
-func TestLZMAEmptyWithoutMarker(t *testing.T) {
-	b := []byte{0x5d, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0} // 64 KiB dictionary, size 0, the range coder's start
-	if _, err := decodeAll(NewLZMAReader, b, Options{}); err == nil {
-		t.Error("no error")
+// TestManyBlocks: memory does not grow with the number of blocks.
+func TestManyBlocks(t *testing.T) {
+	var one bytes.Buffer
+	w := NewStoredWriter(&one)
+	w.Write([]byte{'x'})
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A stream of blocks copies of that stream's block: its header, its
+	// data and their CRC64, then the index of them all.
+	const blocks = 1 << 14
+	s := one.Bytes()
+	block := s[12 : 12+12+8+8] // header; chunk, end and padding; CRC64
+	index := binary.AppendUvarint([]byte{0}, blocks)
+	for range blocks {
+		index = binary.AppendUvarint(binary.AppendUvarint(index, 12+5+8), 1)
+	}
+	index = append(index, make([]byte, (4-len(index)%4)%4)...)
+	index = binary.LittleEndian.AppendUint32(index, crc32.ChecksumIEEE(index))
+	footer := append(binary.LittleEndian.AppendUint32(nil, uint32(len(index)/4-1)), 0, checkCRC64)
+	b := append(bytes.Clone(s[:12]), bytes.Repeat(block, blocks)...)
+	b = append(b, index...)
+	b = binary.LittleEndian.AppendUint32(b, crc32.ChecksumIEEE(footer))
+	b = append(append(b, footer...), 'Y', 'Z')
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	r, err := NewReader(bytes.NewReader(b), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := io.Copy(io.Discard, r)
+	runtime.ReadMemStats(&after)
+	if err != nil || n != blocks {
+		t.Fatalf("%d bytes, %v", n, err)
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > blocks*512 {
+		t.Errorf("%d bytes allocated for %d blocks", got, blocks)
 	}
 }

@@ -61,7 +61,10 @@ func NewReader(r io.Reader, opts Options) (io.Reader, error) {
 // the library reads input without a frame as empty, and reports what is
 // wrong with a header only from Read.
 func checkHeader(br *bufio.Reader, window int) error {
-	b, _ := br.Peek(kzstd.HeaderMaxSize) // the data may be shorter
+	b, err := br.Peek(kzstd.HeaderMaxSize)
+	if err != nil && err != io.EOF { // the data may be shorter
+		return fmt.Errorf("zstd: %w", err)
+	}
 	var h kzstd.Header
 	switch err := h.Decode(b); {
 	case len(b) < 4 || errors.Is(err, kzstd.ErrMagicMismatch):
@@ -71,6 +74,10 @@ func checkHeader(br *bufio.Reader, window int) error {
 	}
 	if h.DictionaryID != 0 {
 		return fmt.Errorf("zstd: the frame needs dictionary %d: dictionaries are not supported", h.DictionaryID)
+	}
+	// The library takes a content size of all ones for none.
+	if !h.SingleSegment && h.HasFCS && h.FrameContentSize >= 1<<62 {
+		return fmt.Errorf("zstd: corrupt data: frame content size %d", h.FrameContentSize)
 	}
 	size := h.WindowSize
 	if h.SingleSegment {

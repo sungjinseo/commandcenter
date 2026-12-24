@@ -12,7 +12,6 @@ require (
 	github.com/klauspost/compress v1.21.0
 	github.com/russellhaering/gosaml2 v0.12.0
 	github.com/russellhaering/goxmldsig v1.6.1
-	github.com/ulikunitz/xz v0.5.18
 	golang.org/x/crypto v0.61.0
 	golang.org/x/sync v0.25.0
 	gopkg.in/yaml.v3 v3.0.1

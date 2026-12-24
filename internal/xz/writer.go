@@ -9,15 +9,7 @@ import (
 	"io"
 )
 
-var (
-	streamMagic = []byte{0xfd, '7', 'z', 'X', 'Z', 0}
-	crc64Table  = crc64.MakeTable(crc64.ECMA)
-)
-
 const (
-	checkCRC64  = 0x04
-	filterLZMA2 = 0x21
-
 	// storedChunk is the largest uncompressed LZMA2 chunk.
 	storedChunk = 1 << 16
 	// storedDict is the properties byte of a 64 KiB dictionary, as much as

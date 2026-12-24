@@ -2,9 +2,11 @@ package zstd
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"runtime"
 	"testing"
+	"testing/iotest"
 )
 
 // TestZstdRejectsLargeWindow: a frame declaring a window above the limit
@@ -80,5 +82,23 @@ func TestReaderKeepsItsEnd(t *testing.T) {
 		if n, err := r.Read(make([]byte, 10)); n != 0 || err != first {
 			t.Errorf("after %v: %d, %v", first, n, err)
 		}
+	}
+}
+
+// TestHugeContentSize: a content size of all ones, which the library takes
+// for no content size, is refused in the first frame.
+func TestHugeContentSize(t *testing.T) {
+	// a 1 KiB window, an 8-byte content size, one raw block holding "a"
+	b := []byte{0x28, 0xb5, 0x2f, 0xfd, 0xc0, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x09, 0x00, 0x00, 'a'}
+	if got, err := decode(b, Options{}); err == nil {
+		t.Errorf("%q, no error", got)
+	}
+}
+
+// TestReadErrorFirst: an error reading the header is the one returned.
+func TestReadErrorFirst(t *testing.T) {
+	broken := errors.New("disk on fire")
+	if _, err := NewReader(iotest.ErrReader(broken), Options{}); !errors.Is(err, broken) {
+		t.Errorf("%v", err)
 	}
 }
