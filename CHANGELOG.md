@@ -114,6 +114,14 @@ S3 API input that was accepted before (AWS SDKs and CLI are unaffected):
 - Presigned URLs whose `X-Amz-Expires` is so large (more than about 9.2 billion seconds) that it overflowed the
   seven-day check: anything outside 1 to 604800 seconds is now refused.
 
+### Fixed
+
+- Replication: a node back from losing the database for longer than 30 seconds (cut off the network) could report
+  ready and start an S3 multipart or Docker blob upload before its heartbeat was renewed; the other nodes still saw
+  it as gone and answered `NoSuchUpload` or `BLOB_UPLOAD_UNKNOWN` to that upload's requests. The node now renews its
+  heartbeat at once when a readiness check or a new upload finds it lapsed, and the other nodes read whether a
+  session's node is alive from the database instead of their replica list, which could be up to 5 seconds old.
+
 ## [0.7.0] - 2026-12-24
 
 ### Added

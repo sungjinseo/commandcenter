@@ -604,6 +604,50 @@ func TestReadyDrainLeave(t *testing.T) {
 	}
 }
 
+// A node whose row lapsed (it lost the database for longer than NodeTTL)
+// renews it at once on EnsureLive, which Ready runs, rather than at its next
+// heartbeat; after Leave nothing registers it again.
+func TestEnsureLiveRenewsLapsedRow(t *testing.T) {
+	shortNodeTimes(t, time.Hour, 30*time.Second) // no heartbeat of the loop's during the test
+	db := openTest(t)
+	m, err := db.Join(ctx, "n1", "host", "v9", discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	alive := func() bool {
+		t.Helper()
+		nodes, err := db.Nodes(ctx)
+		if err != nil || len(nodes) > 1 {
+			t.Fatalf("nodes %+v, %v", nodes, err)
+		}
+		return len(nodes) == 1 && nodes[0].Alive
+	}
+	lapse := func() {
+		t.Helper()
+		if _, err := db.sql.db.Exec(`UPDATE nodes SET heartbeat_at = heartbeat_at - $1 WHERE id = 'n1'`, (2 * NodeTTL).Milliseconds()); err != nil {
+			t.Fatal(err)
+		}
+		if alive() {
+			t.Fatal("alive after the row lapsed")
+		}
+	}
+	lapse()
+	if err := db.EnsureLive(ctx); err != nil || !alive() {
+		t.Fatalf("EnsureLive: %v, alive %v", err, alive())
+	}
+	lapse()
+	if err := db.Ready(ctx); err != nil || !alive() {
+		t.Fatalf("Ready: %v, alive %v", err, alive())
+	}
+	m.Leave(ctx)
+	if err := db.EnsureLive(ctx); err != nil {
+		t.Fatalf("EnsureLive after Leave: %v", err)
+	}
+	if nodes, err := db.Nodes(ctx); err != nil || len(nodes) != 0 {
+		t.Fatalf("nodes after Leave and EnsureLive: %+v, %v", nodes, err)
+	}
+}
+
 // joinAll joins each handle as a node (servers on one database, as high
 // availability runs them); the first handle takes the scheduler lease.
 func joinAll(t *testing.T, dbs ...*DB) {

@@ -358,6 +358,19 @@ func (d *DB) UploadSessionOwner(ctx context.Context, kind, id string) (replica s
 	return replica, err
 }
 
+// UploadSessionReplica returns the replica holding the session as the
+// database has it now: its state, and Alive by its node's heartbeat. It
+// returns ErrNotFound when there is no such session, and when its replica
+// is no longer listed.
+func (d *DB) UploadSessionReplica(ctx context.Context, kind, id string) (Replica, error) {
+	r, err := scanReplica(d.sql.QueryRowContext(ctx, replicaSelect+`
+WHERE id = (SELECT s.replica FROM upload_sessions s WHERE s.kind = ? AND s.id = ?)`, NodeTTL.Milliseconds(), kind, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Replica{}, ErrNotFound
+	}
+	return r, err
+}
+
 // EndUploadSession forgets a session; one that is gone already is no error.
 func (d *DB) EndUploadSession(ctx context.Context, kind, id string) error {
 	_, err := d.sql.ExecContext(ctx, `DELETE FROM upload_sessions WHERE kind = ? AND id = ?`, kind, id)

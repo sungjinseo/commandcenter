@@ -70,7 +70,9 @@ type Member struct {
 
 	draining     atomic.Bool
 	leader       atomic.Bool
-	authPruned   time.Time              // the last pruneAuthState; beat runs on one goroutine at a time
+	beatMu       sync.Mutex             // one beat at a time: the loop's and EnsureLive's
+	left         bool                   // Leave ran: no beat registers the node again; under beatMu
+	authPruned   time.Time              // the last pruneAuthState; under beatMu
 	incompatible atomic.Pointer[string] // why the database schema is not this build's, or nil
 
 	stop  context.CancelFunc
@@ -94,7 +96,7 @@ VALUES(?, ?, ?, ?, `+now+`, `+now+`, 0)`, id, hostname, version, schemaVersion);
 		return nil, fmt.Errorf("open the lock connection: %w", err)
 	}
 	d.cl.listen()
-	if err := m.beat(dbctx); err != nil { // the lease and the schema check, at once
+	if err := m.renew(dbctx); err != nil { // the lease and the schema check, at once
 		log.Warn("could not renew this node's registration", "err", logsafe.Err(err))
 	}
 	hctx, stop := context.WithCancel(context.Background())
@@ -117,12 +119,72 @@ func (m *Member) run(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		err := m.beat(ctx)
+		err := m.renew(ctx)
 		if err != nil && !failing && ctx.Err() == nil {
 			m.log.Warn("could not renew this node's registration; other nodes see it as gone after "+NodeTTL.String(), "err", logsafe.Err(err))
 		}
 		failing = err != nil
 	}
+}
+
+// renew is beat, one at a time, and none once Leave ran.
+func (m *Member) renew(ctx context.Context) error {
+	m.beatMu.Lock()
+	defer m.beatMu.Unlock()
+	if m.left {
+		return nil
+	}
+	return m.beat(ctx)
+}
+
+// liveMargin is how old this node's own heartbeat may get before EnsureLive
+// renews it: HeartbeatEvery short of NodeTTL, the age at which the other
+// nodes see it as gone.
+func liveMargin() time.Duration {
+	if HeartbeatEvery < NodeTTL {
+		return NodeTTL - HeartbeatEvery
+	}
+	return NodeTTL
+}
+
+// EnsureLive makes sure the other nodes see this node as alive: once it
+// joined, if its row's heartbeat (by the database clock) is older than
+// liveMargin, as it is after the node lost the database for longer than
+// NodeTTL, it renews the row now rather than at the next heartbeat. Ready
+// checks it, and so does the start of an upload session, whose requests
+// the other nodes forward to its node only while that node is alive. It
+// does nothing before Join and after Leave. Callers that find the row
+// lapsed at once renew it once.
+func (d *DB) EnsureLive(ctx context.Context) error {
+	m := d.self.Load()
+	if m == nil {
+		return nil
+	}
+	if live, err := m.live(ctx); err != nil || live {
+		return err
+	}
+	m.beatMu.Lock()
+	defer m.beatMu.Unlock()
+	if m.left {
+		return nil
+	}
+	if live, err := m.live(ctx); err != nil || live { // another caller renewed it meanwhile
+		return err
+	}
+	if err := m.beat(ctx); err != nil {
+		return fmt.Errorf("this node's registration lapsed (the other nodes see it as gone) and could not be renewed: %w", err)
+	}
+	m.log.Info("renewed this node's lapsed registration: it could not reach the database for a while")
+	return nil
+}
+
+// live reports whether the node's row has a heartbeat newer than
+// liveMargin, by the database clock.
+func (m *Member) live(ctx context.Context) (bool, error) {
+	var live bool
+	err := m.d.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ? AND heartbeat_at > `+dbNow+` - ?)`,
+		m.id, liveMargin().Milliseconds()).Scan(&live)
+	return live, err
 }
 
 // beat renews the row (recreating it if it went), renews or takes the
@@ -222,6 +284,9 @@ func (m *Member) Drain(ctx context.Context) {
 func (m *Member) Leave(ctx context.Context) {
 	m.leave.Do(func() {
 		m.draining.Store(true)
+		m.beatMu.Lock()
+		m.left = true
+		m.beatMu.Unlock()
 		m.stopHeartbeat()
 		m.unregister()
 	})
@@ -249,7 +314,8 @@ func (m *Member) unregister() {
 // Ready reports whether this process should take requests (the readiness
 // of GET /service/rest/v1/status/writable): the database answers and, once
 // Join ran, the node is not draining, the schema is one this build runs
-// on, and the lock connection and the listener are up.
+// on, the lock connection and the listener are up, and the other nodes see
+// it as alive (EnsureLive).
 func (d *DB) Ready(ctx context.Context) error {
 	if err := d.Ping(ctx); err != nil {
 		return err
@@ -270,7 +336,7 @@ func (d *DB) Ready(ctx context.Context) error {
 	if !d.cl.up.Load() {
 		return errors.New("the change listener (LISTEN " + notifyChannel + ") is not connected")
 	}
-	return nil
+	return d.EnsureLive(ctx)
 }
 
 // Nodes returns the registered nodes, oldest first.

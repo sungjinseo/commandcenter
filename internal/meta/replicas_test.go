@@ -263,6 +263,23 @@ func TestUploadSessions(t *testing.T) {
 	if _, err := db.UploadSessionOwner(ctx, "docker", "u2"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("owner of no session: %v", err)
 	}
+	// The owner's replica row as it is now: no row yet is ErrNotFound.
+	if _, err := db.UploadSessionReplica(ctx, "s3", "u1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("replica of a session whose replica is not listed: %v", err)
+	}
+	if _, err := db.RegisterReplica(ctx, "r2", "http://r2", "node-2"); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := db.UploadSessionReplica(ctx, "s3", "u1"); err != nil || r.ID != "r2" || r.AdvertiseURL != "http://r2" || r.Alive {
+		t.Fatalf("replica of u1, its node not live: %+v, %v", r, err)
+	}
+	liveNode(t, db, "node-2")
+	if r, err := db.UploadSessionReplica(ctx, "s3", "u1"); err != nil || r.ID != "r2" || !r.Alive || r.State != ReplicaJoining {
+		t.Fatalf("replica of u1, its node live: %+v, %v", r, err)
+	}
+	if _, err := db.UploadSessionReplica(ctx, "docker", "u2"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("replica of no session: %v", err)
+	}
 	ids := func(kind, repo string) string {
 		t.Helper()
 		list, err := db.ListUploadSessions(ctx, kind, repo)
