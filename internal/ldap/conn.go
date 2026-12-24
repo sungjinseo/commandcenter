@@ -22,8 +22,8 @@ import (
 )
 
 // The decoder refuses a message (and any element in it) declared longer
-// than this before reading it. The setting is process-wide; go-ldap is its
-// only user here.
+// than this before reading it, and one of indefinite length once that much
+// of it is read. The setting is process-wide: go-ldap is its only user here.
 func init() { ber.MaxPacketLengthBytes = maxMessageBytes }
 
 // Result codes used here.
@@ -90,8 +90,18 @@ type DialOptions struct {
 	RootCAs            *x509.CertPool
 }
 
+// maxConns bounds the LDAP connections open at once in the process. go-ldap
+// decodes a whole message before the bounds of an entry apply, and a hostile
+// directory can make one connection hold some 400 MB within its byte budget:
+// with this, all of them together hold at most maxConns times that.
+const maxConns = 4
+
+// connSlots holds a token for every open connection (Dial to Close).
+var connSlots = make(chan struct{}, maxConns)
+
 // Conn is one LDAP connection. It is not safe for concurrent use.
 type Conn struct {
+	release func() // gives back the connection slot; once
 	raw     *meter // the TCP connection under any TLS: its deadline and byte budget bound each operation
 	lc      *goldap.Conn
 	timeout time.Duration
@@ -135,9 +145,16 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
+	select { // a free slot, or the caller's end: waiting is not a failure of its own
+	case connSlots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, fmt.Errorf("ldap: %w", ctx.Err())
+	}
+	release := sync.OnceFunc(func() { <-connSlots })
 	d := net.Dialer{Timeout: timeout}
 	tcp, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
+		release()
 		return nil, fmt.Errorf("ldap: connect to %s: %w", addr, err)
 	}
 	raw := &meter{Conn: tcp}
@@ -148,12 +165,13 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 		raw.SetDeadline(time.Now().Add(timeout))
 		if err := tc.HandshakeContext(ctx); err != nil {
 			raw.Close()
+			release()
 			return nil, fmt.Errorf("ldap: TLS handshake with %s: %w", addr, err)
 		}
 		raw.SetDeadline(time.Time{}) // go-ldap reads from now on: no deadline until an operation sets one
 		nc = tc
 	}
-	c := &Conn{raw: raw, timeout: timeout, host: host}
+	c := &Conn{raw: raw, timeout: timeout, host: host, release: release}
 	c.watch(ctx)
 	c.lc = goldap.NewConn(nc, scheme == "ldaps")
 	c.lc.SetTimeout(timeout)
@@ -221,8 +239,10 @@ func tlsConfig(host string, o DialOptions) *tls.Config {
 		MinVersion: tls.VersionTLS12}
 }
 
-// Close sends an UnbindRequest (best effort) and closes the connection.
+// Close sends an UnbindRequest (best effort), closes the connection and
+// frees its slot.
 func (c *Conn) Close() error {
+	defer c.release()
 	if c.stop != nil {
 		c.stop()
 	}
@@ -231,7 +251,8 @@ func (c *Conn) Close() error {
 	return c.lc.Close()
 }
 
-// StartTLS upgrades a plain connection.
+// StartTLS upgrades a plain connection. After an error the connection is of
+// no further use (go-ldap has stopped reading it): close it.
 func (c *Conn) StartTLS(ctx context.Context, o DialOptions) error {
 	c.watch(ctx)
 	if err := c.begin(opBytes); err != nil {

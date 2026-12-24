@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -969,6 +970,115 @@ func TestDiagnoseStaticGroups(t *testing.T) {
 		if last.Step != "groups" || !last.OK || !strings.Contains(last.Detail, "found under ou=groups,dc=example,dc=org: [team, cn=team,") ||
 			!strings.Contains(last.Detail, "roles: [deployer]") {
 			t.Errorf("%+v", steps)
+		}
+	}
+}
+
+// Several entries of many small values in one search, each under the message
+// cap: go-ldap decodes some of them at once (it reads ahead of what it hands
+// out), each costing far more memory than its bytes. The search is refused at
+// the first entry over 1024 values of one attribute, and what it costs is
+// bounded by the 4 MiB the search may read: the worst case of one connection.
+func TestSeveralLargeEntriesInOneSearch(t *testing.T) {
+	vals := make([]string, 450_000) // ~900 KiB of empty values
+	one := entryMsg("cn=g,dc=x", attr("cn", vals...))
+	reply := append(bytes.Repeat(one, 5), searchDone()...)
+	var err error
+	n := allocated(func() {
+		c, derr := ldap.Dial(context.Background(), ldap.DialOptions{URL: rawServer(t, reply), Timeout: 5 * time.Second})
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		defer c.Close()
+		_, err = c.Search(ldap.SearchRequest{BaseDN: "dc=x", Filter: "(cn=*)", Attributes: []string{"cn"}, SizeLimit: 1000})
+	})
+	if err == nil || !strings.Contains(err.Error(), "more than 1024 values") && !strings.Contains(err.Error(), "bytes") {
+		t.Fatalf("five entries of 450k values: %v", err)
+	}
+	t.Logf("allocated %d bytes for %d offered: %v", n, len(reply), err)
+	if n > 512<<20 { // about 180 MB
+		t.Fatalf("allocated %d bytes", n)
+	}
+	// Entries within every per-entry bound (64 attributes of 1000 values)
+	// stop at the bytes of the search.
+	var attrs []*ber.Packet
+	for i := range 64 {
+		attrs = append(attrs, attr(fmt.Sprintf("a%d", i), slices.Repeat([]string{"fourteen-bytes"}, 1000)...))
+	}
+	reply = append(bytes.Repeat(entryMsg("cn=g,dc=x", attrs...), 6), searchDone()...)
+	n = allocated(func() { _, err = rawSearchLimit(t, reply, 1000, "a0") })
+	if err == nil || !strings.Contains(err.Error(), "bytes") {
+		t.Fatalf("six entries of 64000 values: %v", err)
+	}
+	t.Logf("allocated %d bytes for %d offered", n, len(reply))
+	if n > 512<<20 { // about 290 MB: 4 MiB read, some 70 times that
+		t.Fatalf("allocated %d bytes", n)
+	}
+}
+
+func rawSearchLimit(t *testing.T, reply []byte, limit int, attrs ...string) ([]ldap.Entry, error) {
+	t.Helper()
+	c, err := ldap.Dial(context.Background(), ldap.DialOptions{URL: rawServer(t, reply), Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	return c.Search(ldap.SearchRequest{BaseDN: "dc=x", Filter: "(uid=a)", Attributes: attrs, SizeLimit: limit})
+}
+
+// At most four LDAP connections are open at once in the process: a fifth
+// waits for one of them to close, and a caller that leaves while it waits
+// gets its context's error at once, without contacting the directory.
+func TestConnectionsBounded(t *testing.T) {
+	s := ldaptest.New(t, nil)
+	seed(s)
+	cfg := config(s.URL("ldap"))
+	cfg.TimeoutSeconds = 10
+	entered, gate := make(chan struct{}, 8), make(chan struct{})
+	s.SetSearchHook(func(string) int64 { entered <- struct{}{}; <-gate; return -1 })
+	open := sync.OnceFunc(func() { close(gate) })
+	defer open() // also when the test fails: the server waits for its connections
+	cl := &ldap.Client{}
+	done := make(chan error, 8)
+	find := func() { _, err := cl.Find(context.Background(), cfg, "alice"); done <- err }
+	for range 4 {
+		go find()
+	}
+	for range 4 {
+		<-entered
+	}
+	go find() // the fifth
+	time.Sleep(200 * time.Millisecond)
+	if d := s.Dials(); d != 4 {
+		t.Fatalf("%d connections while four are open", d)
+	}
+	left, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := cl.Authenticate(left, cfg, "alice", "alice-pw"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("waiting past the deadline: %v", err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("waited %v past a 100ms deadline", took)
+	}
+	if steps := cl.Diagnose(left, cfg, "", ""); len(steps) == 0 || steps[len(steps)-1].OK {
+		t.Errorf("diagnose past the deadline: %+v", steps)
+	}
+	if d := s.Dials(); d != 4 {
+		t.Fatalf("%d connections while four are open", d)
+	}
+	gate <- struct{}{} // one of the four finishes: the fifth goes on
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	if d := s.Dials(); d != 5 {
+		t.Fatalf("%d connections after one closed", d)
+	}
+	open()
+	for range 4 {
+		if err := <-done; err != nil {
+			t.Error(err)
 		}
 	}
 }

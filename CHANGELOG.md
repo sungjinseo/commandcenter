@@ -24,8 +24,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   serialization only, the key chosen by kid (an unknown kid refetches the JWKS at most once a minute), and issuer,
   audience, azp, expiry, issued-at and nonce with one minute of clock skew.
 - LDAP directories are reached with go-ldap instead of our own BER code. The bounds are as before: a message over
-  1 MiB is refused before it is read, an entry with more than 64 attributes or 1024 values of one attribute is
-  refused, a search stops past its size limit (2 users, 1024 static groups) also when the server ignores it and
+  1 MiB is refused (before it is read, or once 1 MiB of it is read when its length is indefinite), an entry with
+  more than 64 attributes or 1024 values of one attribute is refused, a search stops past its size limit (2 users, 1024 static groups) also when the server ignores it and
   past 64 references, every operation has the timeout, and a caller that leaves stops it. The filters sent are
   checked as before: and, or, not, equality and presence only. What differs:
   - A search stops at 4 MiB read from the connection, TLS records included (about 0.2% more than the messages),
@@ -33,8 +33,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - A reply for another message id (also a notice of disconnection) or one that is not an LDAP message is skipped:
     the operation fails at its timeout, or when the server closes the connection, instead of at once.
   - go-ldap reads a whole message before the bounds of an entry apply, and takes more memory for it: about 13 times
-    a large value and some 170 bytes a small one. A directory that sends 1 MiB of empty values in one entry costs
-    that login about 150 MiB before it is refused (before: about 1 MiB).
+    a large value and some 170 bytes a small one, and it reads several messages ahead. A hostile directory (or
+    someone between it and plain `ldap://`) can make one connection allocate some 160 MB per message and up to
+    about 650 MB (400 MB held at once) within the 4 MiB a search may read; before, about 15 MB. At most 4 LDAP
+    connections are open at once (logins, re-checks and the LDAP test together), so all of them hold at most about
+    1.6 GB; a fifth waits for one to close, or until its request ends.
   - Filter values escape every byte over 0x7f as well (`\c3\bc` for `ü`); the directory matches the same entries.
 - When the LDAP configuration is loaded or changes, a warning is logged if its `userFilter` or static group settings
   make a filter the client refuses (see below).
