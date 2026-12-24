@@ -8,9 +8,12 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -18,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -35,7 +39,8 @@ type Server struct {
 	ClientSecret string
 
 	mu           sync.Mutex
-	Alg          string         // "RS256" (default) or "ES256"
+	Alg          string         // "RS256" (default) or "ES256"; also "none", "HS256" (keyed with the RSA key's PEM), "RS384" and "PS256" for attack tests
+	JSONForm     bool           // send the ID token in the flattened JSON serialization instead of compact
 	Claims       map[string]any // added to, or overriding, the standard claims
 	Userinfo     map[string]any // answered by /userinfo; nil answers 404
 	Issuer       string         // the iss claim and discovery issuer; defaults to URL
@@ -47,7 +52,9 @@ type Server struct {
 	Authorizes   []url.Values // recorded authorization requests
 	TokenCalls   int
 	JWKSCalls    int
+	rotations    int
 	rsaKey       *rsa.PrivateKey
+	rsaKid       string
 	ecKey        *ecdsa.PrivateKey
 	otherKey     *rsa.PrivateKey
 	accessTokens map[string]string // access token -> sub
@@ -75,7 +82,7 @@ func New(t testing.TB, useTLS bool) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{ClientID: "cc-client", ClientSecret: "cc-secret&chars", Alg: "RS256", rsaKey: rk, ecKey: ek, otherKey: ok,
+	s := &Server{ClientID: "cc-client", ClientSecret: "cc-secret&chars", Alg: "RS256", rsaKey: rk, rsaKid: "rsa-1", ecKey: ek, otherKey: ok,
 		codes: map[string]codeRec{}, accessTokens: map[string]string{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", s.discovery)
@@ -146,11 +153,11 @@ func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 func (s *Server) jwks(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.JWKSCalls++
+	pub, kid := s.rsaKey.PublicKey, s.rsaKid
 	s.mu.Unlock()
-	pub := s.rsaKey.PublicKey
 	ec := s.ecKey.PublicKey
 	writeJSON(w, http.StatusOK, map[string]any{"keys": []map[string]any{
-		{"kty": "RSA", "kid": "rsa-1", "use": "sig", "alg": "RS256", "n": b64(pub.N.Bytes()), "e": b64(big.NewInt(int64(pub.E)).Bytes())},
+		{"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256", "n": b64(pub.N.Bytes()), "e": b64(big.NewInt(int64(pub.E)).Bytes())},
 		{"kty": "EC", "kid": "ec-1", "use": "sig", "alg": "ES256", "crv": "P-256",
 			"x": b64(ec.X.FillBytes(make([]byte, 32))), "y": b64(ec.Y.FillBytes(make([]byte, 32)))},
 	}})
@@ -231,9 +238,23 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"id_token": s.sign(claims), "access_token": at, "token_type": "Bearer"})
 }
 
+// RotateRSAKey replaces the RSA signing key with a new one of bits bits
+// under a new kid: tokens are signed with it, and the JWKS lists only it.
+func (s *Server) RotateRSAKey(t testing.TB, bits int) {
+	t.Helper()
+	k, err := rsa.GenerateKey(rand.Reader, bits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rotations++
+	s.rsaKey, s.rsaKid = k, "rsa-rotated-"+strconv.Itoa(s.rotations)
+}
+
 // sign returns a compact JWS of claims under Alg (or the unlisted key).
 func (s *Server) sign(claims map[string]any) string {
-	hdr := map[string]string{"alg": s.Alg, "typ": "JWT", "kid": "rsa-1"}
+	hdr := map[string]string{"alg": s.Alg, "typ": "JWT", "kid": s.rsaKid}
 	if s.Alg == "ES256" {
 		hdr["kid"] = "ec-1"
 	}
@@ -243,6 +264,17 @@ func (s *Server) sign(claims map[string]any) string {
 	sum := sha256.Sum256([]byte(signed))
 	var sig []byte
 	switch {
+	case s.Alg == "none":
+	case s.Alg == "HS256":
+		der, _ := x509.MarshalPKIXPublicKey(&s.rsaKey.PublicKey)
+		m := hmac.New(sha256.New, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+		m.Write([]byte(signed))
+		sig = m.Sum(nil)
+	case s.Alg == "RS384":
+		sum384 := sha512.Sum384([]byte(signed))
+		sig, _ = rsa.SignPKCS1v15(rand.Reader, s.rsaKey, crypto.SHA384, sum384[:])
+	case s.Alg == "PS256":
+		sig, _ = rsa.SignPSS(rand.Reader, s.rsaKey, crypto.SHA256, sum[:], nil)
 	case s.Alg == "ES256" && s.WrongKey:
 		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		sig = ecSig(k, sum[:])
@@ -252,6 +284,10 @@ func (s *Server) sign(claims map[string]any) string {
 		sig, _ = rsa.SignPKCS1v15(rand.Reader, s.otherKey, crypto.SHA256, sum[:])
 	default:
 		sig, _ = rsa.SignPKCS1v15(rand.Reader, s.rsaKey, crypto.SHA256, sum[:])
+	}
+	if s.JSONForm {
+		j, _ := json.Marshal(map[string]string{"protected": b64(hb), "payload": b64(pb), "signature": b64(sig)})
+		return string(j)
 	}
 	return signed + "." + b64(sig)
 }
