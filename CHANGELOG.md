@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `config.example.yaml` now has `anonymousRead: false`; existing config files are unchanged.
+
 ## [0.7.0] - 2026-12-24
 
 ### Added

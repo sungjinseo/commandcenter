@@ -518,7 +518,10 @@ func TestJoinBesideOthers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second Join beside a live node: %v", err)
 	}
-	if d := time.Since(start); d > NodeTTL/2 {
+	// A join that waited for the other node would take NodeTTL or longer. The
+	// bound is the whole TTL because the time under it is only database round
+	// trips, which run long on a loaded machine.
+	if d := time.Since(start); d >= NodeTTL {
 		t.Fatalf("the joins took %v", d)
 	}
 	alive := func() (map[string]bool, int) {

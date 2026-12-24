@@ -374,7 +374,7 @@ kubectl apply -n <네임스페이스> -f deploy/kubernetes/commandcenter.yaml
 
 1. 검증한 버전을 고정해서 씁니다(`latest`나 기본 브랜치를 그대로 따라가지 않기). 업그레이드는 백업한 뒤에 하고, 다운그레이드는 지원하지 않습니다("업그레이드" 참고).
 2. TLS는 리버스 프록시에서 끝내고, 일반 설정의 `baseURL`을 `https://` 주소로 둡니다. 서버 포트 8081은 프록시에서만 닿게 합니다.
-3. 사내 전용 저장소라면 익명 읽기를 끕니다. 일반 설정의 `anonymousRead`와 저장소별 `anonymousRead`를 확인하세요. `config.example.yaml`은 시험하기 편하도록 `anonymousRead: true`입니다. 권한이 없는 로그인 사용자의 읽기까지 막으려면 `authenticatedRead`도 끕니다("읽기 권한" 참고).
+3. 사내 전용 저장소라면 익명 읽기를 끕니다. 일반 설정의 `anonymousRead`와 저장소별 `anonymousRead`를 확인하세요. `config.example.yaml`은 `anonymousRead: false`이므로, 공개할 저장소만 저장소별 `anonymousRead`로 켜세요. 권한이 없는 로그인 사용자의 읽기까지 막으려면 `authenticatedRead`도 끕니다("읽기 권한" 참고).
 4. 프록시에서 요청 본문 크기, 본문 수신·응답 전송 타임아웃, 클라이언트당 연결 수를 제한합니다.
 5. 메타데이터 DB는 PostgreSQL 13 이상입니다. 차트·compose가 띄우는 PostgreSQL을 쓴다면 그 볼륨을 블록 스토리지에 두고, 운영 규모나 고가용성이 필요하면 복제 구성된 PostgreSQL이나 관리형 서비스를 씁니다(`database.url`, `COMMANDCENTER_DATABASE_URL`, 차트의 `database.existingSecret`). `dataDir`는 영구 볼륨에 두고, 여러 대를 함께 띄우려면 모든 노드가 같은 PostgreSQL DB와 같은 `dataDir`(ReadWriteMany 공유 스토리지)를 씁니다("고가용성(여러 노드)" 참고).
 6. 메모리 한도와 `GOMEMLIMIT`을 함께 정합니다.
