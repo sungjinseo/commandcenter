@@ -1,6 +1,7 @@
 package oidc
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 	"time"
@@ -140,3 +141,72 @@ func TestRejectsWeakRSAKey(t *testing.T) {
 	_, err := login(t, newProvider(t, idp), idp)
 	wantIDTokenError(t, "1024-bit RSA key", err)
 }
+
+func TestRejectsTokenOutsideTheBase64urlAlphabet(t *testing.T) {
+	// go-jose would skip a line break inside a part and verify the
+	// re-encoded text, which the provider did sign.
+	for name, edit := range map[string]func(string) string{
+		"line break": func(tok string) string { return tok[:10] + "\n" + tok[10:] },
+		"padding":    func(tok string) string { return tok + "==" },
+		"space":      func(tok string) string { return " " + tok },
+	} {
+		idp := newAttackIdP(t)
+		idp.EditToken = edit
+		_, err := login(t, newProvider(t, idp), idp)
+		wantIDTokenError(t, name, err)
+	}
+}
+
+func TestRejectsUnencodedPayload(t *testing.T) {
+	// RFC 7797: a token signed over its payload unencoded. go-jose would
+	// verify it; it was never an ID token.
+	for _, hdr := range []map[string]any{{"b64": false, "crit": []string{"b64"}}, {"b64": false}} {
+		idp := newAttackIdP(t)
+		idp.Header = hdr
+		_, err := login(t, newProvider(t, idp), idp)
+		wantIDTokenError(t, "b64 false", err)
+	}
+	// "b64": true is the ordinary encoding.
+	idp := newAttackIdP(t)
+	idp.Header = map[string]any{"b64": true}
+	if _, err := login(t, newProvider(t, idp), idp); err != nil {
+		t.Fatalf("b64 true: %v", err)
+	}
+}
+
+// Refused since go-jose verifies ID tokens (CHANGELOG, Removed): before, an
+// unknown crit header was ignored and an unreadable JWKS key was skipped
+// unless a token selected it.
+
+func TestRejectsUnknownCriticalHeader(t *testing.T) {
+	idp := newAttackIdP(t)
+	idp.Header = map[string]any{"crit": []string{"x-ext"}, "x-ext": 1}
+	_, err := login(t, newProvider(t, idp), idp)
+	wantIDTokenError(t, "crit", err)
+}
+
+func TestJWKSWithAnUnreadableKeyFails(t *testing.T) {
+	big := make([]byte, 513) // a 4097-bit modulus: above go-jose's 4096
+	big[0] = 1
+	for name, k := range map[string]map[string]any{
+		"unknown kty":      {"kty": "XYZ", "kid": "x"},
+		"bad RSA encoding": {"kty": "RSA", "kid": "x", "n": "!!", "e": "AQAB"},
+		"RSA over 4096":    {"kty": "RSA", "kid": "x", "n": b64url(big), "e": "AQAB"},
+	} {
+		idp := newAttackIdP(t)
+		idp.ExtraJWKs = []map[string]any{k}
+		_, err := login(t, newProvider(t, idp), idp)
+		if err == nil || !strings.Contains(err.Error(), "jwks") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// Keys go-jose reads but no token may use are still fine: an
+	// encryption key and a symmetric one.
+	idp := newAttackIdP(t)
+	idp.ExtraJWKs = []map[string]any{{"kty": "oct", "kid": "hmac", "k": "c2VjcmV0"}, {"kty": "RSA", "kid": "rsa-1", "use": "enc", "n": "AQAB", "e": "AQAB"}}
+	if _, err := login(t, newProvider(t, idp), idp); err != nil {
+		t.Fatalf("extra readable keys: %v", err)
+	}
+}
+
+func b64url(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }

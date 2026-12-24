@@ -19,6 +19,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When the SAML realm is loaded, a warning is logged for each certificate that makes logins fail: an SP certificate
   (`spCertificate`) or IdP signing certificate outside its validity period, and an ECDSA IdP signing certificate
   (see below). The login error names the expired certificate too.
+- OIDC ID tokens are parsed and verified with go-jose instead of our own JWS code, and the provider's JWKS is read
+  by go-jose. The checks are as before: RS256 and ES256 (P-256) only, RSA keys of at least 2048 bits, the compact
+  serialization only, the key chosen by kid (an unknown kid refetches the JWKS at most once a minute), and issuer,
+  audience, azp, expiry, issued-at and nonce with one minute of clock skew.
 
 ### Removed
 
@@ -41,6 +45,14 @@ responses are unaffected):
 - Encrypted assertions with an element XML Encryption does not define there, or in another namespace, anywhere on
   the path to the keys and algorithms (gosaml2 reads those paths ignoring namespaces), with an empty CipherValue, or
   with both an inline and a detached EncryptedKey.
+
+OIDC input that go-jose refuses and that was accepted before (Keycloak, Entra ID, Okta and Google are unaffected):
+
+- A JWKS with any key go-jose cannot read, even one no token uses: an unknown `kty`, a malformed key, an RSA key
+  over 4096 bits, or an `x5c` certificate that does not match the key. Before, such a key was skipped unless a token
+  named it; now every login fails until the provider's JWKS is fixed.
+- ID tokens whose header has a `crit` parameter naming anything other than `b64`, or a `jwk` or `x5c` parameter that
+  go-jose cannot read.
 
 ## [0.7.0] - 2026-12-24
 

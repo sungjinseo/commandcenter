@@ -39,15 +39,18 @@ type Server struct {
 	ClientSecret string
 
 	mu           sync.Mutex
-	Alg          string         // "RS256" (default) or "ES256"; also "none", "HS256" (keyed with the RSA key's PEM), "RS384" and "PS256" for attack tests
-	JSONForm     bool           // send the ID token in the flattened JSON serialization instead of compact
-	Claims       map[string]any // added to, or overriding, the standard claims
-	Userinfo     map[string]any // answered by /userinfo; nil answers 404
-	Issuer       string         // the iss claim and discovery issuer; defaults to URL
-	WrongKey     bool           // sign with a key the JWKS does not list
-	AuthMethods  []string       // token_endpoint_auth_methods_supported; nil omits the field
-	NoUserinfo   bool           // omit userinfo_endpoint from discovery
-	Expired      bool           // issue tokens that expired an hour ago
+	Alg          string              // "RS256" (default) or "ES256"; also "none", "HS256" (keyed with the RSA key's PEM), "RS384" and "PS256" for attack tests
+	JSONForm     bool                // send the ID token in the flattened JSON serialization instead of compact
+	Header       map[string]any      // added to the ID token's header; with "b64": false the signature covers the payload unencoded
+	EditToken    func(string) string // when set, rewrites the signed ID token before it is sent
+	ExtraJWKs    []map[string]any    // listed in the JWKS after the two keys
+	Claims       map[string]any      // added to, or overriding, the standard claims
+	Userinfo     map[string]any      // answered by /userinfo; nil answers 404
+	Issuer       string              // the iss claim and discovery issuer; defaults to URL
+	WrongKey     bool                // sign with a key the JWKS does not list
+	AuthMethods  []string            // token_endpoint_auth_methods_supported; nil omits the field
+	NoUserinfo   bool                // omit userinfo_endpoint from discovery
+	Expired      bool                // issue tokens that expired an hour ago
 	codes        map[string]codeRec
 	Authorizes   []url.Values // recorded authorization requests
 	TokenCalls   int
@@ -153,14 +156,15 @@ func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 func (s *Server) jwks(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.JWKSCalls++
-	pub, kid := s.rsaKey.PublicKey, s.rsaKid
+	pub, kid, extra := s.rsaKey.PublicKey, s.rsaKid, s.ExtraJWKs
 	s.mu.Unlock()
 	ec := s.ecKey.PublicKey
-	writeJSON(w, http.StatusOK, map[string]any{"keys": []map[string]any{
+	keys := []map[string]any{
 		{"kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256", "n": b64(pub.N.Bytes()), "e": b64(big.NewInt(int64(pub.E)).Bytes())},
 		{"kty": "EC", "kid": "ec-1", "use": "sig", "alg": "ES256", "crv": "P-256",
 			"x": b64(ec.X.FillBytes(make([]byte, 32))), "y": b64(ec.Y.FillBytes(make([]byte, 32)))},
-	}})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": append(keys, extra...)})
 }
 
 func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
@@ -254,24 +258,31 @@ func (s *Server) RotateRSAKey(t testing.TB, bits int) {
 
 // sign returns a compact JWS of claims under Alg (or the unlisted key).
 func (s *Server) sign(claims map[string]any) string {
-	hdr := map[string]string{"alg": s.Alg, "typ": "JWT", "kid": s.rsaKid}
+	hdr := map[string]any{"alg": s.Alg, "typ": "JWT", "kid": s.rsaKid}
 	if s.Alg == "ES256" {
 		hdr["kid"] = "ec-1"
+	}
+	for k, v := range s.Header {
+		hdr[k] = v
 	}
 	hb, _ := json.Marshal(hdr)
 	pb, _ := json.Marshal(claims)
 	signed := b64(hb) + "." + b64(pb)
-	sum := sha256.Sum256([]byte(signed))
+	input := signed
+	if hdr["b64"] == false {
+		input = b64(hb) + "." + string(pb) // RFC 7797
+	}
+	sum := sha256.Sum256([]byte(input))
 	var sig []byte
 	switch {
 	case s.Alg == "none":
 	case s.Alg == "HS256":
 		der, _ := x509.MarshalPKIXPublicKey(&s.rsaKey.PublicKey)
 		m := hmac.New(sha256.New, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
-		m.Write([]byte(signed))
+		m.Write([]byte(input))
 		sig = m.Sum(nil)
 	case s.Alg == "RS384":
-		sum384 := sha512.Sum384([]byte(signed))
+		sum384 := sha512.Sum384([]byte(input))
 		sig, _ = rsa.SignPKCS1v15(rand.Reader, s.rsaKey, crypto.SHA384, sum384[:])
 	case s.Alg == "PS256":
 		sig, _ = rsa.SignPSS(rand.Reader, s.rsaKey, crypto.SHA256, sum[:], nil)
@@ -288,6 +299,9 @@ func (s *Server) sign(claims map[string]any) string {
 	if s.JSONForm {
 		j, _ := json.Marshal(map[string]string{"protected": b64(hb), "payload": b64(pb), "signature": b64(sig)})
 		return string(j)
+	}
+	if s.EditToken != nil {
+		return s.EditToken(signed + "." + b64(sig))
 	}
 	return signed + "." + b64(sig)
 }
