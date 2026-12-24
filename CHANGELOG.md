@@ -15,6 +15,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   verified by goxmldsig and encrypted assertions decrypted by gosaml2; the checks around them (one assertion, where
   signatures may be, exclusive canonicalization, RSA-SHA256/ECDSA-SHA256 and SHA-1 only with
   `allowSHA1Signatures`, RSA-OAEP key transport only, one decryption error) are as before.
+  ECDSA signatures in ASN.1 DER form, which goxmldsig reads, are now accepted.
+- When the SAML realm is loaded, a warning is logged for each certificate that makes logins fail: an SP certificate
+  (`spCertificate`) or IdP signing certificate outside its validity period, and an ECDSA IdP signing certificate
+  (see below). The login error names the expired certificate too.
 
 ### Removed
 
@@ -34,6 +38,9 @@ responses are unaffected):
   (the usual default) and AES-128/256-CBC, AES-128/192/256-GCM still work.
 - Encrypted assertions once the SP certificate (`spCertificate`) is outside its validity period.
 - Base64 in SignatureValue, DigestValue and CipherValue wrapped with spaces or tabs rather than line breaks.
+- Encrypted assertions with an element XML Encryption does not define there, or in another namespace, anywhere on
+  the path to the keys and algorithms (gosaml2 reads those paths ignoring namespaces), with an empty CipherValue, or
+  with both an inline and a detached EncryptedKey.
 
 ## [0.7.0] - 2026-12-24
 

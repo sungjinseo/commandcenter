@@ -13,11 +13,13 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -524,6 +526,41 @@ func TestSAMLEncryptedAndHTTPS(t *testing.T) {
 	}
 	if m := e.req(t, "GET", "/-/api/me", "", "", sc, false).json(t); m["owner"] != "saml:alice" {
 		t.Fatalf("me: %v", m)
+	}
+}
+
+// lockedBuffer is a log destination for handlers on several goroutines.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// A certificate that makes SAML logins fail is logged when the realm is
+// loaded, once until the warnings change.
+func TestSAMLCertificateWarning(t *testing.T) {
+	e := newEnv(t, "http://repo.example")
+	var logs lockedBuffer
+	e.ui.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	idp := samltest.NewECDSA(t)
+	wantStatus(t, e.admin(t, "PUT", "/-/api/realms/saml", samlBody(idp, "")), http.StatusOK)
+	wantStatus(t, e.admin(t, "PUT", "/-/api/realms", `{"realms":[{"id":"local","enabled":true},{"id":"token","enabled":true},{"id":"saml","enabled":true}]}`), http.StatusOK)
+	for range 2 {
+		e.samlStart(t, idp, "")
+	}
+	if got := logs.String(); strings.Count(got, "level=WARN") != 1 || !strings.Contains(got, "is ECDSA") || !strings.Contains(got, "DER form") {
+		t.Fatalf("log:\n%s", got)
 	}
 }
 

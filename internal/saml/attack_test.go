@@ -105,6 +105,15 @@ func TestRejectsUnsignedAssertion(t *testing.T) {
 	}
 	// Checking nothing is refused outright.
 	refused(t, withFlags(base, false, false), "nothing checked", build(t, idp, p, true, true), reqID)
+	// Encrypted, and no signature inside or out.
+	keyPEM, certPEM, _ := saml.GenerateKeyPair("cc.example")
+	base.Key, base.Cert, _ = saml.ParseKeyPair(keyPEM, certPEM)
+	enc := samltest.Response(p, samltest.Encrypt(t, samltest.Assertion(p), base.Cert, samltest.AES256GCM, false))
+	for _, f := range flagSets {
+		if err := refused(t, withFlags(base, f.resp, f.asrt), "encrypted, "+f.name, enc, reqID); !strings.Contains(err.Error(), "signed") {
+			t.Errorf("encrypted, %s: %v", f.name, err)
+		}
+	}
 }
 
 func TestRejectsCommentInjection(t *testing.T) {
@@ -227,6 +236,7 @@ func TestEncryptedAssertion(t *testing.T) {
 		{"rsa-oaep-mgf1p, SHA-1 digest", samltest.EncryptOpts{}, true},
 		{"rsa-oaep-mgf1p, SHA-256 digest", samltest.EncryptOpts{SHA256: true}, false},                                              // stricter
 		{"xmlenc11 rsa-oaep, SHA-1 digest", samltest.EncryptOpts{OAEP11: true}, true},                                              //
+		{"xmlenc11 rsa-oaep, SHA-1 digest, MGF1-SHA-256", samltest.EncryptOpts{OAEP11: true, MGF256: true}, false},                 // stricter
 		{"xmlenc11 rsa-oaep, SHA-256 digest, MGF1-SHA-256", samltest.EncryptOpts{OAEP11: true, SHA256: true, MGF256: true}, false}, // stricter
 	}
 	algs := []struct {
@@ -263,6 +273,51 @@ func TestEncryptedAssertion(t *testing.T) {
 	des := strings.Replace(samltest.EncryptWith(t, signed, sp.Cert, samltest.AES128CBC, samltest.EncryptOpts{}), samltest.AES128CBC, "http://www.w3.org/2001/04/xmlenc#tripledes-cbc", 1)
 	if err := refused(t, sp, "tripledes-cbc", samltest.Response(p, des), reqID); !strings.Contains(err.Error(), "unsupported assertion encryption") {
 		t.Fatalf("tripledes-cbc: %v", err)
+	}
+
+	// gosaml2 reads the encrypted assertion namespace-blind, the last of
+	// repeated elements winning and an empty inline key falling back to a
+	// detached one. Each of these would have it use PKCS#1 v1.5 or Triple
+	// DES; each is refused by the shape checks, which run before any RSA
+	// operation (a failure past them is the decryption error, never these).
+	oaep := samltest.EncryptWith(t, signed, sp.Cert, samltest.AES128CBC, samltest.EncryptOpts{})
+	v15enc := samltest.EncryptWith(t, signed, sp.Cert, samltest.AES128CBC, samltest.EncryptOpts{RSA15: true})
+	const rsa15, oaepAlg = `Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-1_5"`, `Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"`
+	ekStart, ekEnd := strings.Index(v15enc, "<xenc:EncryptedKey>"), strings.Index(v15enc, "</xenc:EncryptedKey>")+len("</xenc:EncryptedKey>")
+	detachedV15 := strings.Replace(v15enc[ekStart:ekEnd], "<xenc:EncryptedKey>", `<xenc:EncryptedKey xmlns:xenc="http://www.w3.org/2001/04/xmlenc#">`, 1)
+	firstCV := strings.Index(oaep, "<xenc:CipherValue>") + len("<xenc:CipherValue>")
+	emptyInline := oaep[:firstCV] + oaep[firstCV+strings.Index(oaep[firstCV:], "</xenc:CipherValue>"):]
+	for name, doc := range map[string]string{
+		"foreign EncryptionMethod with rsa-1_5 beside the key's": strings.Replace(v15enc, "<xenc:EncryptionMethod "+rsa15+"/>",
+			"<xenc:EncryptionMethod "+oaepAlg+"/><z:EncryptionMethod xmlns:z=\"urn:z\" "+rsa15+"/>", 1),
+		"foreign EncryptionMethod with tripledes-cbc beside the data's": strings.Replace(oaep, `<xenc:EncryptionMethod Algorithm="`+samltest.AES128CBC+`"/>`,
+			`<xenc:EncryptionMethod Algorithm="`+samltest.AES128CBC+`"/><z:EncryptionMethod xmlns:z="urn:z" Algorithm="http://www.w3.org/2001/04/xmlenc#tripledes-cbc"/>`, 1),
+		"empty inline CipherValue and a detached rsa-1_5 key": strings.Replace(emptyInline, "</saml:EncryptedAssertion>", detachedV15+"</saml:EncryptedAssertion>", 1),
+		"detached rsa-1_5 key beside an inline one":           strings.Replace(oaep, "</saml:EncryptedAssertion>", detachedV15+"</saml:EncryptedAssertion>", 1),
+		"foreign EncryptedKey with rsa-1_5 in the KeyInfo": strings.Replace(oaep, "</ds:KeyInfo>",
+			`<z:EncryptedKey xmlns:z="urn:z"><z:EncryptionMethod `+rsa15+`/></z:EncryptedKey></ds:KeyInfo>`, 1),
+		"foreign KeyInfo beside EncryptedData's": strings.Replace(oaep, "</ds:KeyInfo>", `</ds:KeyInfo><z:KeyInfo xmlns:z="urn:z"/>`, 1),
+		"empty inline CipherValue":               emptyInline,
+	} {
+		if doc == oaep || doc == v15enc {
+			t.Fatalf("%s: bad fixture", name)
+		}
+		err := refused(t, sp, name, samltest.Response(p, doc), reqID)
+		if err.Error() == "the encrypted assertion could not be decrypted" || !regexp.MustCompile(`unsupported|exactly one|inline CipherValue`).MatchString(err.Error()) {
+			t.Errorf("%s: %v, want a refusal by the shape checks", name, err)
+		}
+	}
+
+	// A content key of another length than the algorithm's (gosaml2 would
+	// take any AES key), and base64 indented with spaces.
+	for name, doc := range map[string]string{
+		"AES-128 with a 32-byte key": samltest.EncryptWith(t, signed, sp.Cert, samltest.AES128GCM, samltest.EncryptOpts{KeyLen: 32}),
+		"AES-256 with a 16-byte key": samltest.EncryptWith(t, signed, sp.Cert, samltest.AES256CBC, samltest.EncryptOpts{KeyLen: 16}),
+		"CipherValue indented":       strings.ReplaceAll(samltest.EncryptWith(t, signed, sp.Cert, samltest.AES256GCM, samltest.EncryptOpts{}), "\n", "\n  "),
+	} {
+		if err := refused(t, sp, name, samltest.Response(p, doc), reqID); err.Error() != "the encrypted assertion could not be decrypted" {
+			t.Errorf("%s: %v, want the decryption error", name, err)
+		}
 	}
 
 	// Every failure to decrypt is the same error, whatever the cause.
@@ -352,7 +407,9 @@ func TestNowRefused(t *testing.T) {
 	// goxmldsig reads only ASN.1 DER.
 	ec := samltest.NewECDSA(t)
 	doc := toRawECDSA(t, build(t, ec, ec.Defaults(entityID, acs, reqID, now), true, false))
-	refused(t, newSP(t, ec), "ECDSA r||s", doc, reqID)
+	if err := refused(t, newSP(t, ec), "ECDSA r||s", doc, reqID); !strings.Contains(err.Error(), "ECDSA verification failure") || !strings.Contains(err.Error(), "DER form") {
+		t.Fatalf("ECDSA r||s: %v", err)
+	}
 
 	// An identity provider certificate outside its validity.
 	k, _ := rsa.GenerateKey(rand.Reader, 2048)
@@ -363,7 +420,7 @@ func TestNowRefused(t *testing.T) {
 	old := &samltest.IdP{EntityID: idp.EntityID, SSOURL: idp.SSOURL, Key: k, Cert: cert}
 	sp := newSP(t, idp)
 	sp.IdP.Certs = []*x509.Certificate{cert}
-	if err := refused(t, sp, "expired certificate", build(t, old, p, true, true), reqID); !strings.Contains(err.Error(), "not valid at this time") {
+	if err := refused(t, sp, "expired certificate", build(t, old, p, true, true), reqID); !strings.Contains(err.Error(), "is valid now") {
 		t.Fatalf("expired certificate: %v", err)
 	}
 
@@ -372,7 +429,20 @@ func TestNowRefused(t *testing.T) {
 	sp = newSP(t, idp)
 	sp.IdP.Certs = append(sp.IdP.Certs, other.Cert)
 	a := idp.Sign(t, samltest.Assertion(p), p.AssertionID, samltest.SignOpts{NoKeyInfo: true})
-	refused(t, sp, "no KeyInfo, two certificates", samltest.Response(p, a), reqID)
+	if err := refused(t, sp, "no KeyInfo, two certificates", samltest.Response(p, a), reqID); !strings.Contains(err.Error(), "Missing x509 Element") {
+		t.Fatalf("no KeyInfo, two certificates: %v", err)
+	}
+	// A KeyInfo without an X509Certificate, and one whose first certificate
+	// is not in the metadata (goxmldsig takes the first).
+	a = idp.Sign(t, samltest.Assertion(p), p.AssertionID, samltest.SignOpts{})
+	noCert := regexp.MustCompile(`(?s)<ds:X509Data>.*</ds:X509Data>`).ReplaceAllString(a, "<ds:KeyName>idp</ds:KeyName>")
+	if err := refused(t, newSP(t, idp), "KeyInfo without X509Certificate", samltest.Response(p, noCert), reqID); !strings.Contains(err.Error(), "missing X509Certificate") {
+		t.Fatalf("KeyInfo without X509Certificate: %v", err)
+	}
+	otherFirst := strings.Replace(a, "<ds:X509Data>", "<ds:X509Data><ds:X509Certificate>"+other.CertB64()+"</ds:X509Certificate>", 1)
+	if err := refused(t, newSP(t, idp), "unknown first certificate", samltest.Response(p, otherFirst), reqID); !strings.Contains(err.Error(), "Could not verify certificate") {
+		t.Fatalf("unknown first certificate: %v", err)
+	}
 	mustOK(t, newSP(t, idp), samltest.Response(p, a), reqID) // with one it is that one
 
 	// A signature in a position the SP does not require is verified too.
@@ -397,7 +467,7 @@ func TestNowRefused(t *testing.T) {
 	der, _ = x509.CreateCertificate(rand.Reader, tmpl, tmpl, &sp.Key.PublicKey, sp.Key)
 	sp.Cert, _ = x509.ParseCertificate(der)
 	enc := samltest.Encrypt(t, idp.Sign(t, samltest.Assertion(p), p.AssertionID, samltest.SignOpts{}), sp.Cert, samltest.AES256GCM, false)
-	if err := refused(t, sp, "expired SP certificate", samltest.Response(p, enc), reqID); err.Error() != "the encrypted assertion could not be decrypted" {
+	if err := refused(t, sp, "expired SP certificate", samltest.Response(p, enc), reqID); !strings.Contains(err.Error(), "spCertificate") {
 		t.Fatalf("expired SP certificate: %v", err)
 	}
 }
@@ -455,4 +525,25 @@ func toRawECDSA(t *testing.T, doc string) string {
 		sig.S.FillBytes(raw[32:])
 		return "<ds:SignatureValue>" + base64.StdEncoding.EncodeToString(raw) + "</ds:SignatureValue>"
 	})
+}
+
+func TestCertificateWarnings(t *testing.T) {
+	idp := samltest.New(t)
+	sp := newSP(t, idp)
+	keyPEM, certPEM, _ := saml.GenerateKeyPair("cc.example")
+	sp.Key, sp.Cert, _ = saml.ParseKeyPair(keyPEM, certPEM)
+	if w := sp.CertificateWarnings(now); len(w) != 0 {
+		t.Fatalf("valid certificates: %q", w)
+	}
+	later := now.AddDate(20, 0, 0) // past both certificates
+	w := strings.Join(sp.CertificateWarnings(later), "\n")
+	for _, want := range []string{"spCertificate", "identity provider signing certificate " + saml.Fingerprint(idp.Cert)} {
+		if !strings.Contains(w, want) {
+			t.Errorf("warnings lack %q:\n%s", want, w)
+		}
+	}
+	ec := samltest.NewECDSA(t)
+	if w := strings.Join(newSP(t, ec).CertificateWarnings(now), "\n"); !strings.Contains(w, "is ECDSA") {
+		t.Errorf("ECDSA: %q", w)
+	}
 }

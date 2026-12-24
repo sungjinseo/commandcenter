@@ -51,6 +51,7 @@ type samlRealm struct {
 	err       error
 	fetchedAt time.Time // the last successful fetch of a metadata URL
 	triedAt   time.Time
+	warned    string // the certificate warnings last logged
 }
 
 func (r *samlRealm) reset() {
@@ -184,7 +185,26 @@ func (u *UI) samlSP(ctx context.Context) (*saml.SP, error) {
 	if sp.IdP, _, err = u.samlIdP(ctx, cfg); err != nil {
 		return nil, fmt.Errorf("the identity provider metadata: %w", err)
 	}
+	u.samlWarn(sp)
 	return sp, nil
+}
+
+// samlWarn logs, once each time they change, the certificate problems that
+// make SAML logins fail.
+func (u *UI) samlWarn(sp *saml.SP) {
+	w := sp.CertificateWarnings(time.Now())
+	key := strings.Join(w, "\n")
+	r := &u.saml
+	r.mu.Lock()
+	changed := key != r.warned
+	r.warned = key
+	r.mu.Unlock()
+	if !changed || u.Log == nil {
+		return
+	}
+	for _, m := range w {
+		u.Log.Warn("saml realm: "+m, "realm", "saml")
+	}
 }
 
 // samlUsable reports whether the saml realm is on, configured and sessions exist.

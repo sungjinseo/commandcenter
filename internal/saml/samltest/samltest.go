@@ -348,6 +348,7 @@ type EncryptOpts struct {
 	SHA256 bool // a SHA-256 OAEP digest instead of SHA-1
 	MGF256 bool // with OAEP11: an MGF element naming MGF1 with SHA-256 (else none: MGF1 with SHA-1)
 	RSA15  bool // RSA PKCS#1 v1.5 key transport instead of RSA-OAEP
+	KeyLen int  // a content key of this many bytes whatever alg says; 0 for alg's
 }
 
 // Encrypt returns a saml:EncryptedAssertion holding assertion, encrypted
@@ -369,6 +370,9 @@ const (
 func EncryptWith(t testing.TB, assertion string, cert *x509.Certificate, alg string, o EncryptOpts) string {
 	t.Helper()
 	keyLen := map[string]int{AES128CBC: 16, AES192CBC: 24, AES256CBC: 32, AES128GCM: 16, AES192GCM: 24, AES256GCM: 32}[alg]
+	if o.KeyLen != 0 {
+		keyLen = o.KeyLen
+	}
 	cek := make([]byte, keyLen)
 	rand.Read(cek)
 	c, err := aes.NewCipher(cek)

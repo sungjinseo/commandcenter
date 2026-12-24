@@ -2,6 +2,7 @@ package saml
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -49,9 +50,17 @@ type verifier struct {
 // the element goxmldsig verified: target as the signature covers it,
 // without sig, read again from the canonical bytes. The caller reads
 // nothing else, so a node the signature does not cover is never consumed.
+//
+// vet checks sig, while goxmldsig picks the signature it verifies itself
+// (the first below target that references target's ID). They are the same
+// one only because ParseResponse allows a single signature on the Response
+// and one on the assertion, and vets and verifies both: keep it that way.
 func (v verifier) verify(target, sig *etree.Element) (*etree.Element, error) {
 	if err := v.vet(target, sig); err != nil {
 		return nil, err
+	}
+	if !slices.ContainsFunc(v.certs, func(c *x509.Certificate) bool { return validAt(c, v.now) }) {
+		return nil, errors.New("no signing certificate in the identity provider's metadata is valid now: update the metadata")
 	}
 	// Verified on its own, with the namespaces in scope declared on it.
 	ns, err := etreeutils.NSBuildParentContext(target)
@@ -66,7 +75,11 @@ func (v verifier) verify(target, sig *etree.Element) (*etree.Element, error) {
 	ctx.Clock = dsig.NewFakeClockAt(v.now)
 	out, err := ctx.Validate(el)
 	if err != nil {
-		return nil, fmt.Errorf("%w (%v)", errSignature, err)
+		hint := ""
+		if sm := methodOf(sig); sm == algECDSASHA256 {
+			hint = "; ECDSA signatures are read in ASN.1 DER form only"
+		}
+		return nil, fmt.Errorf("%w (%v%s)", errSignature, err, hint)
 	}
 	return out, nil
 }
@@ -199,4 +212,48 @@ func (v verifier) knownCert(ki *etree.Element) error {
 		}
 	}
 	return errUnknownCert
+}
+
+// methodOf is the SignatureMethod of a vetted signature.
+func methodOf(sig *etree.Element) string {
+	for _, si := range children(sig, nsDS, "SignedInfo") {
+		for _, m := range children(si, nsDS, "SignatureMethod") {
+			a, _ := attr(m, "Algorithm")
+			return a
+		}
+	}
+	return ""
+}
+
+func validAt(c *x509.Certificate, t time.Time) bool {
+	return !t.Before(c.NotBefore) && !t.After(c.NotAfter)
+}
+
+// CertificateWarnings names what in sp's certificates makes logins fail at
+// now, for the log when the realm is loaded: the SP certificate or an
+// identity provider signing certificate outside its validity, and identity
+// provider ECDSA certificates, whose signatures are read in ASN.1 DER form
+// only (not the XML Signature r||s form).
+func (sp *SP) CertificateWarnings(now time.Time) []string {
+	var out []string
+	span := func(c *x509.Certificate) string {
+		return c.NotBefore.UTC().Format(time.RFC3339) + " to " + c.NotAfter.UTC().Format(time.RFC3339)
+	}
+	if sp.Cert != nil && !validAt(sp.Cert, now) {
+		out = append(out, "the service provider certificate (spCertificate) is valid from "+span(sp.Cert)+
+			", not now: encrypted assertions are refused; generate a new key pair")
+	}
+	if sp.IdP != nil {
+		for _, c := range sp.IdP.Certs {
+			if !validAt(c, now) {
+				out = append(out, "the identity provider signing certificate "+Fingerprint(c)+" is valid from "+span(c)+
+					", not now: responses signed with it are refused; update the metadata")
+			}
+			if _, ok := c.PublicKey.(*ecdsa.PublicKey); ok {
+				out = append(out, "the identity provider signing certificate "+Fingerprint(c)+
+					" is ECDSA: its signatures are accepted in ASN.1 DER form only, not the XML Signature r||s form")
+			}
+		}
+	}
+	return out
 }
