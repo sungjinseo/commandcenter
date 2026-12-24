@@ -119,8 +119,8 @@ func TestFixtures(t *testing.T) {
 		{"text-sha256.xz", "text", Options{}, ""},
 		{"text-blocks.xz", "text", Options{}, ""},
 		{"text-mt.xz", "text", Options{}, ""},
-		{"text-delta.xz", "text", Options{}, ""},
-		{"text-x86.xz", "text", Options{}, "the BCJ filter --x86 is not supported"},
+		{"text-delta.xz", "text", Options{}, "unsupported filter count"},
+		{"text-x86.xz", "text", Options{}, "unsupported filter count"},
 		{"random.xz", "random", Options{}, ""},
 		{"zeros.xz", "zeros", Options{}, ""},
 		{"empty.xz", "", Options{}, ""},
@@ -146,7 +146,7 @@ func TestFixtures(t *testing.T) {
 // TestReaders checks the io.Reader contract (iotest.TestReader) on input
 // that arrives a byte at a time.
 func TestReaders(t *testing.T) {
-	for _, c := range [][2]string{{"text-6.xz", "text"}, {"text-blocks.xz", "text"}, {"text-delta.xz", "text"}, {"random.xz", "random"}, {"text.lzma", "text"}} {
+	for _, c := range [][2]string{{"text-6.xz", "text"}, {"text-blocks.xz", "text"}, {"random.xz", "random"}, {"text.lzma", "text"}} {
 		b, _ := os.ReadFile(filepath.Join("testdata", c[0]))
 		newReader := NewReader
 		if strings.HasSuffix(c[0], ".lzma") {
@@ -162,39 +162,23 @@ func TestReaders(t *testing.T) {
 	}
 }
 
-// TestLazyWindow: a stream declaring 64 MiB gets what its output needs.
-func TestLazyWindow(t *testing.T) {
-	b, _ := os.ReadFile("testdata/text-9e.xz")
-	r, err := NewReader(bytes.NewReader(b), Options{MaxWindow: 64 << 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.Copy(io.Discard, r); err != nil {
-		t.Fatal(err)
-	}
-	if z := r.(*reader); z.win.size != 64<<20 || cap(z.win.buf) > 1<<20 {
-		t.Fatalf("window of %d bytes allocated %d", z.win.size, cap(z.win.buf))
-	}
-}
-
-// TestCorrupt: truncations are errors, and so are changed bytes in a
-// stream with a check; nothing panics. Every position of the headers,
+// TestCorrupt: truncations are errors, and changed bytes in a stream with a
+// check are errors or change nothing (an LZMA2 chunk's compressed size, more
+// than the library reads); nothing panics. Every position of the headers,
 // index and footer is tried, every 7th of the rest.
 func TestCorrupt(t *testing.T) {
 	text6, _ := os.ReadFile("testdata/text-6.xz")
-	for _, name := range []string{"text-6.xz", "text-mt.xz", "random.xz", "concat.xz", "text-delta.xz", "text.lzma"} {
+	for _, name := range []string{"text-6.xz", "text-mt.xz", "random.xz", "concat.xz", "text.lzma"} {
 		b, _ := os.ReadFile(filepath.Join("testdata", name))
 		newReader := NewReader
 		if strings.HasSuffix(name, ".lzma") {
 			newReader = NewLZMAReader
 		}
 		run := func(b []byte) error {
-			r, err := newReader(bytes.NewReader(b), Options{})
-			if err == nil {
-				_, err = io.Copy(io.Discard, r)
-			}
+			_, err := decodeAll(newReader, b, Options{})
 			return err
 		}
+		want, _ := decodeAll(newReader, b, Options{})
 		complete := map[int]bool{len(b): true}
 		if name == "concat.xz" { // its streams end there
 			complete[len(text6)], complete[len(text6)+4], complete[len(b)-32] = true, true, true
@@ -208,8 +192,8 @@ func TestCorrupt(t *testing.T) {
 			}
 			c := bytes.Clone(b)
 			c[i] ^= 1 << (i % 8)
-			if err := run(c); err == nil && name != "text.lzma" {
-				t.Errorf("%s with byte %d changed: no error", name, i)
+			if got, err := decodeAll(newReader, c, Options{}); err == nil && name != "text.lzma" && !bytes.Equal(got, want) {
+				t.Errorf("%s with byte %d changed: other output, no error", name, i)
 			}
 		}
 	}

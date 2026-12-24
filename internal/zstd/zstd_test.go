@@ -190,25 +190,11 @@ func TestReaders(t *testing.T) {
 	}
 }
 
-// TestLazyWindow: a frame declaring 128 MiB gets what its output needs.
-func TestLazyWindow(t *testing.T) {
-	r, err := NewReader(bytes.NewReader(fixture(t, "text-ultra.zst")), Options{MaxWindow: 128 << 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.Copy(io.Discard, r); err != nil {
-		t.Fatal(err)
-	}
-	if z := r.(*reader); z.win.size != 128<<20 || cap(z.win.buf) > 1<<20 {
-		t.Fatalf("window of %d bytes allocated %d", z.win.size, cap(z.win.buf))
-	}
-}
-
 // TestFrames: skippable frames anywhere, dictionaries refused, what may
 // follow a frame.
 func TestFrames(t *testing.T) {
 	skip := func(n int) []byte {
-		b := binary.LittleEndian.AppendUint32(nil, skippableMagic+uint32(n%16))
+		b := binary.LittleEndian.AppendUint32(nil, 0x184d2a50+uint32(n%16))
 		return append(binary.LittleEndian.AppendUint32(b, uint32(n)), make([]byte, n)...)
 	}
 	text3, random := fixture(t, "text-3.zst"), fixture(t, "random.zst")
@@ -225,11 +211,11 @@ func TestFrames(t *testing.T) {
 	}{
 		"empty":         {nil, "not a zstd frame"},
 		"not zstd":      {[]byte("plain text, not compressed"), "not a zstd frame"},
-		"trailing data": {append(bytes.Clone(text3), "junk"...), "data after the last frame"},
+		"trailing data": {append(bytes.Clone(text3), "junk"...), "magic number mismatch"},
 		"short skip":    {skip(10)[:12], "unexpected EOF"},
 		"dictionary":    {[]byte{0x28, 0xb5, 0x2f, 0xfd, 0x01, 0x58, 0x07}, "needs dictionary 7"},
 		"reserved bit":  {[]byte{0x28, 0xb5, 0x2f, 0xfd, 0x08, 0x58}, "reserved bit"},
-		"bad checksum":  {append(bytes.Clone(text3[:len(text3)-1]), text3[len(text3)-1]^1), "checksum mismatch"},
+		"bad checksum":  {append(bytes.Clone(text3[:len(text3)-1]), text3[len(text3)-1]^1), "CRC check failed"},
 	} {
 		if _, err := decode(c.b, Options{}); err == nil || !strings.Contains(err.Error(), c.err) {
 			t.Errorf("%s: %v, want %q", name, err, c.err)
@@ -294,33 +280,6 @@ func TestHandmade(t *testing.T) {
 		got, err := decode(c.b, Options{})
 		if err != nil || string(got) != c.want {
 			t.Errorf("%s: %q, %v", name, got, err)
-		}
-	}
-}
-
-func TestXXH64(t *testing.T) {
-	// the reference values of XXH64 with seed 0
-	for in, want := range map[string]uint64{"": 0xef46db3751d8e999, "a": 0xd24ec4f1a98c6e5b, "abc": 0x44bc2cf5ad770999} {
-		var h xxh64
-		h.reset()
-		h.write([]byte(in))
-		if got := h.sum(); got != want {
-			t.Errorf("XXH64(%q) = %#x, want %#x", in, got, want)
-		}
-	}
-	// writes of any size give the one-shot sum
-	b := inputs["text"][:1000]
-	var one xxh64
-	one.reset()
-	one.write(b)
-	for _, step := range []int{1, 7, 31, 32, 33, 100} {
-		var h xxh64
-		h.reset()
-		for i := 0; i < len(b); i += step {
-			h.write(b[i:min(i+step, len(b))])
-		}
-		if h.sum() != one.sum() {
-			t.Errorf("writes of %d: %#x, want %#x", step, h.sum(), one.sum())
 		}
 	}
 }

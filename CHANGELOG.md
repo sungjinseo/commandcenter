@@ -51,6 +51,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   longer stops the server: it starts and logs a warning naming the repository. Until a new key is saved, uploads and
   deletes in that apt repository fail and its public key is not served; Terraform downloads list no signing key.
   Saving any change to the repository asks for a new key.
+- xz, `.lzma` and Zstandard data (`.deb` control archives, conda packages, yum member metadata, p2
+  `artifacts.xml.xz`) is decompressed with ulikunitz/xz and klauspost/compress instead of our own decoders. The
+  limits are as before: an xz dictionary or zstd window above 8 MiB (64 MiB for p2) is refused, so are zstd
+  dictionaries and xz BCJ filters, checksums and declared sizes are verified, and cut input is an error. An xz
+  stream with an LZMA2 chunk that declares more compressed bytes than it uses is now read, when its block check
+  and sizes still hold. A zstd reader takes memory for the whole declared window (at most the limit) at its first
+  block, not as the output grows.
 
 ### Removed
 
@@ -98,6 +105,12 @@ while they are valid):
 - A passphrase-protected key whose string-to-key hash is MD5 (`signingKeyPassphrase`).
 - A Terraform `gpgPublicKey` whose primary key go-crypto cannot read (an unknown algorithm or curve, an RSA
   exponent over 24 bits).
+
+Compressed input that the decompression libraries refuse and that was accepted before (what `dpkg-deb`, `xz`,
+`zstd` and conda write by default is unaffected):
+
+- xz streams with the delta filter (`xz --delta`).
+- `.lzma` data that declares a size of 0 and has no end marker.
 
 S3 API input that was accepted before (AWS SDKs and CLI are unaffected):
 
