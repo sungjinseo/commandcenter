@@ -45,11 +45,19 @@ jobs:
       - name: Go version of the Dockerfile
         id: go
         run: echo "version=$(sed -n 's/^FROM .*golang:\([0-9.]*\).*/\1/p' Dockerfile)" >>"$GITHUB_OUTPUT"
-      # For the SBOM below: the Go of the image's binaries.
+      # For the SBOM: the Go of the image's binaries.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ steps.go.outputs.version }}
           cache: false # a release takes nothing from the Actions cache
+      - name: Generate the SBOM
+        # Before the push as well: the tool is fetched and built from the module proxy, and a
+        # failure here must stop the release before anything is published. CycloneDX SBOM of
+        # the binaries: the modules linked into cmd/commandcenter, the package the Dockerfile
+        # builds. Dependabot does not see this version.
+        run: |
+          CGO_ENABLED=0 go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 \
+            app -json -output "$RUNNER_TEMP/commandcenter-$VERSION.cdx.json" -main ./cmd/commandcenter
       - name: Install helm
         # Before the push as well. The same pinned helm as in ci.yml: bump both together.
         env:
@@ -131,10 +139,8 @@ jobs:
           sed "s#ghcr.io/sungjinseo/commandcenter:VERSION#ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/commandcenter:${VERSION#v}#" \
             deploy/kubernetes/commandcenter.yaml > "dist/commandcenter-$VERSION.yaml"
           cp "$RUNNER_TEMP/commandcenter-${VERSION#v}.tgz" "dist/commandcenter-helm-chart-${VERSION#v}.tgz"
-          # CycloneDX SBOM of the binaries: the modules linked into cmd/commandcenter,
-          # the package the Dockerfile builds. Dependabot does not see this version.
-          CGO_ENABLED=0 go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 \
-            app -json -output "dist/commandcenter-$VERSION.cdx.json" -main ./cmd/commandcenter
+          # The SBOM generated before the push.
+          cp "$RUNNER_TEMP/commandcenter-$VERSION.cdx.json" dist/
           cd dist && sha256sum -- *.tar.gz *.tgz *.yaml *.cdx.json > SHA256SUMS
       - name: Attest the SBOM
         # The same keyless signature as above, on the image's index digest:
