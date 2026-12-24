@@ -42,6 +42,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - When the LDAP configuration is loaded or changes, a warning is logged if its `userFilter` or static group settings
   make a filter the client refuses (see below).
 
+- apt metadata is signed with ProtonMail/go-crypto instead of our own OpenPGP code. Keys and signatures are as
+  before (v4, RSA of at least 2048 bits, ECDSA P-256/P-384/P-521 or Ed25519, SHA-256), except:
+  - ECDSA P-384 keys sign with SHA-384 and P-521 keys with SHA-512 (apt and dnf accept both).
+  - Of several signing subkeys, the one whose binding signature is newest signs, not the one created last.
+- A stored apt `signingKey` or Terraform `gpgPublicKey` that is no longer accepted (see below), or has expired, no
+  longer stops the server: it starts and logs a warning naming the repository. Until a new key is saved, uploads and
+  deletes in that apt repository fail and its public key is not served; Terraform downloads list no signing key.
+  Saving any change to the repository asks for a new key.
+
 ### Removed
 
 SAML responses that the libraries refuse and that were accepted before (standard-conforming Keycloak and Entra ID
@@ -75,6 +84,19 @@ LDAP input that go-ldap refuses and that was accepted before (OpenLDAP and Activ
 
 - A `userFilter` or static group setting that is not valid UTF-8 or holds U+FFFD (the replacement character): every
   login fails on it. A user name that is not UTF-8 still works: it is sent escaped.
+
+Signing keys that go-crypto refuses and that were accepted before (keys as gpg exports them now are unaffected
+while they are valid):
+
+- An expired key, or one whose self-signature has expired or that is dated after the server's clock: extend it and
+  save the new export before it expires. A key that expires while the server runs stops signing.
+- A key whose user ID is revoked, and a primary key that would have to sign but has no key flags.
+- A key whose user ID, self-signature or subkey binding is missing or does not verify (a signing subkey needs its
+  cross-certification), with an expired subkey binding signature (that subkey no longer signs), with a public key
+  packet in the private key block, or with a subkey or revocation go-crypto cannot read.
+- A passphrase-protected key whose string-to-key hash is MD5 (`signingKeyPassphrase`).
+- A Terraform `gpgPublicKey` whose primary key go-crypto cannot read (an unknown algorithm or curve, an RSA
+  exponent over 24 bits).
 
 S3 API input that was accepted before (AWS SDKs and CLI are unaffected):
 

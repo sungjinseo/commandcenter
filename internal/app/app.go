@@ -51,6 +51,7 @@ import (
 	"commandcenter/internal/meta"
 	"commandcenter/internal/metrics"
 	"commandcenter/internal/nexusapi"
+	"commandcenter/internal/pgp"
 	"commandcenter/internal/proxy"
 	pullrepl "commandcenter/internal/replication"
 	"commandcenter/internal/repo"
@@ -910,6 +911,7 @@ func loadRepositories(cfg *config.Config, log *slog.Logger, db *meta.DB, hasStor
 		if u, err := url.Parse(defs[i].Remote); err == nil && (u.User != nil || u.RawQuery != "") {
 			plain = append(plain, defs[i].Name)
 		}
+		warnUnusableKeys(log, defs[i])
 	}
 	if len(plain) > 0 && db.HasSecretKey() { // names only: the URL holds the secret
 		log.Warn("the remote URL of these proxies holds a user name, password or query, which the secret key does "+
@@ -920,6 +922,23 @@ func loadRepositories(cfg *config.Config, log *slog.Logger, db *meta.DB, hasStor
 		return nil, fmt.Errorf("stored repositories are invalid: %w", err)
 	}
 	return defs, nil
+}
+
+// warnUnusableKeys reports the stored keys of a repository that pgp does
+// not read, which ValidateRepositories does not hold the start to.
+func warnUnusableKeys(log *slog.Logger, r config.Repository) {
+	if r.SigningKey != "" {
+		if _, err := pgp.ParsePrivateKey(r.SigningKey); err != nil {
+			log.Warn("the stored signingKey of a repository cannot sign: its metadata is not regenerated and its "+
+				"public key is not served until a new key is saved", "repo", r.Name, "err", err)
+		}
+	}
+	if r.GPGPublicKey != "" {
+		if _, err := pgp.PublicKeyID(r.GPGPublicKey); err != nil {
+			log.Warn("the stored gpgPublicKey of a repository cannot be read: downloads list no signing key "+
+				"until a new key is saved", "repo", r.Name, "err", err)
+		}
+	}
 }
 
 // loadAccess imports cfg's users, roles and settings into the database on the
