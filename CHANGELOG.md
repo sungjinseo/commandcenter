@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-24
+
 ### Added
 
 - Blob replication (`cluster.replication: true`): several nodes on one PostgreSQL database without a shared `dataDir`.
@@ -2273,7 +2275,8 @@ blob stores, SQLite or PostgreSQL, a Helm chart for Kubernetes, and the web UI.
   8 MB zips grew the heap by about 126 MiB. At most two uploads (`.mod`, `.zip` or `.info`) are now
   checked at once; the others wait with their body already stored.
 
-[Unreleased]: https://github.com/sungjinseo/commandcenter/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/sungjinseo/commandcenter/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/sungjinseo/commandcenter/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/sungjinseo/commandcenter/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/sungjinseo/commandcenter/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/sungjinseo/commandcenter/compare/v0.5.0...v0.5.1
