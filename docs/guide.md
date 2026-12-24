@@ -689,6 +689,8 @@ Docker의 기본 중지 대기 시간은 10초라서, 그 안에 끝나지 않�
 
 **smoke 테스트**: `test/smoke/replication-smoke.sh`가 노드 3대, PostgreSQL, 앞단 HAProxy(라운드 로빈, 헬스 체크 `/-/api/status/ready`)를 docker compose로 띄워 위의 동작(세 복제본 `active`, 업로드가 모든 디스크에, 1대·2대 장애, 노드를 건너는 Docker 청크 업로드, 디스크 교체)과 barman-cloud·Velero의 백업·복원을 확인합니다.
 
+**릴리스 전 장애 시험**: `bash test/chaos/replication-chaos.sh`는 부하를 주면서 노드 중지, 네트워크 단절, 디스크 교체를 하나씩 일으킨 뒤 모든 노드가 빠짐없이 맞춰지는지 확인합니다(기본 2시간, 실행 방법과 통과 기준은 [test/chaos/README.md](../test/chaos/README.md)).
+
 ## Nexus에서 이전하기
 
 Sonatype Nexus Repository 3에서 Command Center로 옮길 때는 `commandcenter import-nexus` 서브커맨드를 씁니다. `-config`를 주면 Nexus의 설정(blob store, cleanup 정책, 라우팅 규칙, 컨텐츠 셀렉터, 저장소, 권한, 역할, 로컬 사용자, 익명 접근, LDAP, realm, 이메일, 예약 작업, HTTP 프록시)을 REST API로 읽어 Command Center에 같은 이름으로 만들고, 이어서 hosted 저장소의 내용을 복사합니다. `-config` 없이 실행하면 이전처럼 내용만 복사합니다. 내용은 Nexus의 REST API(v1)로 컴포넌트 목록을 읽고, 포맷마다 Command Center가 원래 받는 업로드 방식(Maven PUT, npm publish, PyPI 업로드, raw PUT, helm PUT, apt PUT, yum PUT, NuGet push, gem push, R PUT, Git LFS PUT, Go PUT, Conda PUT, docker blob/manifest 업로드)으로 그대로 올리므로 서버의 검증이 모두 적용됩니다. 서버 쪽에 추가 설정은 없습니다.

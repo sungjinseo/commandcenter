@@ -1,0 +1,44 @@
+name: chaos
+
+# The long fault test of replication mode (test/chaos/README.md). Started by hand
+# (Actions > chaos > Run workflow) before a release: it takes hours, so neither ci.yml
+# nor smoke.yml runs it. It tests the branch or tag chosen under "Use workflow from".
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: How long load and faults run (90s, 30m, 2h)
+        default: 2h
+        required: true
+      converge:
+        description: Bound for converging afterwards
+        default: 30m
+        required: true
+      seed:
+        description: Seed of the faults and the load (empty for the time)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  chaos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the chaos test
+        env:
+          CHAOS_DURATION: ${{ inputs.duration }}
+          CHAOS_CONVERGE: ${{ inputs.converge }}
+          CHAOS_SEED: ${{ inputs.seed }}
+        run: bash test/chaos/replication-chaos.sh
+      - name: Keep the logs of a failed run
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chaos-logs
+          path: test/chaos/.work/
+          include-hidden-files: true

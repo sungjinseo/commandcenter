@@ -1,0 +1,62 @@
+# 복제 모드 장애 시험
+
+`replication-chaos.sh`는 복제 모드(`cluster.replication`)의 노드 3대, PostgreSQL, HAProxy
+(`test/smoke/replication/compose.yaml`)에 부하를 주면서 장애를 하나씩 일으키고, 끝난 뒤 모든 노드가
+같은 상태로 돌아오는지 확인합니다. 릴리스 전에 돌립니다. 오래 걸리므로 `test/e2e.sh`에는 넣지 않습니다.
+
+## 실행
+
+```sh
+bash test/chaos/replication-chaos.sh                                        # 2시간 + 수렴 최대 30분
+CHAOS_DURATION=10m CHAOS_CONVERGE=10m bash test/chaos/replication-chaos.sh  # 짧게(약 15분)
+```
+
+docker(compose 플러그인 포함)와 bash가 필요합니다. 이미지(`commandcenter:smoke-chaos`)는 스크립트가 빌드하고,
+끝나면 자기 compose 프로젝트(`commandcenter-chaos-<pid>`)의 컨테이너와 볼륨을 지웁니다. GitHub에서는
+Actions > chaos > Run workflow(`duration`, `converge`, `seed`)로 돌립니다.
+
+| 환경 변수 | 기본 | 뜻 |
+|---|---|---|
+| `CHAOS_DURATION` | `2h` | 부하와 장애를 주는 시간(`90s`, `30m`, `2h`) |
+| `CHAOS_CONVERGE` | `30m` | 그 뒤 수렴해야 하는 기한 |
+| `CHAOS_SEED` | 현재 시각 | 장애와 부하의 난수 씨앗. 같은 씨앗과 같은 bash 버전이면 장애의 종류·대상·간격·길이 순서가 같습니다 |
+| `CHAOS_PAUSE` | `5` | 부하 작업 사이의 쉬는 시간(초). 줄이면 더 많이 쓰며, 모든 노드가 그 전부를 가지므로 디스크가 노드 수만큼 듭니다 |
+| `CHAOS_PORT` | `18097` | 로드밸런서의 호스트 포트 |
+
+## 하는 일
+
+- 설정은 `cluster.repairEvery: 2m`이고, raw hosted 버킷 `chaos`와 Docker hosted 저장소 `docker-hosted`를 씁니다.
+- **부하**(한 번에 하나): S3 PutObject(1KiB~8MiB, 2의 거듭제곱 구간마다 같은 확률) 60%, DeleteObject 15%,
+  멀티파트(5MiB 3파트) 15%, Docker push(작은 이미지, 태그 5개를 돌려 씀) 10%. 성공한 업로드는 `written.log`
+  (Docker는 manifest가 가리키는 blob을 `docker-written.log`)에, 성공한 삭제는 `deleted.log`에 적습니다.
+  503(쓰기 정족수 없음)과 그 밖의 오류는 `load.log`에 남길 뿐 실패로 세지 않습니다. 응답을 못 받은 삭제는
+  `unknown.log`에 적고 확인에서 뺍니다.
+- **장애**(30~180초마다 하나, 이전 노드가 `/-/api/status/ready`로 돌아온 뒤에만 다음):
+  - 45%: 노드 `docker kill`, 20~120초 뒤 `start`
+  - 45%: 노드를 네트워크에서 끊고 20~120초 뒤 다시 연결
+  - 10%: 디스크 교체. 노드를 멈추고 복제본을 decommission한 뒤 볼륨을 지우고 새 볼륨으로 띄웁니다. 세 복제본이
+    모두 `active`일 때만 시작하고, 새 복제본이 `active`가 되어야 끝납니다.
+
+## 통과 기준
+
+`CHAOS_DURATION` 뒤에 부하를 멈추고 장애를 모두 걷은 다음, `CHAOS_CONVERGE` 안에 모두 만족하면 `chaos: ok`입니다.
+
+1. 세 노드 각각의 `GET /-/api/replicas`가 복제본 3개(decommission한 것 제외)를 모두 `active`, `alive`, backlog 0으로 보입니다.
+2. 성공으로 응답하고 지우지 않은 모든 객체와 Docker blob이 세 노드의 디스크에 있고 내용의 sha256이 맞습니다.
+3. 지운 모든 키의 `HEAD`가 노드마다 404이고, 남은 키는 200입니다.
+
+다음은 `chaos: FAIL <이유>`(종료 코드 1)입니다: 위를 기한 안에 못 맞춤, 장애 뒤 노드가 300초 안에 준비되지 않음,
+장애를 주지 않은 노드가 준비 상태가 아님, 새 복제본이 `active`가 안 됨, 네 가지 부하 가운데 한 번도 성공하지 못한
+것이 있음.
+
+## 로그(`test/chaos/.work/`)
+
+| 파일 | 내용 |
+|---|---|
+| `faults.log` | 장애와 복귀 시각 |
+| `load.log` | 작업마다 시각, 종류, 키, 결과(`ok`, `503`, `error: …`) |
+| `written.log`, `docker-written.log`, `deleted.log`, `unknown.log` | 확인 대상 |
+| `problems.log` | 마지막 확인에서 틀린 것(빠진 사본, 노드, backlog) |
+| `cc1.log` 등 | 노드·HAProxy·PostgreSQL 로그. 디스크를 지우기 전 로그는 `cc*-before-wipe-*.log` |
+
+다음 실행이 시작할 때 지웁니다.
