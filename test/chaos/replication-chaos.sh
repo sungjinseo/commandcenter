@@ -14,6 +14,8 @@
 #   CHAOS_PAUSE     seconds between two operations of a writer (default 15);
 #                   less writes more, and every node holds all of it
 #   CHAOS_PORT      the host port of the load balancer (default 18097)
+#   CHAOS_CORRUPT   1: negative control, overwrites one acknowledged blob on
+#                   cc1 once converged; the run must end in FAIL
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")/../.."
@@ -427,21 +429,25 @@ echo "faults:$kinds"
 for op in put delete multipart docker; do
   [ "$(count "$op" ok)" -gt 0 ] || reasons+=("no $op succeeded")
 done
-# A failed operation is excused only while it met a fault (from its start to
-# 10s after the node was back): a 503, or a broken connection to the load
-# balancer or a lost upload session. Never a 500, another 4xx or an
+# A failed operation is excused only when it met a fault: a 503 or a broken
+# connection to the load balancer from the fault's start to 10s after its
+# recorded end (the node back; for a wipe, its new replica active), a lost
+# upload session only when the operation started by that end: a session made
+# later cannot have been the faulted node's. Never a 500, another 4xx or an
 # acknowledged push that cannot be read back.
 : > "$work/bad.log"
 : > "$work/excused.log"
 awk -v bad="$work/bad.log" -v excused="$work/excused.log" '
-  FILENAME == ARGV[1] { if ($1 == "start") { n++; from[n] = $2; to[n] = 1e12 } else to[n] = $2 + 10; next }
+  FILENAME == ARGV[1] { if ($1 == "start") { n++; from[n] = $2; to[n] = 1e12 } else to[n] = $2; next }
   $6 == "ok" { next }
   {
-    met = 0
-    for (i = 1; i <= n; i++) if ($4 <= to[i] && $5 >= from[i]) met = 1
     r = tolower($0)
-    lost = $6 == "503" || $6 == "timeout" || ($6 == "error:" && r ~ /\(502\)|\(504\)|bad gateway|gateway time-?out|could not connect to the endpoint|connection was closed|read timeout|connect timeout|connection reset|broken pipe|unexpected eof|: eof|nosuchupload|blob upload unknown/)
-    print > (met && lost ? excused : bad)
+    session = $6 == "error:" && r ~ /nosuchupload|blob upload unknown/
+    broke = $6 == "503" || $6 == "timeout" || ($6 == "error:" && r ~ /\(502\)|\(504\)|bad gateway|gateway time-?out|could not connect to the endpoint|connection was closed|read timeout|connect timeout|connection reset|broken pipe|unexpected eof|: eof/)
+    grace = session ? 0 : 10
+    met = 0
+    for (i = 1; i <= n; i++) if ($4 <= to[i] + grace && $5 >= from[i]) met = 1
+    print > (met && (session || broke) ? excused : bad)
   }' "$work/fault-windows.log" "$work/load.log"
 echo "failed operations: $(wc -l < "$work/excused.log" | tr -d ' ') excused during a fault, $(wc -l < "$work/bad.log" | tr -d ' ') not"
 if [ -s "$work/bad.log" ]; then
@@ -511,6 +517,17 @@ converge_within() {
     sleep 10
   done
 }
+# corrupt: the negative control (CHAOS_CORRUPT=1): other bytes of the same
+# size in cc1's copy of the first live object. Repair compares sizes, not
+# content, so only this test's hashing can see it.
+corrupt() {
+  local key sum
+  read -r key sum < "$work/live.log"
+  docker run --rm -v "${proj}_cc1-data:/d" alpine:3.20 sh -c \
+    'f=/d/blobs/sha256/$(echo "$1" | cut -c1-2)/$(echo "$1" | cut -c3-4)/$1; n=$(stat -c %s "$f") && head -c "$n" /dev/urandom | dd of="$f" conv=notrunc 2>/dev/null' _ "$sum" ||
+    fail "negative control: could not corrupt $key on cc1"
+  echo "negative control: overwrote cc1's copy of $key ($sum)"
+}
 # s3at NODE ARGS...: aws cli against NODE's own S3 port.
 s3at() {
   local n="$1"
@@ -552,6 +569,7 @@ echo "faults lifted; converging (bound ${converge}s)"
 t0=$SECONDS
 if converge_within "$converge"; then
   echo "converged in $((SECONDS - t0))s"
+  [ "${CHAOS_CORRUPT:-}" != 1 ] || corrupt
   if probe; then
     expect # the probes' blobs on every disk, their keys gone
     converge_within 60 && echo "probes: ok"
