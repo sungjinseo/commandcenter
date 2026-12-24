@@ -46,6 +46,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   before (v4, RSA of at least 2048 bits, ECDSA P-256/P-384/P-521 or Ed25519, SHA-256), except:
   - ECDSA P-384 keys sign with SHA-384 and P-521 keys with SHA-512 (apt and dnf accept both).
   - Of several signing subkeys, the one whose binding signature is newest signs, not the one created last.
+  - `InRelease` no longer keeps spaces and tabs at line ends (they were never signed; our `Release` has none).
 - A stored apt `signingKey` or Terraform `gpgPublicKey` that is no longer accepted (see below), or has expired, no
   longer stops the server: it starts and logs a warning naming the repository. Until a new key is saved, uploads and
   deletes in that apt repository fail and its public key is not served; Terraform downloads list no signing key.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/packet"
+	"github.com/ProtonMail/go-crypto/openpgp/s2k"
 )
 
 // The keys of these tests are made with go-crypto: what gpg would not
@@ -185,6 +186,9 @@ func TestUnlockProtection(t *testing.T) {
 		"CAST5": {protected(t, &packet.Config{DefaultCipher: packet.CipherCAST5}), "cipher 3 is not supported"},
 		"AEAD":  {protected(t, &packet.Config{AEADConfig: &packet.AEADConfig{}}), "protection 253 is not supported"},
 		"MD5":   {md5S2K(t, ok), "unreadable key packet"},
+		// hashes go-crypto reads and the S2K of a key may not use here
+		"SHA3-256": {protected(t, &packet.Config{S2KConfig: &s2k.Config{S2KMode: s2k.IteratedSaltedS2K, Hash: crypto.SHA3_256}}), "string-to-key hash 12 is not supported"},
+		"SHA3-512": {protected(t, &packet.Config{S2KConfig: &s2k.Config{S2KMode: s2k.IteratedSaltedS2K, Hash: crypto.SHA3_512}}), "string-to-key hash 14 is not supported"},
 	} {
 		if _, err := Unlock(c.in, "pw"); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", name, err, c.want)
@@ -210,4 +214,58 @@ func md5S2K(t *testing.T, key string) string {
 	}
 	pkts[0].Contents[pub.Len()-3+3] = 1
 	return block(t, pkts)
+}
+
+// Partial and indeterminate packet lengths, which keys never use, are
+// refused, though go-crypto reads them.
+func TestRefusedLengthForms(t *testing.T) {
+	pkts, err := packets(body(t, readTestdata(t, "ed25519.asc")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := func(pkts []*packet.OpaquePacket) []byte {
+		var b bytes.Buffer
+		for _, p := range pkts {
+			if err := p.Serialize(&b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return b.Bytes()
+	}
+	// the secret key packet as a 32-octet partial chunk and the rest
+	first, rest := pkts[0].Contents, len(pkts[0].Contents)-32
+	if rest < 0 || rest >= 192 {
+		t.Fatalf("key packet of %d octets", len(first))
+	}
+	partial := append([]byte{0xc0 | tagSecretKey, 224 + 5}, first[:32]...)
+	partial = append(append(partial, byte(rest)), first[32:]...)
+	partial = append(partial, plain(pkts[1:])...)
+	// the last packet with no length: it runs to the end of the block
+	last := pkts[len(pkts)-1]
+	indeterminate := append(plain(pkts[:len(pkts)-1]), 0x80|last.Tag<<2|3)
+	indeterminate = append(indeterminate, last.Contents...)
+
+	for name, c := range map[string]struct {
+		raw  []byte
+		want string
+	}{
+		"partial":       {partial, "partial body lengths are not supported"},
+		"indeterminate": {indeterminate, "indeterminate packet length is not supported"},
+	} {
+		key, err := armored("PGP PRIVATE KEY BLOCK", c.raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refused(t, name, key, c.want)
+		if _, err := Unlock(key, "pw"); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("Unlock, %s: %v, want %q", name, err, c.want)
+		}
+		public, err := armored("PGP PUBLIC KEY BLOCK", c.raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := PublicKeyID(public); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("PublicKeyID, %s: %v, want %q", name, err, c.want)
+		}
+	}
 }

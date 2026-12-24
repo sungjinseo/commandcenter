@@ -97,8 +97,54 @@ func ParsePrivateKey(armored string) (*Key, error) {
 	return &Key{entity: e, signer: k.PublicKey, public: public}, nil
 }
 
+// checkLengths refuses the two length forms that keys never use and that
+// go-crypto reads: an old-format indeterminate length and a new-format
+// partial body length (§4.2). It reads the packet headers only.
+func checkLengths(b []byte) error {
+	for len(b) > 0 {
+		if b[0]&0x80 == 0 {
+			return errors.New("not an OpenPGP packet")
+		}
+		// the octets of the header, and those that hold the body length
+		var hdr, from int
+		switch {
+		case b[0]&0x40 == 0: // old format: the length type
+			if b[0]&3 == 3 {
+				return errors.New("indeterminate packet length is not supported")
+			}
+			hdr, from = 1+1<<(b[0]&3), 1
+		case len(b) < 2 || b[1] < 192:
+			hdr, from = 2, 1
+		case b[1] < 224:
+			hdr, from = 3, 1
+		case b[1] == 255:
+			hdr, from = 6, 2
+		default:
+			return errors.New("partial body lengths are not supported")
+		}
+		if len(b) < hdr {
+			return errors.New("truncated packet header")
+		}
+		n := 0
+		for _, c := range b[from:hdr] {
+			n = n<<8 | int(c)
+		}
+		if b[0]&0x40 != 0 && hdr == 3 {
+			n = (int(b[1])-192)<<8 + int(b[2]) + 192
+		}
+		if n < 0 || n > len(b)-hdr {
+			return errors.New("truncated packet")
+		}
+		b = b[hdr+n:]
+	}
+	return nil
+}
+
 // packets splits a binary key block into its packets, unparsed.
 func packets(raw []byte) ([]*packet.OpaquePacket, error) {
+	if err := checkLengths(raw); err != nil {
+		return nil, err
+	}
 	var out []*packet.OpaquePacket
 	r := packet.NewOpaqueReader(bytes.NewReader(raw))
 	for {
