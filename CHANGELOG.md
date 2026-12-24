@@ -11,6 +11,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `config.example.yaml` now has `anonymousRead: false`; existing config files are unchanged.
+- SAML responses are parsed and verified with gosaml2/goxmldsig instead of our own XML code. XML Signatures are
+  verified by goxmldsig and encrypted assertions decrypted by gosaml2; the checks around them (one assertion, where
+  signatures may be, exclusive canonicalization, RSA-SHA256/ECDSA-SHA256 and SHA-1 only with
+  `allowSHA1Signatures`, RSA-OAEP key transport only, one decryption error) are as before.
+
+### Removed
+
+SAML responses that the libraries refuse and that were accepted before (standard-conforming Keycloak and Entra ID
+responses are unaffected):
+
+- Signatures made with an identity provider certificate outside its validity period: renew the certificate in the
+  IdP metadata before it expires.
+- ECDSA signatures in the XML Signature form (r and s side by side): goxmldsig reads ASN.1 DER only. RSA signatures
+  are unaffected.
+- A signature without KeyInfo when the IdP metadata has more than one signing certificate, and a KeyInfo without an
+  X509Certificate or whose first certificate is not in the metadata.
+- A signature in a position the realm does not require (`validateResponseSignature` or `validateAssertionSignature`
+  off) that does not verify or uses SHA-1 while `allowSHA1Signatures` is off: every signature present is now verified.
+- Encrypted assertions whose RSA-OAEP key transport uses a SHA-256 (or other non-SHA-1) digest, or an XML Encryption
+  1.1 MGF other than MGF1 with the digest's hash, and assertions encrypted with AES-192-CBC. RSA-OAEP with SHA-1
+  (the usual default) and AES-128/256-CBC, AES-128/192/256-GCM still work.
+- Encrypted assertions once the SP certificate (`spCertificate`) is outside its validity period.
+- Base64 in SignatureValue, DigestValue and CipherValue wrapped with spaces or tabs rather than line breaks.
 
 ## [0.7.0] - 2026-12-24
 

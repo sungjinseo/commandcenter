@@ -1,6 +1,16 @@
 package saml_test
 
 import (
+	"bytes"
+	"compress/flate"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/base64"
+	"math/big"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -204,22 +214,26 @@ func TestEncryptedAssertion(t *testing.T) {
 	if sp.Key, sp.Cert, err = saml.ParseKeyPair(keyPEM, certPEM); err != nil {
 		t.Fatal(err)
 	}
-	// Key transports, each with every content encryption.
+	// Key transports, each with every content encryption. ok is the
+	// outcome now; the rows marked stricter were accepted by the
+	// hand-written code: gosaml2 decrypts RSA-OAEP with one hash for the
+	// digest and MGF1, knows SHA-256 only by a non-standard identifier
+	// (xmldsig#sha256, not xmlenc#sha256), and has no AES-192-CBC.
 	transports := []struct {
 		name string
 		o    samltest.EncryptOpts
 		ok   bool
 	}{
 		{"rsa-oaep-mgf1p, SHA-1 digest", samltest.EncryptOpts{}, true},
-		{"rsa-oaep-mgf1p, SHA-256 digest", samltest.EncryptOpts{SHA256: true}, true},
-		{"xmlenc11 rsa-oaep, SHA-1 digest", samltest.EncryptOpts{OAEP11: true}, true},
-		{"xmlenc11 rsa-oaep, SHA-256 digest, MGF1-SHA-256", samltest.EncryptOpts{OAEP11: true, SHA256: true, MGF256: true}, true},
+		{"rsa-oaep-mgf1p, SHA-256 digest", samltest.EncryptOpts{SHA256: true}, false},                                              // stricter
+		{"xmlenc11 rsa-oaep, SHA-1 digest", samltest.EncryptOpts{OAEP11: true}, true},                                              //
+		{"xmlenc11 rsa-oaep, SHA-256 digest, MGF1-SHA-256", samltest.EncryptOpts{OAEP11: true, SHA256: true, MGF256: true}, false}, // stricter
 	}
 	algs := []struct {
 		alg string
 		ok  bool
 	}{{samltest.AES128GCM, true}, {samltest.AES192GCM, true}, {samltest.AES256GCM, true},
-		{samltest.AES128CBC, true}, {samltest.AES192CBC, true}, {samltest.AES256CBC, true}}
+		{samltest.AES128CBC, true}, {samltest.AES192CBC, false} /* stricter */, {samltest.AES256CBC, true}}
 	for _, tr := range transports {
 		for _, al := range algs {
 			name := tr.name + ", " + al.alg
@@ -227,7 +241,11 @@ func TestEncryptedAssertion(t *testing.T) {
 			// Signed inside the encryption (Azure's way).
 			doc := samltest.Response(p, samltest.EncryptWith(t, idp.Sign(t, samltest.Assertion(p), p.AssertionID, samltest.SignOpts{}), sp.Cert, al.alg, tr.o))
 			a, err := sp.ParseResponse(samltest.Encode(doc), reqID, now)
-			if ok := tr.ok && al.ok; (err == nil) != ok {
+			ok := tr.ok && al.ok
+			if !ok && err != nil && err.Error() != "the encrypted assertion could not be decrypted" {
+				t.Errorf("%s: %v, want the decryption error", name, err)
+			}
+			if (err == nil) != ok {
 				t.Errorf("%s: accepted=%v, want %v (%v)", name, err == nil, ok, err)
 			} else if err == nil && a.NameID != "Alice" {
 				t.Errorf("%s: %+v", name, a)
@@ -322,4 +340,119 @@ func TestRejectsExpiredAndWrongAudience(t *testing.T) {
 			refused(t, withFlags(sp, f.resp, f.asrt), name+", "+f.name, build(t, idp, p, true, true), c.req)
 		}
 	}
+}
+
+// TestNowRefused lists inputs the hand-written code accepted and the
+// libraries refuse: the stricter rows of the CHANGELOG's Removed section.
+func TestNowRefused(t *testing.T) {
+	idp := samltest.New(t)
+	p := idp.Defaults(entityID, acs, reqID, now)
+
+	// ECDSA signatures in the XML Signature form, r and s side by side:
+	// goxmldsig reads only ASN.1 DER.
+	ec := samltest.NewECDSA(t)
+	doc := toRawECDSA(t, build(t, ec, ec.Defaults(entityID, acs, reqID, now), true, false))
+	refused(t, newSP(t, ec), "ECDSA r||s", doc, reqID)
+
+	// An identity provider certificate outside its validity.
+	k, _ := rsa.GenerateKey(rand.Reader, 2048)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "expired idp"},
+		NotBefore: now.AddDate(-2, 0, 0), NotAfter: now.AddDate(-1, 0, 0)}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	cert, _ := x509.ParseCertificate(der)
+	old := &samltest.IdP{EntityID: idp.EntityID, SSOURL: idp.SSOURL, Key: k, Cert: cert}
+	sp := newSP(t, idp)
+	sp.IdP.Certs = []*x509.Certificate{cert}
+	if err := refused(t, sp, "expired certificate", build(t, old, p, true, true), reqID); !strings.Contains(err.Error(), "not valid at this time") {
+		t.Fatalf("expired certificate: %v", err)
+	}
+
+	// No KeyInfo while the metadata has two signing certificates.
+	other := samltest.New(t)
+	sp = newSP(t, idp)
+	sp.IdP.Certs = append(sp.IdP.Certs, other.Cert)
+	a := idp.Sign(t, samltest.Assertion(p), p.AssertionID, samltest.SignOpts{NoKeyInfo: true})
+	refused(t, sp, "no KeyInfo, two certificates", samltest.Response(p, a), reqID)
+	mustOK(t, newSP(t, idp), samltest.Response(p, a), reqID) // with one it is that one
+
+	// A signature in a position the SP does not require is verified too.
+	sp = withFlags(newSP(t, idp), true, false)
+	a = other.Sign(t, samltest.Assertion(p), p.AssertionID, samltest.SignOpts{}) // another key
+	doc = idp.Sign(t, samltest.Response(p, a), p.ResponseID, samltest.SignOpts{})
+	refused(t, sp, "unchecked assertion signature by another key", doc, reqID)
+	a = idp.Sign(t, samltest.Assertion(p), p.AssertionID, samltest.SignOpts{SHA1: true})
+	doc = idp.Sign(t, samltest.Response(p, a), p.ResponseID, samltest.SignOpts{})
+	refused(t, sp, "unchecked SHA-1 assertion signature", doc, reqID)
+
+	// Base64 wrapped with spaces as well as line breaks.
+	a = idp.Sign(t, samltest.Assertion(p), p.AssertionID, samltest.SignOpts{})
+	i := strings.Index(a, "<ds:SignatureValue>") + len("<ds:SignatureValue>")
+	j := i + strings.Index(a[i:], "\n")
+	mustOK(t, newSP(t, idp), samltest.Response(p, a), reqID)
+	refused(t, newSP(t, idp), "indented SignatureValue", samltest.Response(p, a[:j]+"\n    "+a[j+1:]), reqID)
+
+	// Encrypted to an SP certificate outside its validity.
+	sp = newSP(t, idp)
+	sp.Key, _ = rsa.GenerateKey(rand.Reader, 2048)
+	der, _ = x509.CreateCertificate(rand.Reader, tmpl, tmpl, &sp.Key.PublicKey, sp.Key)
+	sp.Cert, _ = x509.ParseCertificate(der)
+	enc := samltest.Encrypt(t, idp.Sign(t, samltest.Assertion(p), p.AssertionID, samltest.SignOpts{}), sp.Cert, samltest.AES256GCM, false)
+	if err := refused(t, sp, "expired SP certificate", samltest.Response(p, enc), reqID); err.Error() != "the encrypted assertion could not be decrypted" {
+		t.Fatalf("expired SP certificate: %v", err)
+	}
+}
+
+// TestStillRefused lists inputs goxmldsig alone would accept and this
+// package refused before the move and still refuses.
+func TestStillRefused(t *testing.T) {
+	idp := samltest.New(t)
+	sp := newSP(t, idp)
+	p := idp.Defaults(entityID, acs, reqID, now)
+	for name, c := range map[string]struct {
+		o    samltest.SignOpts
+		want string
+	}{
+		"inclusive canonicalization": {samltest.SignOpts{Inclusive: true}, "only exclusive canonicalization"},
+		"RSA-SHA512":                 {samltest.SignOpts{SHA512: true}, "unsupported signature method"},
+	} {
+		mustFail(t, sp, name, samltest.Response(p, idp.Sign(t, samltest.Assertion(p), p.AssertionID, c.o)), reqID, c.want)
+	}
+	signedA := idp.Sign(t, samltest.Assertion(p), p.AssertionID, samltest.SignOpts{})
+	// An Object beside SignedInfo, which goxmldsig leaves alone.
+	doc := strings.Replace(signedA, "</ds:SignatureValue>", "</ds:SignatureValue><ds:Object/>", 1)
+	mustFail(t, sp, "object", samltest.Response(p, doc), reqID, "unsupported <Object>")
+	// The response's signature further down, where goxmldsig would find it.
+	signedR := idp.Sign(t, samltest.Response(p, samltest.Assertion(p)), p.ResponseID, samltest.SignOpts{})
+	sigStart, sigEnd := strings.Index(signedR, "<ds:Signature"), strings.Index(signedR, "</ds:Signature>")+len("</ds:Signature>")
+	moved := signedR[:sigStart] + signedR[sigEnd:]
+	moved = strings.Replace(moved, "<samlp:Status>", "<samlp:Extensions>"+signedR[sigStart:sigEnd]+"</samlp:Extensions><samlp:Status>", 1)
+	mustFail(t, sp, "signature under Extensions", moved, reqID, "signature where none belongs")
+	// A deflated Response, which gosaml2 would inflate.
+	var z bytes.Buffer
+	w, _ := flate.NewWriter(&z, flate.BestCompression)
+	w.Write([]byte(build(t, idp, p, true, true)))
+	w.Close()
+	if _, err := sp.ParseResponse(base64.StdEncoding.EncodeToString(z.Bytes()), reqID, now); err == nil {
+		t.Fatal("deflated response accepted")
+	}
+}
+
+// toRawECDSA rewrites doc's ECDSA SignatureValues from ASN.1 DER to r||s.
+func toRawECDSA(t *testing.T, doc string) string {
+	t.Helper()
+	re := regexp.MustCompile(`(?s)<ds:SignatureValue>(.*?)</ds:SignatureValue>`)
+	return re.ReplaceAllStringFunc(doc, func(m string) string {
+		b, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(re.FindStringSubmatch(m)[1]), ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sig struct{ R, S *big.Int }
+		if _, err := asn1.Unmarshal(b, &sig); err != nil {
+			t.Fatal(err)
+		}
+		raw := make([]byte, 64)
+		sig.R.FillBytes(raw[:32])
+		sig.S.FillBytes(raw[32:])
+		return "<ds:SignatureValue>" + base64.StdEncoding.EncodeToString(raw) + "</ds:SignatureValue>"
+	})
 }

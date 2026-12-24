@@ -24,7 +24,10 @@ const (
 	reqID    = "_req1"
 )
 
-var now = time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
+// now is the time of the tests' logins: the present, since certificates
+// (the identity provider's and the service provider's) are checked
+// against it.
+var now = time.Now().UTC().Truncate(time.Second)
 
 func newSP(t *testing.T, idp *samltest.IdP) *saml.SP {
 	t.Helper()
@@ -319,7 +322,7 @@ func TestAuthnRequest(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, want := range []string{`ID="` + id + `"`, `Version="2.0"`, `IssueInstant="2026-10-29T12:00:00Z"`, `Destination="` + idp.SSOURL + `"`,
+		for _, want := range []string{`ID="` + id + `"`, `Version="2.0"`, `IssueInstant="` + samltest.Time(now) + `"`, `Destination="` + idp.SSOURL + `"`,
 			`AssertionConsumerServiceURL="` + acs + `"`, `<saml:Issuer>` + entityID + `</saml:Issuer>`, "bindings:HTTP-POST"} {
 			if !strings.Contains(string(xml), want) {
 				t.Fatalf("request lacks %s: %s", want, xml)

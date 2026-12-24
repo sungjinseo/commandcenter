@@ -19,6 +19,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/beevik/etree"
 )
 
 // MaxMetadataSize bounds an identity provider's metadata document.
@@ -47,17 +49,17 @@ func ParseMetadata(b []byte) (*IdP, error) {
 	if len(b) > MaxMetadataSize {
 		return nil, errors.New("the metadata is larger than 1 MiB")
 	}
-	root, err := parse(b, nil)
+	root, err := readXML(b, nil)
 	if err != nil {
 		return nil, err
 	}
-	var eds []*node
+	var eds []*etree.Element
 	switch {
-	case root.is(nsMD, "EntityDescriptor"):
-		eds = []*node{root}
-	case root.is(nsMD, "EntitiesDescriptor"):
-		for _, e := range root.children(nsMD, "EntityDescriptor") {
-			if len(e.children(nsMD, "IDPSSODescriptor")) > 0 {
+	case is(root, nsMD, "EntityDescriptor"):
+		eds = []*etree.Element{root}
+	case is(root, nsMD, "EntitiesDescriptor"):
+		for _, e := range children(root, nsMD, "EntityDescriptor") {
+			if len(children(e, nsMD, "IDPSSODescriptor")) > 0 {
 				eds = append(eds, e)
 			}
 		}
@@ -69,13 +71,13 @@ func ParseMetadata(b []byte) (*IdP, error) {
 	}
 	ed := eds[0]
 	idp := &IdP{}
-	idp.EntityID, _ = ed.attr("entityID")
+	idp.EntityID, _ = attr(ed, "entityID")
 	if idp.EntityID == "" {
 		return nil, errors.New("the metadata has no entityID")
 	}
-	var desc *node
-	for _, d := range ed.children(nsMD, "IDPSSODescriptor") {
-		if v, _ := d.attr("protocolSupportEnumeration"); slices.Contains(strings.Fields(v), nsP) {
+	var desc *etree.Element
+	for _, d := range children(ed, nsMD, "IDPSSODescriptor") {
+		if v, _ := attr(d, "protocolSupportEnumeration"); slices.Contains(strings.Fields(v), nsP) {
 			desc = d
 			break
 		}
@@ -84,17 +86,17 @@ func ParseMetadata(b []byte) (*IdP, error) {
 		return nil, errors.New("the metadata has no IDPSSODescriptor for SAML 2.0")
 	}
 	idp.WantAuthnRequestsSigned = boolAttr(desc, "WantAuthnRequestsSigned")
-	for _, kd := range desc.children(nsMD, "KeyDescriptor") {
-		if use, _ := kd.attr("use"); use != "" && use != "signing" {
+	for _, kd := range children(desc, nsMD, "KeyDescriptor") {
+		if use, _ := attr(kd, "use"); use != "" && use != "signing" {
 			continue
 		}
 		var err error
-		kd.walk(func(n *node) {
-			if !n.is(nsDS, "X509Certificate") || err != nil {
+		walk(kd, func(n *etree.Element) {
+			if !is(n, nsDS, "X509Certificate") || err != nil {
 				return
 			}
 			var c *x509.Certificate
-			if c, err = parseCert(n.content()); err == nil &&
+			if c, err = parseCert(content(n)); err == nil &&
 				!slices.ContainsFunc(idp.Certs, func(x *x509.Certificate) bool { return x.Equal(c) }) {
 				idp.Certs = append(idp.Certs, c)
 			}
@@ -106,9 +108,9 @@ func ParseMetadata(b []byte) (*IdP, error) {
 	if len(idp.Certs) == 0 {
 		return nil, errors.New("the metadata has no signing certificate")
 	}
-	for _, s := range desc.children(nsMD, "SingleSignOnService") {
-		if b, _ := s.attr("Binding"); b == bindingRedirect {
-			idp.SSOURL, _ = s.attr("Location")
+	for _, s := range children(desc, nsMD, "SingleSignOnService") {
+		if b, _ := attr(s, "Binding"); b == bindingRedirect {
+			idp.SSOURL, _ = attr(s, "Location")
 			break
 		}
 	}
@@ -118,8 +120,8 @@ func ParseMetadata(b []byte) (*IdP, error) {
 	return idp, nil
 }
 
-func boolAttr(n *node, name string) bool {
-	v, _ := n.attr(name)
+func boolAttr(n *etree.Element, name string) bool {
+	v, _ := attr(n, name)
 	return v == "true" || v == "1"
 }
 

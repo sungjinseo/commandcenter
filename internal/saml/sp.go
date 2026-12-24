@@ -1,16 +1,18 @@
 // Package saml is a SAML 2.0 service provider for SP-initiated web single
 // sign-on: AuthnRequests over the HTTP-Redirect binding, Responses over
-// HTTP-POST, verified with this package's own exclusive canonicalization
-// and XML Signature code over the standard library.
+// HTTP-POST. Responses are read with etree, their XML Signatures verified
+// with goxmldsig and encrypted assertions decrypted with gosaml2.
 //
-// A Response is accepted only when a signature this SP checks covers the
+// A Response is accepted only when a signature this SP requires covers the
 // assertion it reads (the Response's or the assertion's own, made with a
 // certificate from the identity provider's metadata), and only the bytes a
-// signature covered are read: the verified canonical form is parsed again
-// and everything else is dropped. A document must hold exactly one
-// assertion, directly in the Response, and unique IDs; signatures may only
-// sit on the Response and that assertion and must reference the element
-// they are in. That leaves no room for signature wrapping.
+// signature covered are read: goxmldsig's verified canonical form is
+// parsed again and everything else is dropped. Every signature present
+// must verify, also one in a position the SP does not require. A document
+// must hold exactly one assertion, directly in the Response, and unique
+// IDs; signatures may only sit on the Response and that assertion and
+// must reference the element they are in. That leaves no room for
+// signature wrapping.
 package saml
 
 import (
@@ -28,6 +30,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/beevik/etree"
 )
 
 // MaxSize bounds a Response document.
@@ -45,8 +49,8 @@ type SP struct {
 	ACSURL   string // where responses are posted
 	IdP      *IdP
 
-	// At least one must be set; a Response passes when every signature on
-	// a checked position verifies and at least one such signature exists.
+	// At least one must be set; a Response passes when it is signed in a
+	// position that is set and every signature it carries verifies.
 	ValidateResponseSignature  bool
 	ValidateAssertionSignature bool
 	AllowSHA1                  bool
@@ -142,11 +146,11 @@ func (sp *SP) ParseResponse(encoded, requestID string, now time.Time) (*Assertio
 	if len(raw) > MaxSize {
 		return nil, errors.New("the response is larger than 256 KiB")
 	}
-	doc, err := parse(raw, nil)
+	doc, err := readXML(raw, nil)
 	if err != nil {
 		return nil, err
 	}
-	if !doc.is(nsP, "Response") {
+	if !is(doc, nsP, "Response") {
 		return nil, errors.New("the document is not a SAML Response")
 	}
 	// The status first: a failed login carries no assertion.
@@ -157,103 +161,101 @@ func (sp *SP) ParseResponse(encoded, requestID string, now time.Time) (*Assertio
 	if err := uniqueIDs(doc, ids); err != nil {
 		return nil, err
 	}
-	var asrts, sigs []*node
-	doc.walk(func(n *node) {
+	var asrts, sigs []*etree.Element
+	walk(doc, func(n *etree.Element) {
 		switch {
-		case n.is(nsA, "Assertion") || n.is(nsA, "EncryptedAssertion"):
+		case is(n, nsA, "Assertion") || is(n, nsA, "EncryptedAssertion"):
 			asrts = append(asrts, n)
-		case n.is(nsDS, "Signature"):
+		case is(n, nsDS, "Signature"):
 			sigs = append(sigs, n)
 		}
 	})
-	if len(asrts) != 1 || asrts[0].parent != doc {
+	if len(asrts) != 1 || asrts[0].Parent() != doc {
 		return nil, errors.New("the response must hold exactly one assertion, directly in the Response")
 	}
 	orig := asrts[0]
-	var respSig, asrtSig *node
+	var respSig, asrtSig *etree.Element
 	for _, s := range sigs {
 		switch {
-		case s.parent == doc && respSig == nil:
+		case s.Parent() == doc && respSig == nil:
 			respSig = s
-		case s.parent == orig && asrtSig == nil && orig.local == "Assertion":
+		case s.Parent() == orig && asrtSig == nil && orig.Tag == "Assertion":
 			asrtSig = s
 		default:
 			return nil, errors.New("the response has a signature where none belongs")
 		}
 	}
 
-	v := verifier{certs: sp.IdP.Certs, allowSHA1: sp.AllowSHA1}
+	v := verifier{certs: sp.IdP.Certs, allowSHA1: sp.AllowSHA1, now: now}
 	resp, respOK := doc, false
-	if respSig != nil && sp.ValidateResponseSignature {
-		b, err := v.verify(doc, respSig)
-		if err != nil {
+	if respSig != nil {
+		if resp, err = v.verify(doc, respSig); err != nil {
 			return nil, fmt.Errorf("the response signature: %w", err)
-		}
-		if resp, err = parse(b, nil); err != nil {
-			return nil, err
 		}
 		respOK = true
 	}
 	// The assertion to read: from the verified response when there is one.
 	cur := orig
 	if respOK {
-		c := append(resp.children(nsA, "Assertion"), resp.children(nsA, "EncryptedAssertion")...)
+		c := append(children(resp, nsA, "Assertion"), children(resp, nsA, "EncryptedAssertion")...)
 		if len(c) != 1 {
 			return nil, errSignature
 		}
 		cur = c[0]
 	}
 	asrtOK := false
-	if cur.local == "EncryptedAssertion" {
-		plain, err := decrypt(cur, sp.Key)
+	if cur.Tag == "EncryptedAssertion" {
+		plain, err := sp.decrypt(cur, now)
 		if err != nil {
 			return nil, err
 		}
-		if len(plain) > MaxSize {
+		dec, err := readXML(plain, scopeOf(cur))
+		if err != nil {
 			return nil, errDecrypt
 		}
-		if cur, err = parse(plain, cur.scope()); err != nil || !cur.is(nsA, "Assertion") {
+		// In the encrypted one's place, for the namespaces in scope there.
+		p := cur.Parent()
+		p.InsertChildAt(cur.Index(), dec)
+		p.RemoveChild(cur)
+		if cur = dec; !is(cur, nsA, "Assertion") {
 			return nil, errDecrypt
 		}
 		if err := uniqueIDs(cur, ids); err != nil {
 			return nil, err
 		}
-		var sig *node
+		var sig *etree.Element
 		var bad bool
-		cur.walk(func(n *node) {
-			if n.is(nsDS, "Signature") {
-				bad = bad || n.parent != cur || sig != nil
+		walk(cur, func(n *etree.Element) {
+			if is(n, nsDS, "Signature") {
+				bad = bad || n.Parent() != cur || sig != nil
 				sig = n
 			}
-			bad = bad || (n != cur && (n.is(nsA, "Assertion") || n.is(nsA, "EncryptedAssertion")))
+			bad = bad || (n != cur && (is(n, nsA, "Assertion") || is(n, nsA, "EncryptedAssertion")))
 		})
 		if bad {
 			return nil, errors.New("the decrypted assertion has a nested assertion or a misplaced signature")
 		}
-		if sig != nil && sp.ValidateAssertionSignature {
-			b, err := v.verify(cur, sig)
-			if err != nil {
+		if sig != nil {
+			if cur, err = v.verify(cur, sig); err != nil {
 				return nil, fmt.Errorf("the assertion signature: %w", err)
-			}
-			if cur, err = parse(b, nil); err != nil {
-				return nil, err
 			}
 			asrtOK = true
 		}
-	} else if asrtSig != nil && sp.ValidateAssertionSignature {
+	} else if asrtSig != nil {
 		// Verified in the document as received, so the namespaces in scope
 		// are the ones the identity provider signed with.
-		b, err := v.verify(orig, asrtSig)
-		if err != nil {
+		if cur, err = v.verify(orig, asrtSig); err != nil {
 			return nil, fmt.Errorf("the assertion signature: %w", err)
-		}
-		if cur, err = parse(b, nil); err != nil {
-			return nil, err
 		}
 		asrtOK = true
 	}
-	if !respOK && !asrtOK {
+	switch {
+	case !respOK && !asrtOK:
 		return nil, errors.New(sp.unsignedMessage())
+	case !respOK && !sp.ValidateAssertionSignature:
+		return nil, errors.New("the response is not signed (only Response signatures are checked)")
+	case !asrtOK && !sp.ValidateResponseSignature:
+		return nil, errors.New("the assertion is not signed (only assertion signatures are checked)")
 	}
 	if err := sp.checkResponse(resp, requestID, now); err != nil {
 		return nil, err
@@ -273,38 +275,38 @@ func (sp *SP) unsignedMessage() string {
 
 // uniqueIDs refuses a document in which two elements share an ID; ids
 // collects them across documents (a response and its decrypted assertion).
-func uniqueIDs(root *node, ids map[string]bool) error {
+func uniqueIDs(root *etree.Element, ids map[string]bool) error {
 	var err error
-	root.walk(func(n *node) {
-		for _, a := range n.attrs {
-			if (a.space == "" && (a.local == "ID" || a.local == "Id" || a.local == "id")) || (a.space == nsXML && a.local == "id") {
-				if ids[a.value] && err == nil {
+	walk(root, func(n *etree.Element) {
+		for _, a := range n.Attr {
+			if (a.Space == "" && (a.Key == "ID" || a.Key == "Id" || a.Key == "id")) || (a.Space == "xml" && a.Key == "id") {
+				if ids[a.Value] && err == nil {
 					err = errors.New("the response has two elements with the same ID")
 				}
-				ids[a.value] = true
+				ids[a.Value] = true
 			}
 		}
 	})
 	return err
 }
 
-func checkStatus(resp *node) error {
-	st, err := resp.child(nsP, "Status")
+func checkStatus(resp *etree.Element) error {
+	st, err := child(resp, nsP, "Status")
 	if err != nil {
 		return err
 	}
-	sc, err := st.child(nsP, "StatusCode")
+	sc, err := child(st, nsP, "StatusCode")
 	if err != nil {
 		return err
 	}
-	if v, _ := sc.attr("Value"); v != statusSuccess {
+	if v, _ := attr(sc, "Value"); v != statusSuccess {
 		msg := "the identity provider answered " + trunc(v, 128)
-		for _, sub := range sc.children(nsP, "StatusCode") {
-			s, _ := sub.attr("Value")
+		for _, sub := range children(sc, nsP, "StatusCode") {
+			s, _ := attr(sub, "Value")
 			msg += " / " + trunc(s, 128)
 		}
-		for _, m := range st.children(nsP, "StatusMessage") {
-			msg += ": " + trunc(strings.TrimSpace(m.content()), 200)
+		for _, m := range children(st, nsP, "StatusMessage") {
+			msg += ": " + trunc(strings.TrimSpace(content(m)), 200)
 		}
 		return errors.New(msg)
 	}
@@ -318,14 +320,14 @@ func trunc(s string, n int) string {
 	return s
 }
 
-func (sp *SP) checkResponse(resp *node, requestID string, now time.Time) error {
-	if v, _ := resp.attr("Version"); v != "2.0" {
+func (sp *SP) checkResponse(resp *etree.Element, requestID string, now time.Time) error {
+	if v, _ := attr(resp, "Version"); v != "2.0" {
 		return errors.New("the response is not SAML 2.0")
 	}
-	if d, ok := resp.attr("Destination"); ok && d != sp.ACSURL {
+	if d, ok := attr(resp, "Destination"); ok && d != sp.ACSURL {
 		return fmt.Errorf("the response is addressed to %q, not to this server's ACS URL", trunc(d, 200))
 	}
-	irt, ok := resp.attr("InResponseTo")
+	irt, ok := attr(resp, "InResponseTo")
 	switch {
 	case requestID == "" && ok:
 		return errors.New("the response answers a request this login did not send")
@@ -342,28 +344,28 @@ func (sp *SP) checkResponse(resp *node, requestID string, now time.Time) error {
 }
 
 // checkIssuer checks n's Issuer, which must be there unless optional.
-func (sp *SP) checkIssuer(n *node, required bool) error {
-	is := n.children(nsA, "Issuer")
+func (sp *SP) checkIssuer(n *etree.Element, required bool) error {
+	iss := children(n, nsA, "Issuer")
 	switch {
-	case len(is) > 1:
+	case len(iss) > 1:
 		return errors.New("more than one Issuer")
-	case len(is) == 0 && required:
+	case len(iss) == 0 && required:
 		return errors.New("the assertion has no Issuer")
-	case len(is) == 0:
+	case len(iss) == 0:
 		return nil
 	}
-	if f, ok := is[0].attr("Format"); ok && f != formatEntity {
+	if f, ok := attr(iss[0], "Format"); ok && f != formatEntity {
 		return errors.New("the Issuer is not an entity ID")
 	}
-	if got := strings.TrimSpace(is[0].content()); got != sp.IdP.EntityID {
+	if got := strings.TrimSpace(content(iss[0])); got != sp.IdP.EntityID {
 		return fmt.Errorf("the issuer %q is not the identity provider %q", trunc(got, 200), sp.IdP.EntityID)
 	}
 	return nil
 }
 
 // notFuture refuses an IssueInstant later than now plus the skew.
-func (sp *SP) notFuture(n *node, what string, now time.Time) error {
-	v, _ := n.attr("IssueInstant")
+func (sp *SP) notFuture(n *etree.Element, what string, now time.Time) error {
+	v, _ := attr(n, "IssueInstant")
 	t, err := parseTime(v)
 	if err != nil {
 		return fmt.Errorf("the %s's IssueInstant: %w", what, err)
@@ -387,10 +389,10 @@ func parseTime(v string) (time.Time, error) {
 
 // checkAssertion checks the assertion's issuer, subject confirmation,
 // conditions and authentication statement and returns what it says.
-func (sp *SP) checkAssertion(a *node, requestID string, now time.Time) (*Assertion, error) {
+func (sp *SP) checkAssertion(a *etree.Element, requestID string, now time.Time) (*Assertion, error) {
 	out := &Assertion{}
-	out.ID, _ = a.attr("ID")
-	if v, _ := a.attr("Version"); v != "2.0" || out.ID == "" {
+	out.ID, _ = attr(a, "ID")
+	if v, _ := attr(a, "Version"); v != "2.0" || out.ID == "" {
 		return nil, errors.New("the assertion is not SAML 2.0 or has no ID")
 	}
 	if err := sp.checkIssuer(a, true); err != nil {
@@ -401,8 +403,8 @@ func (sp *SP) checkAssertion(a *node, requestID string, now time.Time) (*Asserti
 	}
 	skew := sp.ClockSkew
 	// notYet reports whether n's optional NotBefore-like attribute is still ahead.
-	notYet := func(n *node, name string) (bool, error) {
-		v, ok := n.attr(name)
+	notYet := func(n *etree.Element, name string) (bool, error) {
+		v, ok := attr(n, name)
 		if !ok {
 			return false, nil
 		}
@@ -413,8 +415,8 @@ func (sp *SP) checkAssertion(a *node, requestID string, now time.Time) (*Asserti
 		return now.Add(skew).Before(t), nil
 	}
 	// expired reads the NotOnOrAfter of n and reports whether it passed.
-	expired := func(n *node, name string, required bool) (time.Time, bool, error) {
-		v, ok := n.attr(name)
+	expired := func(n *etree.Element, name string, required bool) (time.Time, bool, error) {
+		v, ok := attr(n, name)
 		if !ok {
 			if required {
 				return time.Time{}, false, fmt.Errorf("%s is missing", name)
@@ -428,36 +430,36 @@ func (sp *SP) checkAssertion(a *node, requestID string, now time.Time) (*Asserti
 		return t, !now.Add(-skew).Before(t), nil
 	}
 
-	subj, err := a.child(nsA, "Subject")
+	subj, err := child(a, nsA, "Subject")
 	if err != nil {
 		return nil, err
 	}
-	if len(subj.children(nsA, "EncryptedID")) > 0 || len(subj.children(nsA, "BaseID")) > 0 {
+	if len(children(subj, nsA, "EncryptedID")) > 0 || len(children(subj, nsA, "BaseID")) > 0 {
 		return nil, errors.New("the subject's identifier is encrypted or not a NameID, which is not supported")
 	}
-	nid, err := subj.child(nsA, "NameID")
+	nid, err := child(subj, nsA, "NameID")
 	if err != nil {
 		return nil, err
 	}
-	out.NameID = strings.TrimSpace(nid.content())
-	out.NameIDFormat, _ = nid.attr("Format")
+	out.NameID = strings.TrimSpace(content(nid))
+	out.NameIDFormat, _ = attr(nid, "Format")
 
 	// A bearer confirmation for this ACS URL, this request and now.
 	var until time.Time
 	why := errors.New("the assertion has no bearer subject confirmation")
-	for _, sc := range subj.children(nsA, "SubjectConfirmation") {
-		if m, _ := sc.attr("Method"); m != cmBearer {
+	for _, sc := range children(subj, nsA, "SubjectConfirmation") {
+		if m, _ := attr(sc, "Method"); m != cmBearer {
 			continue
 		}
-		d, err := sc.child(nsA, "SubjectConfirmationData")
+		d, err := child(sc, nsA, "SubjectConfirmationData")
 		if err != nil {
 			why = err
 			continue
 		}
-		irt, hasIRT := d.attr("InResponseTo")
+		irt, hasIRT := attr(d, "InResponseTo")
 		exp, gone, err := expired(d, "NotOnOrAfter", true)
 		early, err2 := notYet(d, "NotBefore")
-		switch r, _ := d.attr("Recipient"); {
+		switch r, _ := attr(d, "Recipient"); {
 		case err != nil:
 			why = fmt.Errorf("the subject confirmation: %w", err)
 		case err2 != nil:
@@ -483,7 +485,7 @@ func (sp *SP) checkAssertion(a *node, requestID string, now time.Time) (*Asserti
 		return nil, why
 	}
 
-	conds := a.children(nsA, "Conditions")
+	conds := children(a, nsA, "Conditions")
 	if len(conds) != 1 {
 		return nil, errors.New("the assertion must have exactly one Conditions")
 	}
@@ -505,21 +507,21 @@ func (sp *SP) checkAssertion(a *node, requestID string, now time.Time) (*Asserti
 	if !exp.IsZero() && exp.Before(until) {
 		until = exp
 	}
-	ars := c.children(nsA, "AudienceRestriction")
+	ars := children(c, nsA, "AudienceRestriction")
 	if len(ars) == 0 {
 		return nil, errors.New("the assertion has no audience restriction")
 	}
 	for _, ar := range ars { // each restriction must admit this SP
 		ok := false
-		for _, au := range ar.children(nsA, "Audience") {
-			ok = ok || strings.TrimSpace(au.content()) == sp.EntityID
+		for _, au := range children(ar, nsA, "Audience") {
+			ok = ok || strings.TrimSpace(content(au)) == sp.EntityID
 		}
 		if !ok {
 			return nil, fmt.Errorf("the assertion's audience is not this server (%s)", sp.EntityID)
 		}
 	}
 
-	stmts := a.children(nsA, "AuthnStatement")
+	stmts := children(a, nsA, "AuthnStatement")
 	if len(stmts) == 0 {
 		return nil, errors.New("the assertion has no authentication statement")
 	}
@@ -530,13 +532,13 @@ func (sp *SP) checkAssertion(a *node, requestID string, now time.Time) (*Asserti
 			return nil, errors.New("the authentication session has ended")
 		}
 	}
-	for _, st := range a.children(nsA, "AttributeStatement") {
-		for _, at := range st.children(nsA, "Attribute") {
+	for _, st := range children(a, nsA, "AttributeStatement") {
+		for _, at := range children(st, nsA, "Attribute") {
 			x := Attribute{}
-			x.Name, _ = at.attr("Name")
-			x.FriendlyName, _ = at.attr("FriendlyName")
-			for _, v := range at.children(nsA, "AttributeValue") {
-				x.Values = append(x.Values, strings.TrimSpace(v.content()))
+			x.Name, _ = attr(at, "Name")
+			x.FriendlyName, _ = attr(at, "FriendlyName")
+			for _, v := range children(at, nsA, "AttributeValue") {
+				x.Values = append(x.Values, strings.TrimSpace(content(v)))
 			}
 			out.Attributes = append(out.Attributes, x)
 		}
