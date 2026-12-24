@@ -281,17 +281,34 @@ func Encode(doc string) string { return base64.StdEncoding.EncodeToString([]byte
 // Encryption algorithms for Encrypt.
 const (
 	AES128CBC = "http://www.w3.org/2001/04/xmlenc#aes128-cbc"
+	AES192CBC = "http://www.w3.org/2001/04/xmlenc#aes192-cbc"
 	AES256CBC = "http://www.w3.org/2001/04/xmlenc#aes256-cbc"
 	AES128GCM = "http://www.w3.org/2009/xmlenc11#aes128-gcm"
+	AES192GCM = "http://www.w3.org/2009/xmlenc11#aes192-gcm"
 	AES256GCM = "http://www.w3.org/2009/xmlenc11#aes256-gcm"
 )
+
+// EncryptOpts shape the key transport of EncryptWith.
+type EncryptOpts struct {
+	OAEP11 bool // http://www.w3.org/2009/xmlenc11#rsa-oaep instead of rsa-oaep-mgf1p
+	SHA256 bool // a SHA-256 OAEP digest instead of SHA-1
+	MGF256 bool // with OAEP11: an MGF element naming MGF1 with SHA-256 (else none: MGF1 with SHA-1)
+	RSA15  bool // RSA PKCS#1 v1.5 key transport instead of RSA-OAEP
+}
 
 // Encrypt returns a saml:EncryptedAssertion holding assertion, encrypted
 // with alg under a key transported with RSA-OAEP (MGF1-SHA1, SHA-256
 // digest; MGF1-SHA-256 in the XML Encryption 1.1 form when oaep11) to cert's key.
 func Encrypt(t testing.TB, assertion string, cert *x509.Certificate, alg string, oaep11 bool) string {
 	t.Helper()
-	keyLen := map[string]int{AES128CBC: 16, AES256CBC: 32, AES128GCM: 16, AES256GCM: 32}[alg]
+	return EncryptWith(t, assertion, cert, alg, EncryptOpts{OAEP11: oaep11, SHA256: true, MGF256: oaep11})
+}
+
+// EncryptWith returns a saml:EncryptedAssertion holding assertion, encrypted
+// with alg under a key transported to cert's key as o says.
+func EncryptWith(t testing.TB, assertion string, cert *x509.Certificate, alg string, o EncryptOpts) string {
+	t.Helper()
+	keyLen := map[string]int{AES128CBC: 16, AES192CBC: 24, AES256CBC: 32, AES128GCM: 16, AES192GCM: 24, AES256GCM: 32}[alg]
 	cek := make([]byte, keyLen)
 	rand.Read(cek)
 	c, _ := aes.NewCipher(cek)
@@ -309,13 +326,29 @@ func Encrypt(t testing.TB, assertion string, cert *x509.Certificate, alg string,
 		cipher.NewCBCEncrypter(c, data[:aes.BlockSize]).CryptBlocks(data[aes.BlockSize:], plain)
 	}
 	pub := cert.PublicKey.(*rsa.PublicKey)
-	opts := &rsa.OAEPOptions{Hash: crypto.SHA256, MGFHash: crypto.SHA1} // mgf1p: MGF1 is SHA-1
-	method := `<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/></xenc:EncryptionMethod>`
-	if oaep11 {
-		opts.MGFHash = crypto.SHA256
-		method = `<xenc:EncryptionMethod Algorithm="http://www.w3.org/2009/xmlenc11#rsa-oaep"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><xenc11:MGF xmlns:xenc11="http://www.w3.org/2009/xmlenc11#" Algorithm="http://www.w3.org/2009/xmlenc11#mgf1sha256"/></xenc:EncryptionMethod>`
+	opts := &rsa.OAEPOptions{Hash: crypto.SHA1, MGFHash: crypto.SHA1}
+	digest := `<ds:DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1"/>`
+	if o.SHA256 {
+		opts.Hash = crypto.SHA256
+		digest = `<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>`
 	}
-	wrapped, err := rsa.EncryptOAEPWithOptions(rand.Reader, pub, cek, opts)
+	method := `<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p">` + digest + `</xenc:EncryptionMethod>`
+	if o.OAEP11 {
+		mgf := ""
+		if o.MGF256 {
+			opts.MGFHash = crypto.SHA256
+			mgf = `<xenc11:MGF xmlns:xenc11="http://www.w3.org/2009/xmlenc11#" Algorithm="http://www.w3.org/2009/xmlenc11#mgf1sha256"/>`
+		}
+		method = `<xenc:EncryptionMethod Algorithm="http://www.w3.org/2009/xmlenc11#rsa-oaep">` + digest + mgf + `</xenc:EncryptionMethod>`
+	}
+	var wrapped []byte
+	var err error
+	if o.RSA15 {
+		method = `<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-1_5"/>`
+		wrapped, err = rsa.EncryptPKCS1v15(rand.Reader, pub, cek)
+	} else {
+		wrapped, err = rsa.EncryptOAEPWithOptions(rand.Reader, pub, cek, opts)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
