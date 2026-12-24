@@ -157,6 +157,45 @@ func TestRejectsTokenOutsideTheBase64urlAlphabet(t *testing.T) {
 	}
 }
 
+// flipTrailingBit sets the lowest unused bit of the last character of
+// part i of tok; ok is false when that part has no unused bits.
+func flipTrailingBit(tok string, i int) (string, bool) {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	parts := strings.Split(tok, ".")
+	p := parts[i]
+	if len(p)%4 == 0 {
+		return tok, false
+	}
+	parts[i] = p[:len(p)-1] + string(alphabet[strings.IndexByte(alphabet, p[len(p)-1])^1])
+	return strings.Join(parts, "."), true
+}
+
+func TestRejectsNonCanonicalTrailingBits(t *testing.T) {
+	// go-jose decodes leniently and verifies the re-encoded text, so the
+	// same signed token with an unused bit flipped would verify.
+	for i, name := range []string{"header", "payload", "signature"} {
+		flipped := false
+		for _, pad := range []string{"", "x", "xx"} { // one of three lengths leaves unused bits
+			idp := newAttackIdP(t)
+			idp.Header = map[string]any{"x-pad": pad}
+			idp.Claims["x-pad"] = pad
+			idp.EditToken = func(tok string) string {
+				out, ok := flipTrailingBit(tok, i)
+				flipped = flipped || ok
+				return out
+			}
+			_, err := login(t, newProvider(t, idp), idp)
+			if flipped {
+				wantIDTokenError(t, name, err)
+				break
+			}
+		}
+		if !flipped {
+			t.Fatalf("%s: no length with unused bits", name)
+		}
+	}
+}
+
 func TestRejectsUnencodedPayload(t *testing.T) {
 	// RFC 7797: a token signed over its payload unencoded. go-jose would
 	// verify it; it was never an ID token.

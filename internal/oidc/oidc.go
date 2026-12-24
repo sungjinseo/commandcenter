@@ -359,6 +359,13 @@ func (p *Provider) verifyIDToken(ctx context.Context, raw, nonce string) (map[st
 	}) {
 		return nil, errors.New("not a compact JWS")
 	}
+	// Likewise a part whose unused trailing bits are set: refuse
+	// non-canonical base64url.
+	for _, part := range strings.Split(raw, ".") {
+		if _, err := base64.RawURLEncoding.Strict().DecodeString(part); err != nil {
+			return nil, errors.New("not a compact JWS: a part is not canonical base64url")
+		}
+	}
 	t, err := jose.ParseSignedCompact(raw, idTokenAlgs)
 	if err != nil {
 		return nil, fmt.Errorf("not a compact JWS signed with RS256 or ES256: %w", err)
