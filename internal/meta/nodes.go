@@ -70,9 +70,9 @@ type Member struct {
 
 	draining     atomic.Bool
 	leader       atomic.Bool
-	beatMu       sync.Mutex             // one beat at a time: the loop's and EnsureLive's
-	left         bool                   // Leave ran: no beat registers the node again; under beatMu
-	authPruned   time.Time              // the last pruneAuthState; under beatMu
+	beatSem      chan struct{}          // one beat at a time (the loop's, EnsureLive's): a semaphore a waiter can give up with its context
+	left         atomic.Bool            // Leave ran: no beat registers the node again
+	authPruned   time.Time              // the last pruneAuthState; under beatSem
 	incompatible atomic.Pointer[string] // why the database schema is not this build's, or nil
 
 	stop  context.CancelFunc
@@ -85,7 +85,7 @@ type Member struct {
 // opens the lock connection and the listener. A server
 // stopped while it starts still registers, then leaves.
 func (d *DB) Join(ctx context.Context, id, hostname, version string, log *slog.Logger) (*Member, error) {
-	m := &Member{d: d, id: id, hostname: hostname, version: version, log: log}
+	m := &Member{d: d, id: id, hostname: hostname, version: version, log: log, beatSem: make(chan struct{}, 1)}
 	dbctx, now := context.WithoutCancel(ctx), dbNow
 	if _, err := d.sql.execFree(dbctx, `INSERT INTO nodes(id, hostname, version, schema, started_at, heartbeat_at, draining)
 VALUES(?, ?, ?, ?, `+now+`, `+now+`, 0)`, id, hostname, version, schemaVersion); err != nil {
@@ -119,7 +119,9 @@ func (m *Member) run(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		err := m.renew(ctx)
+		bctx, cancel := context.WithTimeout(ctx, HeartbeatEvery) // never holds beatSem past one period
+		err := m.renew(bctx)
+		cancel()
 		if err != nil && !failing && ctx.Err() == nil {
 			m.log.Warn("could not renew this node's registration; other nodes see it as gone after "+NodeTTL.String(), "err", logsafe.Err(err))
 		}
@@ -127,14 +129,28 @@ func (m *Member) run(ctx context.Context) {
 	}
 }
 
-// renew is beat, one at a time, and none once Leave ran.
+// renew is beat, one at a time, and none once Leave ran. A caller waiting
+// for another's beat gives up with ctx.
 func (m *Member) renew(ctx context.Context) error {
-	m.beatMu.Lock()
-	defer m.beatMu.Unlock()
-	if m.left {
+	release, err := m.acquireBeat(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if m.left.Load() {
 		return nil
 	}
 	return m.beat(ctx)
+}
+
+// acquireBeat takes beatSem, or fails with ctx.
+func (m *Member) acquireBeat(ctx context.Context) (release func(), err error) {
+	select {
+	case m.beatSem <- struct{}{}:
+		return func() { <-m.beatSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // liveMargin is how old this node's own heartbeat may get before EnsureLive
@@ -154,7 +170,9 @@ func liveMargin() time.Duration {
 // checks it, and so does the start of an upload session, whose requests
 // the other nodes forward to its node only while that node is alive. It
 // does nothing before Join and after Leave. Callers that find the row
-// lapsed at once renew it once.
+// lapsed at once renew it once; one waiting for another's renewal, or for
+// the loop's beat, gives up with ctx, and a renewal takes HeartbeatEvery at
+// most.
 func (d *DB) EnsureLive(ctx context.Context) error {
 	m := d.self.Load()
 	if m == nil {
@@ -163,15 +181,20 @@ func (d *DB) EnsureLive(ctx context.Context) error {
 	if live, err := m.live(ctx); err != nil || live {
 		return err
 	}
-	m.beatMu.Lock()
-	defer m.beatMu.Unlock()
-	if m.left {
+	release, err := m.acquireBeat(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if m.left.Load() {
 		return nil
 	}
 	if live, err := m.live(ctx); err != nil || live { // another caller renewed it meanwhile
 		return err
 	}
-	if err := m.beat(ctx); err != nil {
+	bctx, cancel := context.WithTimeout(ctx, HeartbeatEvery)
+	defer cancel()
+	if err := m.beat(bctx); err != nil {
 		return fmt.Errorf("this node's registration lapsed (the other nodes see it as gone) and could not be renewed: %w", err)
 	}
 	m.log.Info("renewed this node's lapsed registration: it could not reach the database for a while")
@@ -279,15 +302,25 @@ func (m *Member) Drain(ctx context.Context) {
 	}
 }
 
+// leaveWait bounds how long Leave waits for an EnsureLive renewal in
+// progress before it deletes the row. A var for tests.
+var leaveWait = 5 * time.Second
+
 // Leave stops the heartbeat, deletes the node's row and gives up its
-// leases. The node stays draining. Calling it again does nothing.
+// leases. The node stays draining. Calling it again does nothing. It
+// cancels the loop's beat first; then, once no beat starts any more (left),
+// it waits for an EnsureLive renewal in progress (ctx and leaveWait bound
+// the wait) so that none writes the row back after it is deleted.
 func (m *Member) Leave(ctx context.Context) {
 	m.leave.Do(func() {
 		m.draining.Store(true)
-		m.beatMu.Lock()
-		m.left = true
-		m.beatMu.Unlock()
 		m.stopHeartbeat()
+		m.left.Store(true)
+		wctx, cancel := context.WithTimeout(ctx, leaveWait)
+		if release, err := m.acquireBeat(wctx); err == nil {
+			release()
+		}
+		cancel()
 		m.unregister()
 	})
 }

@@ -648,6 +648,57 @@ func TestEnsureLiveRenewsLapsedRow(t *testing.T) {
 	}
 }
 
+// A beat in progress (beatSem held, as by a loop beat stuck on an
+// unanswered connection) neither keeps EnsureLive past its context nor
+// keeps Leave past its bound, and after Leave nothing registers the node
+// again.
+func TestEnsureLiveAndLeaveDoNotWaitOutABeat(t *testing.T) {
+	shortNodeTimes(t, time.Hour, 30*time.Second)
+	db := openTest(t)
+	m, err := db.Join(ctx, "n1", "host", "v9", discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.sql.db.Exec(`UPDATE nodes SET heartbeat_at = heartbeat_at - $1 WHERE id = 'n1'`, (2 * NodeTTL).Milliseconds()); err != nil {
+		t.Fatal(err)
+	}
+	m.beatSem <- struct{}{} // a beat that does not return
+	held := true
+	release := func() {
+		if held {
+			<-m.beatSem
+			held = false
+		}
+	}
+	defer release()
+
+	for name, check := range map[string]func(context.Context) error{"EnsureLive": db.EnsureLive, "Ready": db.Ready} {
+		cctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		start := time.Now()
+		err := check(cctx)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
+			t.Fatalf("%s while a beat holds the semaphore: %v after %s, want the context's error at once", name, err, time.Since(start))
+		}
+	}
+
+	lw := leaveWait
+	leaveWait = 100 * time.Millisecond
+	t.Cleanup(func() { leaveWait = lw })
+	start := time.Now()
+	m.Leave(ctx)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Leave took %s while a beat held the semaphore", d)
+	}
+	release()
+	if err := db.EnsureLive(ctx); err != nil {
+		t.Fatalf("EnsureLive after Leave: %v", err)
+	}
+	if nodes, err := db.Nodes(ctx); err != nil || len(nodes) != 0 {
+		t.Fatalf("nodes after Leave: %+v, %v", nodes, err)
+	}
+}
+
 // joinAll joins each handle as a node (servers on one database, as high
 // availability runs them); the first handle takes the scheduler lease.
 func joinAll(t *testing.T, dbs ...*DB) {
