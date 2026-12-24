@@ -46,7 +46,7 @@ func (c credential) scope() string {
 
 func parseCredential(v string) (credential, bool) {
 	p := strings.Split(v, "/")
-	if len(p) != 5 || p[0] == "" || p[4] != "aws4_request" {
+	if len(p) != 5 || slices.Contains(p, "") || p[4] != "aws4_request" {
 		return credential{}, false
 	}
 	return credential{key: p[0], date: p[1], region: p[2], service: p[3]}, true
@@ -142,7 +142,8 @@ func parseQuery(r *http.Request) (sigRequest, error) {
 		return sigRequest{}, bad("X-Amz-Date must be a time like 20060102T150405Z")
 	}
 	secs, err := strconv.Atoi(q.Get("X-Amz-Expires"))
-	if err != nil || secs < 1 || time.Duration(secs)*time.Second > maxPresign {
+	// Compared in seconds: a large value overflows a time.Duration.
+	if err != nil || secs < 1 || secs > int(maxPresign/time.Second) {
 		return sigRequest{}, bad("X-Amz-Expires must be between 1 and 604800 seconds")
 	}
 	s.expires = time.Duration(secs) * time.Second

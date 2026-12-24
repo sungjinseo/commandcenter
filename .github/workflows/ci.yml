@@ -47,6 +47,8 @@ jobs:
         env:
           CGO_ENABLED: "1" # the race detector needs cgo
         run: go test -race ./...
+      - name: fuzz (short)
+        run: bash scripts/fuzz.sh 20
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
       - name: node --check

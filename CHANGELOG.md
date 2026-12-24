@@ -53,6 +53,11 @@ OIDC input that go-jose refuses and that was accepted before (Keycloak, Entra ID
 - ID tokens whose header has a `crit` parameter naming anything other than `b64`, or a `jwk` or `x5c` parameter that
   go-jose cannot read.
 
+S3 API input that was accepted before (AWS SDKs and CLI are unaffected):
+
+- Presigned URLs whose `X-Amz-Expires` is so large (more than about 9.2 billion seconds) that it overflowed the
+  seven-day check: anything outside 1 to 604800 seconds is now refused.
+
 ## [0.7.0] - 2026-12-24
 
 ### Added
