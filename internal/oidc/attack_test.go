@@ -175,8 +175,7 @@ func TestRejectsUnencodedPayload(t *testing.T) {
 }
 
 // Refused since go-jose verifies ID tokens (CHANGELOG, Removed): before, an
-// unknown crit header was ignored and an unreadable JWKS key was skipped
-// unless a token selected it.
+// unknown crit header was ignored.
 
 func TestRejectsUnknownCriticalHeader(t *testing.T) {
 	idp := newAttackIdP(t)
@@ -185,23 +184,36 @@ func TestRejectsUnknownCriticalHeader(t *testing.T) {
 	wantIDTokenError(t, "crit", err)
 }
 
-func TestJWKSWithAnUnreadableKeyFails(t *testing.T) {
+func TestJWKSSkipsUnreadableKeys(t *testing.T) {
 	big := make([]byte, 513) // a 4097-bit modulus: above go-jose's 4096
 	big[0] = 1
 	for name, k := range map[string]map[string]any{
-		"unknown kty":      {"kty": "XYZ", "kid": "x"},
-		"bad RSA encoding": {"kty": "RSA", "kid": "x", "n": "!!", "e": "AQAB"},
-		"RSA over 4096":    {"kty": "RSA", "kid": "x", "n": b64url(big), "e": "AQAB"},
+		"unknown kty":      {"kty": "XYZ", "kid": "bad"},
+		"bad RSA encoding": {"kty": "RSA", "kid": "bad", "n": "!!", "e": "AQAB"},
+		"RSA over 4096":    {"kty": "RSA", "kid": "bad", "n": b64url(big), "e": "AQAB"},
+		"not an object":    {"kty": []int{1}, "kid": "bad"},
 	} {
+		// A token signed with a good key still logs in.
 		idp := newAttackIdP(t)
 		idp.ExtraJWKs = []map[string]any{k}
-		_, err := login(t, newProvider(t, idp), idp)
-		if err == nil || !strings.Contains(err.Error(), "jwks") {
-			t.Errorf("%s: %v", name, err)
+		if _, err := login(t, newProvider(t, idp), idp); err != nil {
+			t.Errorf("%s, good key: %v", name, err)
+		}
+		// A token naming the skipped key finds none: the unknown-kid path,
+		// which within the minute does not refetch.
+		idp.Header = map[string]any{"kid": "bad"}
+		p := newProvider(t, idp)
+		_, err := login(t, p, idp)
+		wantIDTokenError(t, name+", its kid", err)
+		if err != nil && !strings.Contains(err.Error(), "no key for the token's kid") {
+			t.Errorf("%s, its kid: %v", name, err)
+		}
+		if idp.JWKSCalls != 2 { // one per provider
+			t.Errorf("%s: %d jwks calls, want 2", name, idp.JWKSCalls)
 		}
 	}
-	// Keys go-jose reads but no token may use are still fine: an
-	// encryption key and a symmetric one.
+	// Keys go-jose reads but no token may use are fine too: an encryption
+	// key and a symmetric one.
 	idp := newAttackIdP(t)
 	idp.ExtraJWKs = []map[string]any{{"kty": "oct", "kid": "hmac", "k": "c2VjcmV0"}, {"kty": "RSA", "kid": "rsa-1", "use": "enc", "n": "AQAB", "e": "AQAB"}}
 	if _, err := login(t, newProvider(t, idp), idp); err != nil {

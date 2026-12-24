@@ -48,9 +48,8 @@ responses are unaffected):
 
 OIDC input that go-jose refuses and that was accepted before (Keycloak, Entra ID, Okta and Google are unaffected):
 
-- A JWKS with any key go-jose cannot read, even one no token uses: an unknown `kty`, a malformed key, an RSA key
-  over 4096 bits, or an `x5c` certificate that does not match the key. Before, such a key was skipped unless a token
-  named it; now every login fails until the provider's JWKS is fixed.
+- JWKS keys that go-jose cannot read are skipped, so an ID token signed with one is refused: an RSA key over 4096
+  bits, or one with an `x5c` certificate that does not match the key. Other keys in the set work as before.
 - ID tokens whose header has a `crit` parameter naming anything other than `b64`, or a `jwk` or `x5c` parameter that
   go-jose cannot read.
 

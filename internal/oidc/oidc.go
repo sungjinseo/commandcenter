@@ -464,8 +464,8 @@ func keyFits(pub crypto.PublicKey, alg string) bool {
 }
 
 // jwks returns the cached keys, fetched when missing or when refresh is
-// set and the last fetch is older than jwksMinFetch. go-jose reads the set,
-// and a key in it that it cannot read fails the whole set.
+// set and the last fetch is older than jwksMinFetch. go-jose reads each
+// key; one it cannot read is skipped, so a token naming it finds no key.
 func (p *Provider) jwks(ctx context.Context, refresh bool) ([]jose.JSONWebKey, error) {
 	p.mu.Lock()
 	keys, at := p.keys, p.keysAt
@@ -481,20 +481,26 @@ func (p *Provider) jwks(ctx context.Context, refresh bool) ([]jose.JSONWebKey, e
 	if err := p.getJSON(ctx, http.MethodGet, d.JWKSURI, nil, nil, &body); err != nil {
 		return nil, fmt.Errorf("jwks: %w", err)
 	}
-	var set jose.JSONWebKeySet
+	var set struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
 	if err := json.Unmarshal(body, &set); err != nil {
 		return nil, fmt.Errorf("jwks: %w", err)
 	}
 	if len(set.Keys) > maxKeys {
 		return nil, fmt.Errorf("jwks: more than %d keys", maxKeys)
 	}
-	if set.Keys == nil {
-		set.Keys = []jose.JSONWebKey{}
+	keys = []jose.JSONWebKey{}
+	for _, raw := range set.Keys {
+		var k jose.JSONWebKey
+		if k.UnmarshalJSON(raw) == nil {
+			keys = append(keys, k)
+		}
 	}
 	p.mu.Lock()
-	p.keys, p.keysAt = set.Keys, time.Now()
+	p.keys, p.keysAt = keys, time.Now()
 	p.mu.Unlock()
-	return set.Keys, nil
+	return keys, nil
 }
 
 func contains(list []string, s string) bool {
