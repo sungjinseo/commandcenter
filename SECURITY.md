@@ -68,8 +68,8 @@ General bugs without a security impact belong in the normal issue tracker.
 
 | Version | Security fixes | End of support |
 | --- | --- | --- |
-| 0.6.x | Yes, in the latest release | The day the next minor version (0.7.0) is released |
-| 0.4.x and older | No: upgrade to the latest release | Ended 2026-12-03, when 0.6.0 was released |
+| 0.7.x | Yes, in the latest release | The day the next minor version (0.8.0) is released |
+| 0.6.x and older | No: upgrade to the latest release | 0.6.x ended 2026-12-24, when 0.7.0 was released; 0.4.x and older ended earlier |
 
 0.5.0 and 0.5.1 were tagged but never published.
 

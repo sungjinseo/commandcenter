@@ -8,6 +8,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Releases carry a CycloneDX SBOM of the binaries (`commandcenter-<tag>.cdx.json`, listed in `SHA256SUMS`), and the
+  image has a cosign attestation of it (`cosign verify-attestation --type cyclonedx`).
+
 ### Changed
 
 - `config.example.yaml` now has `anonymousRead: false`; existing config files are unchanged.

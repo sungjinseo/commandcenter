@@ -192,7 +192,7 @@ docker compose up -d                   # PostgreSQL과 Command Center
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/sungjinseo/commandcenter/badge)](https://scorecard.dev/viewer/?uri=github.com/sungjinseo/commandcenter)
 
 - **아직 1.0 전입니다.** 마이너 버전에서 설정, API, 동작이 바뀔 수 있습니다. 올리기 전에 [CHANGELOG](CHANGELOG.md)를 확인하세요.
-- **관리자 한 명이 유지보수합니다.** 외부 보안 감사는 받지 않았고, 응답 시간을 보장하지 않습니다.
+- **메인테이너 한 명이 유지보수합니다.** 외부 보안 감사는 받지 않았고, 응답 시간을 보장하지 않습니다.
 - **최신 릴리스만 지원합니다.** 보안 수정도 최신 릴리스에만 나갑니다([보안 정책](SECURITY.md)).
 - **권장 용도는 시험과 내부 운영입니다.** 잃으면 안 되는 백업은 이것 하나에만 두지 말고 다른 저장소와 함께 두세요.
 - 무엇을 믿고 무엇을 막는지는 [위협 모델](docs/security/threat-model.md)에 있습니다.

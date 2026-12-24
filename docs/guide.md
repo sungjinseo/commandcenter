@@ -3304,6 +3304,7 @@ blob은 SHA-256 이름만 있고 저장소 경로를 모릅니다. 그래서 blo
     --certificate-oidc-issuer https://token.actions.githubusercontent.com
   ```
 
+- **바이너리의 SBOM**: GitHub Release의 `commandcenter-v1.2.3.cdx.json`(CycloneDX, amd64 빌드 기준)은 `SHA256SUMS`에 들어 있고, 이미지에는 같은 파일의 cosign 증명이 붙습니다. 위 `cosign verify`를 `cosign verify-attestation --type cyclonedx`로 바꿔(나머지 옵션은 같게) 확인합니다.
 - **바이너리**: GitHub Release에 `commandcenter-v1.2.3-linux-amd64.tar.gz`, `commandcenter-v1.2.3-linux-arm64.tar.gz`(이미지 안의 바이너리와 같은 파일, 라이선스·고지 파일 포함)와 `SHA256SUMS`가 올라갑니다. 받은 뒤 `sha256sum -c --ignore-missing SHA256SUMS`로 확인하세요.
 
 ### 업그레이드
