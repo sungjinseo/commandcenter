@@ -15,6 +15,7 @@ targets=(
   internal/cluster:FuzzClusterVerify
   internal/xz:FuzzReader
   internal/zstd:FuzzReader
+  internal/saml:FuzzParseResponse
 )
 
 secs="${1:-20}"
@@ -33,6 +34,12 @@ failed=()
 for t in "${targets[@]}"; do
   pkg="${t%:*}" name="${t#*:}"
   echo "=== $pkg $name (${secs}s)"
+  # "go test -fuzz" with no matching target passes silently: a renamed one must fail.
+  if ! "${go[@]}" test -list="^${name}\$" "./${pkg}" | tr -d '\r' | grep -qx "$name"; then
+    echo "no fuzz target $name in $pkg" >&2
+    failed+=("$t")
+    continue
+  fi
   "${go[@]}" test -run='^$' -fuzz="^${name}\$" -fuzztime="${secs}s" "./${pkg}" || failed+=("$t")
 done
 

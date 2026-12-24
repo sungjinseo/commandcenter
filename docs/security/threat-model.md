@@ -62,7 +62,7 @@ proxy 저장소의 원격 주소는 관리자가 정합니다. 그 원격이 주
 
 - **압축:** zstd 해제는 klauspost/compress를 씁니다. xz·LZMA 해제는 자체 코드를 유지합니다. 라이브러리 후보였던 ulikunitz/xz는 조작한 스트림에서 오류 없이 틀린 결과를 냈습니다.
 - **apt 메타데이터 서명:** ProtonMail/go-crypto로 서명만 합니다. 서버가 이 서명을 검증하는 곳은 없으며, 검증은 apt 클라이언트가 합니다.
-- **퍼징:** `scripts/fuzz.sh`의 대상(SigV4 해석, aws-chunked 해독, 노드 간 HMAC, xz, zstd)을 CI가 push(main)와 PR마다 짧게 돌리고, [주간 workflow](../../.github/workflows/fuzz.yml)가 대상마다 600초씩 돌립니다.
+- **퍼징:** `scripts/fuzz.sh`의 대상(SigV4 해석, aws-chunked 해독, 노드 간 HMAC, xz, zstd, SAML 응답 해석)을 CI가 push(main)와 PR마다 짧게 돌리고, [주간 workflow](../../.github/workflows/fuzz.yml)가 대상마다 600초씩 돌립니다.
 
 ## 가정
 
@@ -79,7 +79,7 @@ proxy 저장소의 원격 주소는 관리자가 정합니다. 그 원격이 주
 | #8 ~ #14 | 경로 식에 통제되지 않은 데이터 사용 | code scanning 탭 참고 | 관리자가 정한 경로 |
 | PR #28의 경로 경고 | 경로 식에 통제되지 않은 데이터 사용 | `internal/ui/blobstores.go`(blob store 만들기) | 관리자 전용 API입니다. 별도로 마운트한 볼륨을 쓰도록 `dataDir` 밖의 절대 경로를 허용합니다 |
 
-#6, #17, #18, #21, #25 ~ #27, #30, #34의 근거도 같습니다(관리자가 정한 경로·URL이며, 관리자는 신뢰합니다). 경고별 상세는 저장소의 code scanning 탭에 있습니다.
+#6, #17, #18, #21, #25 ~ #27, #30, #34도 같은 근거로 닫았습니다(계획 기준이며, 경고별 확인은 code scanning 탭에서 해야 합니다).
 
 ## 범위 밖
 
