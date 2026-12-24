@@ -4,6 +4,9 @@ Command Center stores and serves software packages for other machines to install
 uploaded file, package name, version string, archive, metadata document, proxied response and
 LDAP or SMTP reply as potentially malicious.
 
+The [threat model](docs/security/threat-model.md) (Korean) describes the trust boundaries, what
+defends each of them, and what is out of scope.
+
 ## Reporting a vulnerability
 
 Please give the maintainers a reasonable chance to investigate and ship a fix before you publish

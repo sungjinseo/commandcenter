@@ -17,11 +17,11 @@ jobs:
     permissions:
       contents: write # the GitHub Release
       packages: write # the image on ghcr.io
-      id-token: write # the OIDC token cosign signs the image with
+      id-token: write # the OIDC token cosign signs the image and its SBOM attestation with
     env:
       VERSION: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # every tag, for the floating step
           persist-credentials: false
@@ -39,10 +39,17 @@ jobs:
             echo "major=$(highest "$major.")"
             echo "minor=$(highest "$major.$minor.")"
           } >>"$GITHUB_OUTPUT"
-      # No v4 major tag exists (v3 stopped at v3.9.1), so the release is pinned;
-      # Dependabot moves it. Installed before the push: a failed install stops
-      # the release before anything is published.
-      - uses: sigstore/cosign-installer@v4.1.4
+      # Installed before the push: a failed install stops the release before
+      # anything is published.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Go version of the Dockerfile
+        id: go
+        run: echo "version=$(sed -n 's/^FROM .*golang:\([0-9.]*\).*/\1/p' Dockerfile)" >>"$GITHUB_OUTPUT"
+      # For the SBOM below: the Go of the image's binaries.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false # a release takes nothing from the Actions cache
       - name: Install helm
         # Before the push as well. The same pinned helm as in ci.yml: bump both together.
         env:
@@ -59,14 +66,14 @@ jobs:
         # Also before the push: a chart that does not package stops the release. version and
         # appVersion are the tag without the "v", and appVersion is the image tag the chart runs.
         run: helm package deploy/helm/commandcenter --version "${VERSION#v}" --app-version "${VERSION#v}" --destination "$RUNNER_TEMP"
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository_owner }}/commandcenter
           # v1.2.3 -> 1.2.3, plus 1.2, 1 and latest where the floating step allows.
@@ -79,7 +86,7 @@ jobs:
           # GitHub detects only the Apache license file.
           labels: org.opencontainers.image.licenses=MIT OR Apache-2.0
       - id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -124,7 +131,17 @@ jobs:
           sed "s#ghcr.io/sungjinseo/commandcenter:VERSION#ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/commandcenter:${VERSION#v}#" \
             deploy/kubernetes/commandcenter.yaml > "dist/commandcenter-$VERSION.yaml"
           cp "$RUNNER_TEMP/commandcenter-${VERSION#v}.tgz" "dist/commandcenter-helm-chart-${VERSION#v}.tgz"
-          cd dist && sha256sum -- *.tar.gz *.tgz *.yaml > SHA256SUMS
+          # CycloneDX SBOM of the binaries: the modules linked into cmd/commandcenter,
+          # the package the Dockerfile builds. Dependabot does not see this version.
+          CGO_ENABLED=0 go run github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0 \
+            app -json -output "dist/commandcenter-$VERSION.cdx.json" -main ./cmd/commandcenter
+          cd dist && sha256sum -- *.tar.gz *.tgz *.yaml *.cdx.json > SHA256SUMS
+      - name: Attest the SBOM
+        # The same keyless signature as above, on the image's index digest:
+        # cosign verify-attestation --type cyclonedx checks it.
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign attest --yes --type cyclonedx --predicate "dist/commandcenter-$VERSION.cdx.json" "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/commandcenter@$DIGEST"
       - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}

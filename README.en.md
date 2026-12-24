@@ -187,6 +187,16 @@ The full list is under [프로덕션 배포](docs/guide.md#프로덕션-배포).
 
 The default container limit is 128 MiB (`GOMEMLIMIT=80MiB`).
 
+## Project status
+
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/sungjinseo/commandcenter/badge)](https://scorecard.dev/viewer/?uri=github.com/sungjinseo/commandcenter)
+
+- **Not yet 1.0.** Configuration, APIs and behaviour can change in a minor release; read the [CHANGELOG](CHANGELOG.md) before upgrading.
+- **Maintained by one person.** It has had no external security audit and there is no guaranteed response time.
+- **Only the latest release is supported**, security fixes included ([security policy](SECURITY.md)).
+- **Recommended for evaluation and internal use.** Do not keep backups you cannot lose only here: keep them in another store as well.
+- What is trusted and what is defended is in the [threat model](docs/security/threat-model.md) (Korean).
+
 ## Status and limits
 
 - Active-active: several nodes share the same PostgreSQL database and shared storage (ReadWriteMany). More nodes add availability and read capacity, not write throughput (writes are serialized in the database).

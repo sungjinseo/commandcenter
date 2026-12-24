@@ -29,8 +29,8 @@ jobs:
       CGO_ENABLED: "0" # as the shipped binary is built
       COMMANDCENTER_TEST_POSTGRES_URL: postgres://postgres:ci@localhost:5432/postgres?sslmode=disable
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.5" # the golang tag in the Dockerfile, checked by the next step
       - name: Go version matches the Dockerfile
@@ -59,13 +59,13 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: THIRD_PARTY_LICENSES.txt is current
         # The image and the release tarballs ship it, and Dependabot's Go module and
         # golang image updates change what it must say.
         run: bash scripts/third-party-licenses.sh --check
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -84,7 +84,7 @@ jobs:
       # An older and the newest Kubernetes release: every field the chart writes must exist in both.
       KUBERNETES_VERSIONS: 1.30.0 1.37.0
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install helm and kubeconform
         run: |
           cd "$RUNNER_TEMP"
