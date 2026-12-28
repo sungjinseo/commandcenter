@@ -263,12 +263,16 @@ type env struct {
 	now   time.Time
 	hits  atomic.Int32 // upstream requests
 	up    *httptest.Server
-	files sync.Map // more of the upstream's files, by URL path
+	files sync.Map          // more of the upstream's files, by URL path
+	onHit func(path string) // sees each upstream request; set before the first one
 }
 
 // upstream is a mirror: el9/repodata/repomd.xml and one package, and files.
 func (e *env) upstream(w http.ResponseWriter, r *http.Request) {
 	e.hits.Add(1)
+	if e.onHit != nil {
+		e.onHit(r.URL.Path)
+	}
 	if b, ok := e.files.Load(r.URL.Path); ok {
 		w.Write(b.([]byte))
 		return

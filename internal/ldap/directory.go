@@ -179,7 +179,7 @@ func readGroups(ctx context.Context, c *Conn, cfg meta.LDAP, u *User, userBound 
 	if userBound && cfg.BindDN != "" {
 		err = c.Bind(cfg.BindDN, cfg.BindPassword)
 	} else if userBound {
-		err = c.bind("", "") // an anonymous bind (RFC 4513 5.1.1), which Bind refuses for a mistake
+		err = c.anonymous()
 	}
 	var entries []Entry
 	if err == nil {
@@ -272,12 +272,14 @@ func (cl *Client) Diagnose(ctx context.Context, cfg meta.LDAP, name, password st
 		var c *Conn
 		c, err = cl.open(ctx, cfg, tr)
 		if err == nil {
+			// Deferred: a panic in find or readGroups must still free the
+			// connection's slot (conn.go).
+			defer c.Close()
 			if name != "" {
 				if u, err = find(c, cfg, name, tr); err == nil {
 					err = readGroups(ctx, c, cfg, &u, false)
 				}
 			}
-			c.Close()
 		}
 	}
 	if err == nil && name != "" {

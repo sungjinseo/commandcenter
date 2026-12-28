@@ -251,14 +251,14 @@ func (b ldapRequest) groupSettings(next *meta.LDAP) {
 	next.GroupType = orDefault(next.GroupType, meta.LDAPGroupsDynamic)
 }
 
-// ldapFilterProblems compiles the filters next searches with, which ValidateLDAP cannot.
+// ldapFilterProblems checks the filters next searches with, which ValidateLDAP cannot.
 func ldapFilterProblems(next meta.LDAP) []string {
 	var out []string
-	if _, err := ldap.CompileFilter(ldap.UserFilter(next.UserFilter, "x")); err != nil {
+	if err := ldap.CheckFilter(ldap.UserFilter(next.UserFilter, "x")); err != nil {
 		out = append(out, "ldap userFilter: "+strings.TrimPrefix(err.Error(), "ldap filter: "))
 	}
 	if next.URL != "" && next.StaticGroups() {
-		if _, err := ldap.CompileFilter(ldap.GroupFilter(next, "x", "x")); err != nil {
+		if err := ldap.CheckFilter(ldap.GroupFilter(next, "x", "x")); err != nil {
 			out = append(out, "ldap group settings: "+strings.TrimPrefix(err.Error(), "ldap filter: "))
 		}
 	}

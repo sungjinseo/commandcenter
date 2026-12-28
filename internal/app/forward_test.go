@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -245,6 +246,70 @@ func TestForwardOwnerGone(t *testing.T) {
 	}
 	if st, body, _ := b.s3do(t, "PUT", "/raw-hosted/lost.bin?partNumber=1&uploadId="+id, []byte("x"), ""); st != 404 || !strings.Contains(body, "NoSuchUpload") {
 		t.Errorf("UploadPart of a decommissioned replica's upload: %d %s", st, body)
+	}
+}
+
+// lapseHeartbeat ages n's node row past meta.NodeTTL, as a node cut off the
+// database for longer finds it once it is back: the other nodes see it as
+// gone until it renews the row.
+func lapseHeartbeat(t *testing.T, n *replicaNode) {
+	t.Helper()
+	db, err := sql.Open("pgx", n.cfg.Database.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE nodes SET heartbeat_at = heartbeat_at - $1 WHERE id = $2`,
+		(2 * meta.NodeTTL).Milliseconds(), n.app.repl.node); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// replicaAlive is whether n's replica is alive by a list read now.
+func replicaAlive(t *testing.T, n *replicaNode) bool {
+	t.Helper()
+	list, err := n.app.DB.ListReplicas(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, live, _ := ownerIn(list, n.app.repl.self)
+	return live
+}
+
+// A node back from losing the database for longer than meta.NodeTTL (cut
+// off the network) is gone for the other nodes until its heartbeat renews
+// its row. Neither a session it starts then, nor one it starts once it
+// reports ready, may look like a gone replica's to the other nodes: they
+// forward its requests instead of answering NoSuchUpload or
+// BLOB_UPLOAD_UNKNOWN.
+func TestForwardOwnerBackFromLapse(t *testing.T) {
+	nodes := forwardReplicas(t)
+	a, b := nodes[0], nodes[1]
+
+	// Started at once, before any readiness check: the start renews the row.
+	lapseHeartbeat(t, a)
+	refreshReplicas(t, b)
+	if replicaAlive(t, a) {
+		t.Fatal("A alive after its heartbeat lapsed")
+	}
+	id := a.s3Create(t, "back.bin")
+	if st, body, _ := b.s3do(t, "PUT", "/raw-hosted/back.bin?partNumber=1&uploadId="+id, []byte("x"), ""); st != 200 {
+		t.Errorf("UploadPart on B of an upload A started after its heartbeat lapsed: %d %s", st, body)
+	}
+	lapseHeartbeat(t, a)
+	refreshReplicas(t, b)
+	_, _, h := a.node().do(t, "root", "POST", "/v2/docker-h/img/blobs/uploads/", nil)
+	if st, body, _ := b.node().do(t, "root", "PATCH", h.Get("Location"), []byte("x"), "Content-Range", "0-0"); st != 202 {
+		t.Errorf("PATCH on B of a session A started after its heartbeat lapsed: %d %s", st, body)
+	}
+
+	// Ready means alive for the other nodes.
+	lapseHeartbeat(t, a)
+	for _, p := range []string{"/-/api/status/ready", "/service/rest/v1/status/writable"} {
+		if st := getStatus(t, a.url+p); st != http.StatusOK || !replicaAlive(t, a) {
+			t.Errorf("%s after A's heartbeat lapsed: %d, A alive for the others %v; want 200, renewed at once", p, st, replicaAlive(t, a))
+		}
+		lapseHeartbeat(t, a)
 	}
 }
 

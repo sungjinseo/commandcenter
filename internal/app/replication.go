@@ -31,7 +31,7 @@ import (
 // write to (blob.Peers) and the quorum the readiness checks.
 
 // forcedRefreshEvery bounds how often freshList re-reads the replica list
-// before its time: requests for the sessions of a gone replica, however
+// before its time: listings of the sessions of a gone replica, however
 // many, cost the database one read a second at most.
 var forcedRefreshEvery = time.Second
 
@@ -364,27 +364,22 @@ func (r *replication) forwarder(api string, sessionOf func(*http.Request) (strin
 
 // sessionOwner is the replica that holds a session, when it is another
 // one that is alive: a decommissioned replica, or one whose node is gone,
-// took the session with it, and this node answers that it is unknown. A
-// replica the cached list has gone or not at all is looked up again in a
-// fresh list first: its node may have started since the last refresh.
+// took the session with it, and this node answers that it is unknown. The
+// owner and whether it is alive come from the database in the read that
+// finds the session, not from the cached list: a node back from losing the
+// database starts sessions as soon as it renewed its row
+// (meta.DB.EnsureLive), sooner than any cache here would show it alive.
 func (r *replication) sessionOwner(ctx context.Context, kind, id string) (cluster.Peer, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	owner, err := r.db.UploadSessionOwner(ctx, kind, id)
-	if errors.Is(err, meta.ErrNotFound) || err == nil && owner == r.self {
-		return cluster.Peer{}, false, nil
+	p, err := r.db.UploadSessionReplica(ctx, kind, id)
+	if errors.Is(err, meta.ErrNotFound) || err == nil && p.ID == r.self {
+		return cluster.Peer{}, false, nil // no session, its replica removed, or this one's
 	}
 	if err != nil {
 		return cluster.Peer{}, false, err
 	}
-	p, live, known := ownerIn(r.list(), owner)
-	if !live && !(known && p.State == meta.ReplicaDecommissioned) {
-		p, live, _ = ownerIn(r.freshList(ctx), owner)
-	}
-	if p.ID == "" {
-		return cluster.Peer{}, false, nil // removed
-	}
-	return cluster.Peer{ID: p.ID, URL: p.AdvertiseURL}, live, nil
+	return cluster.Peer{ID: p.ID, URL: p.AdvertiseURL}, p.State != meta.ReplicaDecommissioned && p.Alive, nil
 }
 
 // ownerIn finds replica id in list: live when it is not decommissioned and
@@ -402,7 +397,12 @@ func ownerIn(list []meta.Replica, id string) (x meta.Replica, live, found bool) 
 // (repo.SessionRegistry).
 type sessionRegistry struct{ r *replication }
 
+// Start records the session once the other nodes see this node alive
+// (meta.DB.EnsureLive): they forward its requests here only then.
 func (s sessionRegistry) Start(ctx context.Context, kind, id, repo, info string) error {
+	if err := s.r.db.EnsureLive(ctx); err != nil {
+		return err
+	}
 	return s.r.db.StartUploadSession(ctx, meta.UploadSession{Kind: kind, ID: id, Repo: repo, Replica: s.r.self, Info: info})
 }
 

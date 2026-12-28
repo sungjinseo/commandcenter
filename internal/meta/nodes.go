@@ -70,7 +70,9 @@ type Member struct {
 
 	draining     atomic.Bool
 	leader       atomic.Bool
-	authPruned   time.Time              // the last pruneAuthState; beat runs on one goroutine at a time
+	beatSem      chan struct{}          // one beat at a time (the loop's, EnsureLive's): a semaphore a waiter can give up with its context
+	left         atomic.Bool            // Leave ran: no beat registers the node again
+	authPruned   time.Time              // the last pruneAuthState; under beatSem
 	incompatible atomic.Pointer[string] // why the database schema is not this build's, or nil
 
 	stop  context.CancelFunc
@@ -83,7 +85,7 @@ type Member struct {
 // opens the lock connection and the listener. A server
 // stopped while it starts still registers, then leaves.
 func (d *DB) Join(ctx context.Context, id, hostname, version string, log *slog.Logger) (*Member, error) {
-	m := &Member{d: d, id: id, hostname: hostname, version: version, log: log}
+	m := &Member{d: d, id: id, hostname: hostname, version: version, log: log, beatSem: make(chan struct{}, 1)}
 	dbctx, now := context.WithoutCancel(ctx), dbNow
 	if _, err := d.sql.execFree(dbctx, `INSERT INTO nodes(id, hostname, version, schema, started_at, heartbeat_at, draining)
 VALUES(?, ?, ?, ?, `+now+`, `+now+`, 0)`, id, hostname, version, schemaVersion); err != nil {
@@ -94,7 +96,7 @@ VALUES(?, ?, ?, ?, `+now+`, `+now+`, 0)`, id, hostname, version, schemaVersion);
 		return nil, fmt.Errorf("open the lock connection: %w", err)
 	}
 	d.cl.listen()
-	if err := m.beat(dbctx); err != nil { // the lease and the schema check, at once
+	if err := m.renew(dbctx); err != nil { // the lease and the schema check, at once
 		log.Warn("could not renew this node's registration", "err", logsafe.Err(err))
 	}
 	hctx, stop := context.WithCancel(context.Background())
@@ -117,7 +119,9 @@ func (m *Member) run(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		err := m.beat(ctx)
+		bctx, cancel := context.WithTimeout(ctx, HeartbeatEvery) // never holds beatSem past one period
+		err := m.renew(bctx)
+		cancel()
 		if err != nil && !failing && ctx.Err() == nil {
 			m.log.Warn("could not renew this node's registration; other nodes see it as gone after "+NodeTTL.String(), "err", logsafe.Err(err))
 		}
@@ -125,10 +129,91 @@ func (m *Member) run(ctx context.Context) {
 	}
 }
 
+// renew is beat, one at a time, and none once Leave ran. A caller waiting
+// for another's beat gives up with ctx.
+func (m *Member) renew(ctx context.Context) error {
+	release, err := m.acquireBeat(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if m.left.Load() {
+		return nil
+	}
+	return m.beat(ctx)
+}
+
+// acquireBeat takes beatSem, or fails with ctx.
+func (m *Member) acquireBeat(ctx context.Context) (release func(), err error) {
+	select {
+	case m.beatSem <- struct{}{}:
+		return func() { <-m.beatSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// liveMargin is how old this node's own heartbeat may get before EnsureLive
+// renews it: HeartbeatEvery short of NodeTTL, the age at which the other
+// nodes see it as gone.
+func liveMargin() time.Duration {
+	if HeartbeatEvery < NodeTTL {
+		return NodeTTL - HeartbeatEvery
+	}
+	return NodeTTL
+}
+
+// EnsureLive makes sure the other nodes see this node as alive: once it
+// joined, if its row's heartbeat (by the database clock) is older than
+// liveMargin, as it is after the node lost the database for longer than
+// NodeTTL, it renews the row now rather than at the next heartbeat. Ready
+// checks it, and so does the start of an upload session, whose requests
+// the other nodes forward to its node only while that node is alive. It
+// does nothing before Join and after Leave. Callers that find the row
+// lapsed at once renew it once; one waiting for another's renewal, or for
+// the loop's beat, gives up with ctx, and a renewal takes HeartbeatEvery at
+// most.
+func (d *DB) EnsureLive(ctx context.Context) error {
+	m := d.self.Load()
+	if m == nil {
+		return nil
+	}
+	if live, err := m.live(ctx); err != nil || live {
+		return err
+	}
+	release, err := m.acquireBeat(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if m.left.Load() {
+		return nil
+	}
+	if live, err := m.live(ctx); err != nil || live { // another caller renewed it meanwhile
+		return err
+	}
+	bctx, cancel := context.WithTimeout(ctx, HeartbeatEvery)
+	defer cancel()
+	if err := m.beat(bctx); err != nil {
+		return fmt.Errorf("this node's registration lapsed (the other nodes see it as gone) and could not be renewed: %w", err)
+	}
+	m.log.Info("renewed this node's lapsed registration: it could not reach the database for a while")
+	return nil
+}
+
+// live reports whether the node's row has a heartbeat newer than
+// liveMargin, by the database clock.
+func (m *Member) live(ctx context.Context) (bool, error) {
+	var live bool
+	err := m.d.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nodes WHERE id = ? AND heartbeat_at > `+dbNow+` - ?)`,
+		m.id, liveMargin().Milliseconds()).Scan(&live)
+	return live, err
+}
+
 // beat renews the row (recreating it if it went), renews or takes the
-// scheduler lease, prunes old rows as leader and re-reads the schema
-// version and compat, turning the node unready when compat rose above this
-// build's schemaVersion.
+// scheduler lease, re-reads the schema version and compat, turning the node
+// unready when compat rose above this build's schemaVersion, and prunes old
+// rows as leader.
 func (m *Member) beat(ctx context.Context) error {
 	d := m.d
 	now := dbNow
@@ -147,17 +232,8 @@ ON CONFLICT(id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at, draining = e
 		return err
 	}
 	m.leader.Store(leader)
-	if leader {
-		if _, err := d.sql.execFree(ctx, `DELETE FROM nodes WHERE heartbeat_at < `+now+` - ?`, nodePrune.Milliseconds()); err != nil {
-			return err
-		}
-		if t := time.Now(); t.Sub(m.authPruned) >= authPruneEvery {
-			if err := d.pruneAuthState(ctx, t); err != nil {
-				return err
-			}
-			m.authPruned = t
-		}
-	}
+	// The schema check before the prunes: a slow prune that fails the beat
+	// must not skip it.
 	version, compat, err := readSchema(ctx, d.sql)
 	if err != nil {
 		return err
@@ -169,6 +245,17 @@ ON CONFLICT(id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at, draining = e
 		}
 	} else {
 		m.incompatible.Store(nil)
+	}
+	if leader {
+		if _, err := d.sql.execFree(ctx, `DELETE FROM nodes WHERE heartbeat_at < `+now+` - ?`, nodePrune.Milliseconds()); err != nil {
+			return err
+		}
+		if t := time.Now(); t.Sub(m.authPruned) >= authPruneEvery {
+			if err := d.pruneAuthState(ctx, t); err != nil {
+				return err
+			}
+			m.authPruned = t
+		}
 	}
 	return nil
 }
@@ -217,12 +304,25 @@ func (m *Member) Drain(ctx context.Context) {
 	}
 }
 
+// leaveWait bounds how long Leave waits for an EnsureLive renewal in
+// progress before it deletes the row. A var for tests.
+var leaveWait = 5 * time.Second
+
 // Leave stops the heartbeat, deletes the node's row and gives up its
-// leases. The node stays draining. Calling it again does nothing.
+// leases. The node stays draining. Calling it again does nothing. It
+// cancels the loop's beat first; then, once no beat starts any more (left),
+// it waits for an EnsureLive renewal in progress (ctx and leaveWait bound
+// the wait) so that none writes the row back after it is deleted.
 func (m *Member) Leave(ctx context.Context) {
 	m.leave.Do(func() {
 		m.draining.Store(true)
 		m.stopHeartbeat()
+		m.left.Store(true)
+		wctx, cancel := context.WithTimeout(ctx, leaveWait)
+		if release, err := m.acquireBeat(wctx); err == nil {
+			release()
+		}
+		cancel()
 		m.unregister()
 	})
 }
@@ -249,7 +349,8 @@ func (m *Member) unregister() {
 // Ready reports whether this process should take requests (the readiness
 // of GET /service/rest/v1/status/writable): the database answers and, once
 // Join ran, the node is not draining, the schema is one this build runs
-// on, and the lock connection and the listener are up.
+// on, the lock connection and the listener are up, and the other nodes see
+// it as alive (EnsureLive).
 func (d *DB) Ready(ctx context.Context) error {
 	if err := d.Ping(ctx); err != nil {
 		return err
@@ -270,7 +371,7 @@ func (d *DB) Ready(ctx context.Context) error {
 	if !d.cl.up.Load() {
 		return errors.New("the change listener (LISTEN " + notifyChannel + ") is not connected")
 	}
-	return nil
+	return d.EnsureLive(ctx)
 }
 
 // Nodes returns the registered nodes, oldest first.

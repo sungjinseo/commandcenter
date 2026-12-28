@@ -859,11 +859,25 @@ type namedDuration struct {
 // created or updated (API/UI, or the one-time import of the config file): no
 // negative duration other than "-1" (never), no group member listed twice,
 // no remote (or remoteAuth) except on a proxy and no versionPolicy on a
-// group (QA L-9), and no remote host that is not ASCII, which remote fetches
-// refuse. Rows that older builds stored are not held to them; the app loads
-// those through NormalizeStored instead (final review C1).
+// group (QA L-9), no remote host that is not ASCII, which remote fetches
+// refuse, and signing and GPG keys that pgp reads. Rows that older builds
+// stored are not held to them; the app loads those through NormalizeStored
+// instead (final review C1).
 func ValidateDefinition(r Repository) error {
 	var errs []error
+	// Keys are checked here and not in ValidateRepositories: a stored key
+	// that expired since, or that this version no longer accepts, must not
+	// stop the start (the app warns and publishing fails).
+	if r.SigningKey != "" {
+		if _, err := pgp.ParsePrivateKey(r.SigningKey); err != nil {
+			errs = append(errs, fmt.Errorf("repository %q: signingKey: %w", r.Name, err))
+		}
+	}
+	if r.GPGPublicKey != "" {
+		if _, err := pgp.PublicKeyID(r.GPGPublicKey); err != nil {
+			errs = append(errs, fmt.Errorf("repository %q: gpgPublicKey: %w", r.Name, err))
+		}
+	}
 	if r.Type != "proxy" && (r.Remote != "" || r.RemoteAuth != nil) {
 		errs = append(errs, fmt.Errorf("repository %q: remote and remoteAuth are only valid for proxy repositories", r.Name))
 	}
@@ -932,11 +946,6 @@ func ValidateDefinition(r Repository) error {
 	if r.Type != "proxy" && (r.Blocked || (r.AutoBlock != nil && !*r.AutoBlock)) {
 		errs = append(errs, fmt.Errorf("repository %q: blocked and autoBlock are only valid for proxy repositories", r.Name))
 	}
-	if r.SigningKey != "" {
-		if _, err := pgp.ParsePrivateKey(r.SigningKey); err != nil {
-			errs = append(errs, fmt.Errorf("repository %q: signingKey: %w", r.Name, err))
-		}
-	}
 	for _, f := range durationFields(&r) {
 		if *f.d < 0 && *f.d != Never && *f.d != Zero {
 			errs = append(errs, fmt.Errorf("repository %q: %s %q must not be negative (use \"-1\" for never)", r.Name, f.name, f.d.Text()))
@@ -944,11 +953,6 @@ func ValidateDefinition(r Repository) error {
 	}
 	if r.GPGPublicKey != "" && (r.Format != "terraform" || r.Type != "hosted") {
 		errs = append(errs, fmt.Errorf("repository %q: gpgPublicKey is only valid for terraform hosted repositories", r.Name))
-	}
-	if r.GPGPublicKey != "" {
-		if _, err := pgp.PublicKeyID(r.GPGPublicKey); err != nil {
-			errs = append(errs, fmt.Errorf("repository %q: gpgPublicKey: %w", r.Name, err))
-		}
 	}
 	seen := map[string]bool{}
 	for _, m := range r.Members {

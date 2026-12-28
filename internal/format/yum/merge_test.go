@@ -654,10 +654,37 @@ func TestMergeDoesNotHoldRequests(t *testing.T) {
 	}
 	// the first request waits with nothing to give; it goes away, the merge does not
 	busy()
-	ctx, cancel := context.WithTimeout(auth.WithPrincipal(context.Background(), auth.Principal{}), 50*time.Millisecond)
+	// Only the merge asks the upstream for primary, so that says it has started:
+	// a request that gave up after a fixed time could, on a loaded machine, go
+	// before there was any merge to leave behind.
+	merging := make(chan struct{})
+	var once sync.Once
+	e.onHit = func(p string) {
+		if strings.HasSuffix(p, "-primary.xml.gz") {
+			once.Do(func() { close(merging) })
+		}
+	}
+	ctx, cancel := context.WithCancel(auth.WithPrincipal(context.Background(), auth.Principal{}))
 	defer cancel()
 	r := httptest.NewRequest("GET", "/repository/yum-merged/"+repomdFile, nil).WithContext(ctx)
-	e.h.Serve(httptest.NewRecorder(), r, e.repos["yum-merged"], repomdFile)
+	gone := httptest.NewRecorder()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		e.h.Serve(gone, r, e.repos["yum-merged"], repomdFile)
+	}()
+	select {
+	case <-merging:
+	case <-served:
+		t.Fatalf("answered without a merge: %d %s", gone.Code, gone.Body)
+	case <-time.After(30 * time.Second):
+		t.Fatal("no merge started")
+	}
+	cancel()
+	<-served // the merge cannot finish yet: its slots are taken
+	if gone.Code == 200 {
+		t.Fatalf("the request that went away: %d %s", gone.Code, gone.Body)
+	}
 	free()
 	deadline := time.Now().Add(30 * time.Second)
 	for {

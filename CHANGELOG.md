@@ -8,6 +8,120 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Releases carry a CycloneDX SBOM of the binaries (`commandcenter-<tag>.cdx.json`, listed in `SHA256SUMS`), and the
+  image has a cosign attestation of it (`cosign verify-attestation --type cyclonedx`).
+
+### Changed
+
+- `config.example.yaml` now has `anonymousRead: false`; existing config files are unchanged.
+- SAML responses are read with etree, their XML Signatures verified by goxmldsig and encrypted assertions decrypted
+  by gosaml2, instead of our own XML parser, canonicalization and decryption. The checks around them (one assertion,
+  where signatures may be, exclusive canonicalization, RSA-SHA256/ECDSA-SHA256 and SHA-1 only with
+  `allowSHA1Signatures`, RSA-OAEP key transport only, one decryption error) are as before.
+  ECDSA signatures in ASN.1 DER form, which goxmldsig reads, are now accepted.
+- When the SAML realm is loaded, a warning is logged for each certificate that makes logins fail or may make them
+  fail: an SP certificate (`spCertificate`) or IdP signing certificate outside its validity period, and an ECDSA IdP
+  signing certificate, whose signatures are accepted in ASN.1 DER form only (see below). The login error names the
+  expired certificate too.
+- OIDC ID tokens are parsed and verified with go-jose instead of our own JWS code, and the provider's JWKS is read
+  by go-jose. The checks are as before: RS256 and ES256 (P-256) only, RSA keys of at least 2048 bits, the compact
+  serialization only, the key chosen by kid (an unknown kid refetches the JWKS at most once a minute), and issuer,
+  audience, azp, expiry, issued-at and nonce with one minute of clock skew.
+- LDAP directories are reached with go-ldap instead of our own BER code. The bounds are as before: a message over
+  1 MiB is refused (before it is read, or once 1 MiB of it is read when its length is indefinite), an entry with
+  more than 64 attributes or 1024 values of one attribute is refused, a search stops past its size limit (2 users, 1024 static groups) also when the server ignores it and
+  past 64 references, every operation has the timeout, and a caller that leaves stops it. The filters sent are
+  checked as before: and, or, not, equality and presence only. What differs:
+  - A search stops at 4 MiB read from the connection, TLS records included (about 0.2% more than the messages),
+    instead of 4 MiB of messages; any other operation at 2 MiB.
+  - A reply for another message id (also a notice of disconnection) or one that is not an LDAP message is skipped:
+    the operation fails at its timeout, or when the server closes the connection, instead of at once.
+  - go-ldap reads a whole message before the bounds of an entry apply, and takes more memory for it: about 13 times
+    a large value and some 170 bytes a small one, and it reads several messages ahead. A hostile directory (or
+    someone between it and plain `ldap://`) can make one connection allocate some 160 MB per message and up to
+    about 650 MB (400 MB held at once) within the 4 MiB a search may read; before, about 15 MB. At most 4 LDAP
+    connections are open at once (logins, re-checks and the LDAP test together), so all of them hold at most about
+    1.6 GB; a fifth waits for one to close, or until its request ends.
+  - Filter values escape every byte over 0x7f as well (`\c3\bc` for `ü`); the directory matches the same entries.
+- When the LDAP configuration is loaded or changes, a warning is logged if its `userFilter` or static group settings
+  make a filter the client refuses (see below).
+- apt metadata is signed with ProtonMail/go-crypto instead of our own OpenPGP code. Keys and signatures are as
+  before (v4, RSA of at least 2048 bits, ECDSA P-256/P-384/P-521 or Ed25519, SHA-256), except:
+  - ECDSA P-384 keys sign with SHA-384 and P-521 keys with SHA-512 (apt and dnf accept both).
+  - Of several signing subkeys, the one whose binding signature is newest signs, not the one created last.
+  - `InRelease` no longer keeps spaces and tabs at line ends (they were never signed; our `Release` has none).
+- A stored apt `signingKey` or Terraform `gpgPublicKey` that is no longer accepted (see below), or has expired, no
+  longer stops the server: it starts and logs a warning naming the repository. Until a new key is saved, uploads and
+  deletes in that apt repository fail and its public key is not served; Terraform downloads list no signing key.
+  Saving any change to the repository asks for a new key.
+- Zstandard data (`.deb` control archives, conda packages, yum member metadata) is decompressed with
+  klauspost/compress instead of our own decoder. The limits are as before: a window above 8 MiB is refused, so are
+  dictionaries, content sizes and checksums are verified, and cut input is an error. A reader takes memory for the
+  whole declared window (at most the limit) at its first block, not as the output grows. A frame after the first
+  that declares a content size of 2^64-1 is now read as one that declares none.
+
+### Removed
+
+SAML responses that the libraries refuse and that were accepted before (standard-conforming Keycloak and Entra ID
+responses are unaffected):
+
+- Signatures made with an identity provider certificate outside its validity period: renew the certificate in the
+  IdP metadata before it expires.
+- ECDSA signatures in the XML Signature form (r and s side by side): goxmldsig reads ASN.1 DER only. RSA signatures
+  are unaffected.
+- A signature without KeyInfo when the IdP metadata has more than one signing certificate, and a KeyInfo without an
+  X509Certificate or whose first certificate is not in the metadata.
+- A signature in a position the realm does not require (`validateResponseSignature` or `validateAssertionSignature`
+  off) that does not verify or uses SHA-1 while `allowSHA1Signatures` is off: every signature present is now verified.
+- Encrypted assertions whose RSA-OAEP key transport uses a SHA-256 (or other non-SHA-1) digest, or an XML Encryption
+  1.1 MGF other than MGF1 with the digest's hash, and assertions encrypted with AES-192-CBC. RSA-OAEP with SHA-1
+  (the usual default) and AES-128/256-CBC, AES-128/192/256-GCM still work.
+- Encrypted assertions once the SP certificate (`spCertificate`) is outside its validity period.
+- Base64 in SignatureValue, DigestValue and CipherValue wrapped with spaces or tabs rather than line breaks.
+- Encrypted assertions with an element XML Encryption does not define there, or in another namespace, anywhere on
+  the path to the keys and algorithms (gosaml2 reads those paths ignoring namespaces), with an empty CipherValue, or
+  with both an inline and a detached EncryptedKey.
+
+OIDC input that go-jose refuses and that was accepted before (Keycloak, Entra ID, Okta and Google are unaffected):
+
+- JWKS keys that go-jose cannot read are skipped, so an ID token signed with one is refused: an RSA key over 4096
+  bits, or one with an `x5c` certificate that does not match the key. Other keys in the set work as before.
+- ID tokens whose header has a `crit` parameter naming anything other than `b64`, or a `jwk` or `x5c` parameter that
+  go-jose cannot read.
+
+LDAP input that go-ldap refuses and that was accepted before (OpenLDAP and Active Directory are unaffected):
+
+- A `userFilter` or static group setting that is not valid UTF-8 or holds U+FFFD (the replacement character): every
+  login fails on it. A user name that is not UTF-8 still works: it is sent escaped.
+
+Signing keys that go-crypto refuses and that were accepted before (keys as gpg exports them now are unaffected
+while they are valid):
+
+- An expired key, or one whose self-signature has expired or that is dated after the server's clock: extend it and
+  save the new export before it expires. A key that expires while the server runs stops signing.
+- A key whose user ID is revoked, and a primary key that would have to sign but has no key flags.
+- A key whose user ID, self-signature or subkey binding is missing or does not verify (a signing subkey needs its
+  cross-certification), with an expired subkey binding signature (that subkey no longer signs), with a public key
+  packet in the private key block, or with a subkey or revocation go-crypto cannot read.
+- A passphrase-protected key whose string-to-key hash is MD5 (`signingKeyPassphrase`).
+- A Terraform `gpgPublicKey` whose primary key go-crypto cannot read (an unknown algorithm or curve, an RSA
+  exponent over 24 bits).
+
+S3 API input that was accepted before (AWS SDKs and CLI are unaffected):
+
+- Presigned URLs whose `X-Amz-Expires` is so large (more than about 9.2 billion seconds) that it overflowed the
+  seven-day check: anything outside 1 to 604800 seconds is now refused.
+
+### Fixed
+
+- Replication: a node back from losing the database for longer than 30 seconds (cut off the network) could report
+  ready and start an S3 multipart or Docker blob upload before its heartbeat was renewed; the other nodes still saw
+  it as gone and answered `NoSuchUpload` or `BLOB_UPLOAD_UNKNOWN` to that upload's requests. The node now renews its
+  heartbeat at once when a readiness check or a new upload finds it lapsed, and the other nodes read whether a
+  session's node is alive from the database instead of their replica list, which could be up to 5 seconds old.
+
 ## [0.7.0] - 2026-12-24
 
 ### Added

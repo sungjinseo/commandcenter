@@ -1,0 +1,32 @@
+name: fuzz
+
+# A long run of the fuzz targets (scripts/fuzz.sh); ci.yml runs a short one.
+on:
+  schedule:
+    - cron: "0 18 * * 0" # Sunday 18:00 UTC: Monday 03:00 KST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0" # as the shipped binary is built
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Go version of the Dockerfile
+        id: go
+        run: echo "version=$(sed -n 's/^FROM .*golang:\([0-9.]*\).*/\1/p' Dockerfile)" >>"$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+      - run: bash scripts/fuzz.sh 600
+      - name: Upload the failing inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-testdata
+          path: "**/testdata/fuzz/"
+          if-no-files-found: ignore

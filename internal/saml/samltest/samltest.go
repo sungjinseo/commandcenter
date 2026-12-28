@@ -1,8 +1,7 @@
 // Package samltest is a test identity provider: a key pair, its metadata,
-// and builders for signed and encrypted SAML Responses. The signatures are
-// made over this repository's own canonicalization (saml.Canonicalize), so
-// they test the verifier's structure checks, not interoperability; the
-// canonicalization itself is tested against known outputs.
+// and builders for signed and encrypted SAML Responses. Signatures are made
+// with goxmldsig's SigningContext and encryption with the standard library,
+// the documents built with etree.
 package samltest
 
 import (
@@ -13,8 +12,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha1"
-	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -26,7 +23,9 @@ import (
 	"testing"
 	"time"
 
-	"commandcenter/internal/saml"
+	"github.com/beevik/etree"
+	dsig "github.com/russellhaering/goxmldsig"
+	"github.com/russellhaering/goxmldsig/etreeutils"
 )
 
 // IdP is a test identity provider.
@@ -59,7 +58,7 @@ func NewECDSA(t testing.TB) *IdP {
 
 func withKey(t testing.TB, k crypto.Signer) *IdP {
 	tmpl := &x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: "test idp"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour)}
+		NotBefore: time.Now().AddDate(-1, 0, 0), NotAfter: time.Now().AddDate(1, 0, 0)}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, k.Public(), k)
 	if err != nil {
 		t.Fatal(err)
@@ -103,17 +102,15 @@ type SignOpts struct {
 	PrefixList   string // InclusiveNamespaces of the Reference's canonicalization
 	NoKeyInfo    bool
 	DSPrefix     string // the XML Signature prefix; "ds" when empty, "-" for the default namespace
+	Inclusive    bool   // inclusive canonicalization 1.1 (which the verifier refuses)
+	SHA512       bool   // RSA-SHA512 and a SHA-512 digest (which the verifier refuses)
 }
-
-const (
-	nsDS    = "http://www.w3.org/2000/09/xmldsig#"
-	excC14N = "http://www.w3.org/2001/10/xml-exc-c14n#"
-)
 
 var issuerEnd = regexp.MustCompile(`</([A-Za-z0-9_.-]+:)?Issuer>`)
 
 // Sign returns doc with an enveloped signature on the element whose ID is
-// id, placed right after that element's Issuer.
+// id, placed right after that element's Issuer. The rest of doc is left
+// as written.
 func (i *IdP) Sign(t testing.TB, doc, id string, o SignOpts) string {
 	t.Helper()
 	at := strings.Index(doc, `ID="`+id+`"`)
@@ -126,84 +123,141 @@ func (i *IdP) Sign(t testing.TB, doc, id string, o SignOpts) string {
 	}
 	pos := at + loc[1]
 
-	c14n := excC14N
-	if o.WithComments {
-		c14n += "WithComments"
+	d := etree.NewDocument()
+	if err := d.ReadFromString(doc); err != nil {
+		t.Fatal(err)
 	}
-	sigAlg, digAlg := "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256", "http://www.w3.org/2001/04/xmlenc#sha256"
-	if _, ok := i.Key.(*ecdsa.PrivateKey); ok {
-		sigAlg = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"
+	var el *etree.Element
+	var find func(*etree.Element)
+	find = func(e *etree.Element) {
+		if e.SelectAttrValue("ID", "") == id && el == nil {
+			el = e
+		}
+		for _, c := range e.ChildElements() {
+			find(c)
+		}
 	}
-	if o.SHA1 {
-		sigAlg, digAlg = "http://www.w3.org/2000/09/xmldsig#rsa-sha1", "http://www.w3.org/2000/09/xmldsig#sha1"
-	}
-	canon, err := saml.Canonicalize([]byte(doc), id, strings.Fields(o.PrefixList))
+	find(d.Root())
+	// Signed on its own, with the namespaces in scope declared on it: the
+	// verifier canonicalizes it the same way.
+	ns, err := etreeutils.NSBuildParentContext(el)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var digest []byte
-	if o.SHA1 {
-		s := sha1.Sum(canon)
-		digest = s[:]
-	} else {
-		s := sha256.Sum256(canon)
-		digest = s[:]
+	el, err = etreeutils.NSDetatch(ns, el)
+	if err != nil {
+		t.Fatal(err)
 	}
-	p, decl := "ds:", ` xmlns:ds="`+nsDS+`"`
+
+	ctx, err := dsig.NewSigningContext(i.Key, [][]byte{i.Cert.Raw})
+	if err != nil {
+		t.Fatal(err)
+	}
 	switch o.DSPrefix {
 	case "-":
-		p, decl = "", ` xmlns="`+nsDS+`"`
+		ctx.Prefix = ""
 	case "":
 	default:
-		p, decl = o.DSPrefix+":", ` xmlns:`+o.DSPrefix+`="`+nsDS+`"`
+		ctx.Prefix = o.DSPrefix
 	}
-	incl := ""
-	if o.PrefixList != "" {
-		incl = `<ec:InclusiveNamespaces xmlns:ec="` + excC14N + `" PrefixList="` + o.PrefixList + `"/>`
+	ctx.Canonicalizer = dsig.MakeC14N10ExclusiveCanonicalizerWithPrefixList("")
+	if o.WithComments {
+		ctx.Canonicalizer = dsig.MakeC14N10ExclusiveWithCommentsCanonicalizerWithPrefixList("")
 	}
-	keyInfo := ""
-	if !o.NoKeyInfo {
-		keyInfo = fmt.Sprintf(`<%sKeyInfo><%sX509Data><%sX509Certificate>%s</%sX509Certificate></%sX509Data></%sKeyInfo>`, p, p, p, wrap(i.CertB64()), p, p, p)
+	if o.Inclusive {
+		ctx.Canonicalizer = dsig.MakeC14N11Canonicalizer()
 	}
-	sig := fmt.Sprintf(`<%sSignature%s><%sSignedInfo><%sCanonicalizationMethod Algorithm="%s"/><%sSignatureMethod Algorithm="%s"/>`+
-		`<%sReference URI="#%s"><%sTransforms><%sTransform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>`+
-		`<%sTransform Algorithm="%s">%s</%sTransform></%sTransforms><%sDigestMethod Algorithm="%s"/><%sDigestValue>%s</%sDigestValue>`+
-		`</%sReference></%sSignedInfo><%sSignatureValue>SIGNATURE</%sSignatureValue>%s</%sSignature>`,
-		p, decl, p, p, c14n, p, sigAlg, p, id, p, p, p, c14n, incl, p, p, p, digAlg, p, base64.StdEncoding.EncodeToString(digest), p,
-		p, p, p, p, keyInfo, p)
-	signed := doc[:pos] + sig + doc[pos:]
-	si, err := saml.CanonicalizeSignedInfo([]byte(signed), id)
+	for _, m := range []struct {
+		on  bool
+		alg string
+	}{{o.SHA1, dsig.RSASHA1SignatureMethod}, {o.SHA512, dsig.RSASHA512SignatureMethod}} {
+		if !m.on {
+			continue
+		}
+		if err := ctx.SetSignatureMethod(m.alg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pristine := el.Copy() // canonicalization rewrites the element it is given
+	sig, err := ctx.ConstructSignature(el, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return strings.Replace(signed, "SIGNATURE", wrap(base64.StdEncoding.EncodeToString(i.sign(t, si, o.SHA1))), 1)
+	if o.PrefixList != "" {
+		i.withPrefixList(t, ctx, pristine, sig, o)
+	}
+	if o.NoKeyInfo {
+		sig.RemoveChild(child(sig, "KeyInfo"))
+	}
+	for _, e := range []*etree.Element{child(sig, "SignatureValue"), child(child(child(sig, "KeyInfo"), "X509Data"), "X509Certificate")} {
+		if e != nil {
+			e.SetText(wrap(e.Text()))
+		}
+	}
+	out := etree.NewDocument()
+	out.SetRoot(sig)
+	s, err := out.WriteToString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return doc[:pos] + s + doc[pos:]
 }
 
-func (i *IdP) sign(t testing.TB, data []byte, useSHA1 bool) []byte {
-	h, sum := crypto.SHA256, sha256.Sum256(data)
-	digest := sum[:]
-	if useSHA1 {
-		s := sha1.Sum(data)
-		h, digest = crypto.SHA1, s[:]
+// withPrefixList gives sig's Reference an InclusiveNamespaces PrefixList,
+// which SigningContext does not write, and signs it again.
+func (i *IdP) withPrefixList(t testing.TB, ctx *dsig.SigningContext, el, sig *etree.Element, o SignOpts) {
+	t.Helper()
+	si := child(sig, "SignedInfo")
+	ref := child(si, "Reference")
+	tf := child(ref, "Transforms").ChildElements()[1]
+	in := tf.CreateElement("ec:InclusiveNamespaces")
+	in.CreateAttr("xmlns:ec", "http://www.w3.org/2001/10/xml-exc-c14n#")
+	in.CreateAttr("PrefixList", o.PrefixList)
+	c := dsig.MakeC14N10ExclusiveCanonicalizerWithPrefixList(o.PrefixList)
+	if o.WithComments {
+		c = dsig.MakeC14N10ExclusiveWithCommentsCanonicalizerWithPrefixList(o.PrefixList)
 	}
-	switch k := i.Key.(type) {
-	case *rsa.PrivateKey:
-		sig, err := rsa.SignPKCS1v15(rand.Reader, k, h, digest)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return sig
-	case *ecdsa.PrivateKey:
-		r, s, err := ecdsa.Sign(rand.Reader, k, digest)
-		if err != nil {
-			t.Fatal(err)
-		}
-		out := make([]byte, 64)
-		r.FillBytes(out[:32])
-		s.FillBytes(out[32:])
-		return out
+	b, err := c.Canonicalize(el.Copy())
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("unknown key")
+	h := ctx.Hash.New()
+	h.Write(b)
+	child(ref, "DigestValue").SetText(base64.StdEncoding.EncodeToString(h.Sum(nil)))
+	// SignedInfo as the verifier canonicalizes it: in place, inside the
+	// signed element.
+	host := el.Copy()
+	host.AddChild(sig)
+	ns, err := etreeutils.NSBuildParentContext(si)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dsi, err := etreeutils.NSDetatch(ns, si)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err = ctx.Canonicalizer.Canonicalize(dsi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := ctx.SignString(string(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	child(sig, "SignatureValue").SetText(base64.StdEncoding.EncodeToString(v))
+	host.RemoveChild(sig)
+}
+
+// child is e's first child element with local name tag, or nil.
+func child(e *etree.Element, tag string) *etree.Element {
+	if e == nil {
+		return nil
+	}
+	for _, c := range e.ChildElements() {
+		if c.Tag == tag {
+			return c
+		}
+	}
 	return nil
 }
 
@@ -281,20 +335,50 @@ func Encode(doc string) string { return base64.StdEncoding.EncodeToString([]byte
 // Encryption algorithms for Encrypt.
 const (
 	AES128CBC = "http://www.w3.org/2001/04/xmlenc#aes128-cbc"
+	AES192CBC = "http://www.w3.org/2001/04/xmlenc#aes192-cbc"
 	AES256CBC = "http://www.w3.org/2001/04/xmlenc#aes256-cbc"
 	AES128GCM = "http://www.w3.org/2009/xmlenc11#aes128-gcm"
+	AES192GCM = "http://www.w3.org/2009/xmlenc11#aes192-gcm"
 	AES256GCM = "http://www.w3.org/2009/xmlenc11#aes256-gcm"
 )
 
+// EncryptOpts shape the key transport of EncryptWith.
+type EncryptOpts struct {
+	OAEP11 bool // http://www.w3.org/2009/xmlenc11#rsa-oaep instead of rsa-oaep-mgf1p
+	SHA256 bool // a SHA-256 OAEP digest instead of SHA-1
+	MGF256 bool // with OAEP11: an MGF element naming MGF1 with SHA-256 (else none: MGF1 with SHA-1)
+	RSA15  bool // RSA PKCS#1 v1.5 key transport instead of RSA-OAEP
+	KeyLen int  // a content key of this many bytes whatever alg says; 0 for alg's
+}
+
 // Encrypt returns a saml:EncryptedAssertion holding assertion, encrypted
-// with alg under a key transported with RSA-OAEP (MGF1-SHA1, SHA-256
-// digest; MGF1-SHA-256 in the XML Encryption 1.1 form when oaep11) to cert's key.
+// with alg under a key transported with RSA-OAEP with SHA-1 (the form
+// gosaml2 decrypts; in the XML Encryption 1.1 form when oaep11) to cert's key.
 func Encrypt(t testing.TB, assertion string, cert *x509.Certificate, alg string, oaep11 bool) string {
 	t.Helper()
-	keyLen := map[string]int{AES128CBC: 16, AES256CBC: 32, AES128GCM: 16, AES256GCM: 32}[alg]
+	return EncryptWith(t, assertion, cert, alg, EncryptOpts{OAEP11: oaep11})
+}
+
+const (
+	nsXENC   = "http://www.w3.org/2001/04/xmlenc#"
+	nsXENC11 = "http://www.w3.org/2009/xmlenc11#"
+	nsDS     = "http://www.w3.org/2000/09/xmldsig#"
+)
+
+// EncryptWith returns a saml:EncryptedAssertion holding assertion, encrypted
+// with alg under a key transported to cert's key as o says.
+func EncryptWith(t testing.TB, assertion string, cert *x509.Certificate, alg string, o EncryptOpts) string {
+	t.Helper()
+	keyLen := map[string]int{AES128CBC: 16, AES192CBC: 24, AES256CBC: 32, AES128GCM: 16, AES192GCM: 24, AES256GCM: 32}[alg]
+	if o.KeyLen != 0 {
+		keyLen = o.KeyLen
+	}
 	cek := make([]byte, keyLen)
 	rand.Read(cek)
-	c, _ := aes.NewCipher(cek)
+	c, err := aes.NewCipher(cek)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var data []byte
 	if strings.HasSuffix(alg, "gcm") {
 		g, _ := cipher.NewGCM(c)
@@ -302,25 +386,58 @@ func Encrypt(t testing.TB, assertion string, cert *x509.Certificate, alg string,
 		rand.Read(nonce)
 		data = g.Seal(nonce, nonce, []byte(assertion), nil)
 	} else {
+		// XML Encryption padding: only the last byte, the length, counts.
 		pad := aes.BlockSize - len(assertion)%aes.BlockSize
-		plain := []byte(assertion + strings.Repeat("\x00", pad-1) + string(rune(pad)))
+		plain := append([]byte(assertion), make([]byte, pad)...)
+		plain[len(plain)-1] = byte(pad)
 		data = make([]byte, aes.BlockSize+len(plain))
 		rand.Read(data[:aes.BlockSize])
 		cipher.NewCBCEncrypter(c, data[:aes.BlockSize]).CryptBlocks(data[aes.BlockSize:], plain)
 	}
+
+	ea := etree.NewElement("saml:EncryptedAssertion")
+	ed := ea.CreateElement("xenc:EncryptedData")
+	ed.CreateAttr("xmlns:xenc", nsXENC)
+	ed.CreateAttr("xmlns:ds", nsDS)
+	ed.CreateAttr("Type", nsXENC+"Element")
+	ed.CreateElement("xenc:EncryptionMethod").CreateAttr("Algorithm", alg)
+	ek := ed.CreateElement("ds:KeyInfo").CreateElement("xenc:EncryptedKey")
+	m := ek.CreateElement("xenc:EncryptionMethod")
 	pub := cert.PublicKey.(*rsa.PublicKey)
-	opts := &rsa.OAEPOptions{Hash: crypto.SHA256, MGFHash: crypto.SHA1} // mgf1p: MGF1 is SHA-1
-	method := `<xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/></xenc:EncryptionMethod>`
-	if oaep11 {
-		opts.MGFHash = crypto.SHA256
-		method = `<xenc:EncryptionMethod Algorithm="http://www.w3.org/2009/xmlenc11#rsa-oaep"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><xenc11:MGF xmlns:xenc11="http://www.w3.org/2009/xmlenc11#" Algorithm="http://www.w3.org/2009/xmlenc11#mgf1sha256"/></xenc:EncryptionMethod>`
+	var wrapped []byte
+	if o.RSA15 {
+		m.CreateAttr("Algorithm", nsXENC+"rsa-1_5")
+		wrapped, err = rsa.EncryptPKCS1v15(rand.Reader, pub, cek)
+	} else {
+		opts := &rsa.OAEPOptions{Hash: crypto.SHA1, MGFHash: crypto.SHA1}
+		m.CreateAttr("Algorithm", nsXENC+"rsa-oaep-mgf1p")
+		if o.OAEP11 {
+			m.CreateAttr("Algorithm", nsXENC11+"rsa-oaep")
+		}
+		dm := m.CreateElement("ds:DigestMethod")
+		dm.CreateAttr("Algorithm", "http://www.w3.org/2000/09/xmldsig#sha1")
+		if o.SHA256 {
+			opts.Hash = crypto.SHA256
+			dm.CreateAttr("Algorithm", nsXENC+"sha256")
+		}
+		if o.OAEP11 && o.MGF256 {
+			opts.MGFHash = crypto.SHA256
+			mgf := m.CreateElement("xenc11:MGF")
+			mgf.CreateAttr("xmlns:xenc11", nsXENC11)
+			mgf.CreateAttr("Algorithm", nsXENC11+"mgf1sha256")
+		}
+		wrapped, err = rsa.EncryptOAEPWithOptions(rand.Reader, pub, cek, opts)
 	}
-	wrapped, err := rsa.EncryptOAEPWithOptions(rand.Reader, pub, cek, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return `<saml:EncryptedAssertion><xenc:EncryptedData xmlns:xenc="http://www.w3.org/2001/04/xmlenc#" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" Type="http://www.w3.org/2001/04/xmlenc#Element">` +
-		`<xenc:EncryptionMethod Algorithm="` + alg + `"/><ds:KeyInfo><xenc:EncryptedKey>` + method +
-		`<xenc:CipherData><xenc:CipherValue>` + wrap(base64.StdEncoding.EncodeToString(wrapped)) + `</xenc:CipherValue></xenc:CipherData></xenc:EncryptedKey></ds:KeyInfo>` +
-		`<xenc:CipherData><xenc:CipherValue>` + wrap(base64.StdEncoding.EncodeToString(data)) + `</xenc:CipherValue></xenc:CipherData></xenc:EncryptedData></saml:EncryptedAssertion>`
+	ek.CreateElement("xenc:CipherData").CreateElement("xenc:CipherValue").SetText(wrap(base64.StdEncoding.EncodeToString(wrapped)))
+	ed.CreateElement("xenc:CipherData").CreateElement("xenc:CipherValue").SetText(wrap(base64.StdEncoding.EncodeToString(data)))
+	d := etree.NewDocument()
+	d.SetRoot(ea)
+	out, err := d.WriteToString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

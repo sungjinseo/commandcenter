@@ -1,12 +1,14 @@
 // Package oidc is a minimal OpenID Connect relying party: discovery, the
-// authorization code flow with PKCE, ID-token verification (RS256, ES256)
-// and the userinfo call, over the standard library only.
+// authorization code flow with PKCE, ID-token verification (RS256, ES256,
+// with go-jose) and the userinfo call.
 package oidc
 
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -20,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	jose "github.com/go-jose/go-jose/v4"
 
 	"commandcenter/internal/meta"
 	"commandcenter/internal/proxy"
@@ -64,7 +68,7 @@ type Provider struct {
 	mu     sync.Mutex
 	disc   *Discovery
 	discAt time.Time
-	keys   []jwk
+	keys   []jose.JSONWebKey
 	keysAt time.Time
 }
 
@@ -340,19 +344,43 @@ func (p *Provider) Exchange(ctx context.Context, code, redirectURI, verifier, no
 	return id, nil
 }
 
+// idTokenAlgs are the only signature algorithms an ID token may use; "none"
+// and the HMAC algorithms never are.
+var idTokenAlgs = []jose.SignatureAlgorithm{jose.RS256, jose.ES256}
+
 // verifyIDToken checks raw's signature against the provider's keys and its
 // claims against the configuration, and returns the claims.
 func (p *Provider) verifyIDToken(ctx context.Context, raw, nonce string) (map[string]any, error) {
-	t, err := parseJWS(raw)
+	// go-jose verifies the parts as it re-encodes them, so a token with a
+	// line break or padding in a part would verify though the provider never
+	// signed that text: such tokens are refused first.
+	if strings.ContainsFunc(raw, func(r rune) bool {
+		return (r < 'A' || r > 'Z') && (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' && r != '_' && r != '.'
+	}) {
+		return nil, errors.New("not a compact JWS")
+	}
+	// Likewise a part whose unused trailing bits are set: refuse
+	// non-canonical base64url.
+	for _, part := range strings.Split(raw, ".") {
+		if _, err := base64.RawURLEncoding.Strict().DecodeString(part); err != nil {
+			return nil, errors.New("not a compact JWS: a part is not canonical base64url")
+		}
+	}
+	t, err := jose.ParseSignedCompact(raw, idTokenAlgs)
+	if err != nil {
+		return nil, fmt.Errorf("not a compact JWS signed with RS256 or ES256: %w", err)
+	}
+	h := t.Signatures[0].Header
+	if b64, ok := h.ExtraHeaders["b64"]; ok && b64 != true {
+		return nil, errors.New("an unencoded payload (b64) is not accepted")
+	}
+	key, err := p.keyFor(ctx, h, false)
 	if err != nil {
 		return nil, err
 	}
-	key, err := p.keyFor(ctx, t.header, false)
+	payload, err := t.Verify(key)
 	if err != nil {
-		return nil, err
-	}
-	if err := t.verify(key); err != nil {
-		return nil, err
+		return nil, errors.New("bad signature")
 	}
 	var c struct {
 		Iss   string          `json:"iss"`
@@ -363,7 +391,7 @@ func (p *Provider) verifyIDToken(ctx context.Context, raw, nonce string) (map[st
 		Iat   int64           `json:"iat"`
 		Nonce string          `json:"nonce"`
 	}
-	if err := json.Unmarshal(t.payload, &c); err != nil {
+	if err := json.Unmarshal(payload, &c); err != nil {
 		return nil, fmt.Errorf("claims: %w", err)
 	}
 	now := time.Now()
@@ -385,7 +413,7 @@ func (p *Provider) verifyIDToken(ctx context.Context, raw, nonce string) (map[st
 		return nil, errors.New("no sub")
 	}
 	var claims map[string]any
-	if err := json.Unmarshal(t.payload, &claims); err != nil {
+	if err := json.Unmarshal(payload, &claims); err != nil {
 		return nil, fmt.Errorf("claims: %w", err)
 	}
 	return claims, nil
@@ -404,19 +432,23 @@ func audiences(raw json.RawMessage) []string {
 // keyFor returns the key the header names: by kid when it has one, else
 // the only key of the algorithm's type. An unknown kid refetches the JWKS
 // once (at most once a minute).
-func (p *Provider) keyFor(ctx context.Context, h jwsHeader, refetched bool) (crypto.PublicKey, error) {
+func (p *Provider) keyFor(ctx context.Context, h jose.Header, refetched bool) (crypto.PublicKey, error) {
 	keys, err := p.jwks(ctx, refetched)
 	if err != nil {
 		return nil, err
 	}
-	var candidates []jwk
+	var candidates []crypto.PublicKey
 	for _, k := range keys {
-		if k.Kty == h.kty() && (h.Kid == "" || k.Kid == h.Kid) && (k.Use == "" || k.Use == "sig") && (k.Alg == "" || k.Alg == h.Alg) {
-			candidates = append(candidates, k)
+		pub := k.Public().Key // a JWKS that lists a private key lends its public half
+		if keyFits(pub, h.Algorithm) && (h.KeyID == "" || k.KeyID == h.KeyID) && (k.Use == "" || k.Use == "sig") && (k.Algorithm == "" || k.Algorithm == h.Algorithm) {
+			candidates = append(candidates, pub)
 		}
 	}
 	if len(candidates) == 1 {
-		return candidates[0].public()
+		if rk, ok := candidates[0].(*rsa.PublicKey); ok && (rk.N.BitLen() < 2048 || rk.E < 3 || int64(rk.E) > 1<<32-1) {
+			return nil, errors.New("jwks: RSA key too small or with a bad exponent")
+		}
+		return candidates[0], nil // an EC key's curve go-jose checks against ES256
 	}
 	if len(candidates) == 0 && !refetched {
 		return p.keyFor(ctx, h, true)
@@ -427,9 +459,21 @@ func (p *Provider) keyFor(ctx context.Context, h jwsHeader, refetched bool) (cry
 	return nil, errors.New("the token names no kid and the provider has several keys")
 }
 
+// keyFits reports whether pub is of the type alg signs with.
+func keyFits(pub crypto.PublicKey, alg string) bool {
+	switch pub.(type) {
+	case *rsa.PublicKey:
+		return alg == string(jose.RS256)
+	case *ecdsa.PublicKey:
+		return alg == string(jose.ES256)
+	}
+	return false
+}
+
 // jwks returns the cached keys, fetched when missing or when refresh is
-// set and the last fetch is older than jwksMinFetch.
-func (p *Provider) jwks(ctx context.Context, refresh bool) ([]jwk, error) {
+// set and the last fetch is older than jwksMinFetch. go-jose reads each
+// key; one it cannot read is skipped, so a token naming it finds no key.
+func (p *Provider) jwks(ctx context.Context, refresh bool) ([]jose.JSONWebKey, error) {
 	p.mu.Lock()
 	keys, at := p.keys, p.keysAt
 	p.mu.Unlock()
@@ -440,22 +484,30 @@ func (p *Provider) jwks(ctx context.Context, refresh bool) ([]jwk, error) {
 	if err != nil {
 		return nil, err
 	}
-	var set struct {
-		Keys []jwk `json:"keys"`
+	var body json.RawMessage
+	if err := p.getJSON(ctx, http.MethodGet, d.JWKSURI, nil, nil, &body); err != nil {
+		return nil, fmt.Errorf("jwks: %w", err)
 	}
-	if err := p.getJSON(ctx, http.MethodGet, d.JWKSURI, nil, nil, &set); err != nil {
+	var set struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err := json.Unmarshal(body, &set); err != nil {
 		return nil, fmt.Errorf("jwks: %w", err)
 	}
 	if len(set.Keys) > maxKeys {
 		return nil, fmt.Errorf("jwks: more than %d keys", maxKeys)
 	}
-	if set.Keys == nil {
-		set.Keys = []jwk{}
+	keys = []jose.JSONWebKey{}
+	for _, raw := range set.Keys {
+		var k jose.JSONWebKey
+		if k.UnmarshalJSON(raw) == nil {
+			keys = append(keys, k)
+		}
 	}
 	p.mu.Lock()
-	p.keys, p.keysAt = set.Keys, time.Now()
+	p.keys, p.keysAt = keys, time.Now()
 	p.mu.Unlock()
-	return set.Keys, nil
+	return keys, nil
 }
 
 func contains(list []string, s string) bool {

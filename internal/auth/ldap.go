@@ -259,6 +259,24 @@ func (s *Snapshot) ldapRoles(groups []string) []string {
 	return slices.DeleteFunc(roles, func(r string) bool { return !hasRole(mapped, r) && s.isAdmin([]string{r}) })
 }
 
+// warnLDAPFilters logs, when the LDAP configuration is loaded or changes, a
+// filter of it that the client refuses to send (go-ldap refuses one that is
+// not UTF-8, which was sent before): every login and re-check fails on it.
+func (a *Authenticator) warnLDAPFilters(s *Snapshot) {
+	if !ldapUsable(s) {
+		return
+	}
+	cfg := s.settings.LDAP
+	if err := ldap.CheckFilter(ldap.UserFilter(cfg.UserFilter, "x")); err != nil {
+		a.logger().Warn("ldap userFilter is refused: ldap logins fail until it is changed", "err", logsafe.Err(err))
+	}
+	if cfg.StaticGroups() {
+		if err := ldap.CheckFilter(ldap.GroupFilter(cfg, "x", "x")); err != nil {
+			a.logger().Warn("ldap group settings are refused: no roles from static groups until they are changed", "err", logsafe.Err(err))
+		}
+	}
+}
+
 // warnLDAPGroups logs a failed search for static groups: the user goes on
 // without roles from groups until the next re-check finds them.
 func (a *Authenticator) warnLDAPGroups(u ldap.User) {

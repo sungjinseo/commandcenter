@@ -823,3 +823,20 @@ func TestRecoveryAtStart(t *testing.T) {
 		t.Fatalf("bad bool: %v", err)
 	}
 }
+
+// A key that was saved and no longer signs (it expired) is refused when a
+// definition is saved, but does not make the stored list invalid: the app
+// still starts.
+func TestStoredUnusableSigningKey(t *testing.T) {
+	key, err := os.ReadFile("../pgp/testdata/ed25519-expired.asc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Repository{Name: "a", Format: "apt", Type: "hosted", Distribution: "stable", Component: "main", SigningKey: string(key)}
+	if err := ValidateDefinition(r); err == nil || !strings.Contains(err.Error(), "signingKey: the key has expired") {
+		t.Fatalf("saving an expired key: %v", err)
+	}
+	if err := ValidateRepositories([]Repository{r}); err != nil {
+		t.Fatalf("stored expired key: %v", err)
+	}
+}

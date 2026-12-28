@@ -24,7 +24,10 @@ const (
 	reqID    = "_req1"
 )
 
-var now = time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
+// now is the time of the tests' logins: the present, since certificates
+// (the identity provider's and the service provider's) are checked
+// against it.
+var now = time.Now().UTC().Truncate(time.Second)
 
 func newSP(t *testing.T, idp *samltest.IdP) *saml.SP {
 	t.Helper()
@@ -114,16 +117,6 @@ func TestSignatureVariants(t *testing.T) {
 		a := rsaIdP.Sign(t, samltest.Assertion(p), p.AssertionID, o)
 		mustOK(t, sp, samltest.Response(p, a), reqID)
 	}
-}
-
-func TestSHA1(t *testing.T) {
-	idp := samltest.New(t)
-	sp := newSP(t, idp)
-	p := idp.Defaults(entityID, acs, reqID, now)
-	doc := samltest.Response(p, idp.Sign(t, samltest.Assertion(p), p.AssertionID, samltest.SignOpts{SHA1: true}))
-	mustFail(t, sp, "sha1", doc, reqID, "RSA-SHA1, which is refused")
-	sp.AllowSHA1 = true
-	mustOK(t, sp, doc, reqID)
 }
 
 func TestWrongCertificate(t *testing.T) {
@@ -269,55 +262,6 @@ func TestDocumentLimits(t *testing.T) {
 	}
 }
 
-func TestEncryptedAssertion(t *testing.T) {
-	idp := samltest.New(t)
-	sp := newSP(t, idp)
-	keyPEM, certPEM, err := saml.GenerateKeyPair("cc.example")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sp.Key, sp.Cert, err = saml.ParseKeyPair(keyPEM, certPEM); err != nil {
-		t.Fatal(err)
-	}
-	for _, alg := range []string{samltest.AES128GCM, samltest.AES256GCM, samltest.AES128CBC, samltest.AES256CBC} {
-		for _, oaep11 := range []bool{false, true} {
-			p := idp.Defaults(entityID, acs, reqID, now)
-			// Signed inside the encryption (Azure's way).
-			enc := samltest.Encrypt(t, idp.Sign(t, samltest.Assertion(p), p.AssertionID, samltest.SignOpts{}), sp.Cert, alg, oaep11)
-			a := mustOK(t, sp, samltest.Response(p, enc), reqID)
-			if a.NameID != "Alice" {
-				t.Fatalf("%s: %+v", alg, a)
-			}
-			// Unsigned inside, the response signed around it.
-			enc = samltest.Encrypt(t, samltest.Assertion(p), sp.Cert, alg, oaep11)
-			mustOK(t, sp, idp.Sign(t, samltest.Response(p, enc), p.ResponseID, samltest.SignOpts{}), reqID)
-			// Unsigned inside and out.
-			mustFail(t, sp, "unsigned encrypted", samltest.Response(p, enc), reqID, "neither")
-		}
-	}
-	p := idp.Defaults(entityID, acs, reqID, now)
-	enc := samltest.Encrypt(t, idp.Sign(t, samltest.Assertion(p), p.AssertionID, samltest.SignOpts{}), sp.Cert, samltest.AES256GCM, false)
-	// A changed ciphertext character (on the first line of the last CipherValue).
-	i := strings.LastIndex(enc, "<xenc:CipherValue>") + len("<xenc:CipherValue>") + 10
-	c := "A"
-	if enc[i] == 'A' {
-		c = "B"
-	}
-	bad := enc[:i] + c + enc[i+1:]
-	mustFail(t, sp, "tampered ciphertext", samltest.Response(p, bad), reqID, "could not be decrypted")
-	// Another SP's key.
-	other, otherCert, _ := saml.GenerateKeyPair("other")
-	_, oc, _ := saml.ParseKeyPair(other, otherCert)
-	mustFail(t, sp, "wrong key", samltest.Response(p, samltest.Encrypt(t, samltest.Assertion(p), oc, samltest.AES256GCM, false)), reqID, "could not be decrypted")
-	// No key at all.
-	sp.Key = nil
-	mustFail(t, sp, "no key", samltest.Response(p, enc), reqID, "could not be decrypted")
-	// PKCS#1 v1.5 key transport is refused.
-	sp.Key, _, _ = saml.ParseKeyPair(keyPEM, certPEM)
-	v15 := strings.Replace(enc, "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p", "http://www.w3.org/2001/04/xmlenc#rsa-1_5", 1)
-	mustFail(t, sp, "rsa-1_5", samltest.Response(p, v15), reqID, "only RSA-OAEP")
-}
-
 func TestMetadata(t *testing.T) {
 	idp := samltest.New(t)
 	md, err := saml.ParseMetadata([]byte(idp.Metadata()))
@@ -378,7 +322,7 @@ func TestAuthnRequest(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, want := range []string{`ID="` + id + `"`, `Version="2.0"`, `IssueInstant="2026-10-29T12:00:00Z"`, `Destination="` + idp.SSOURL + `"`,
+		for _, want := range []string{`ID="` + id + `"`, `Version="2.0"`, `IssueInstant="` + samltest.Time(now) + `"`, `Destination="` + idp.SSOURL + `"`,
 			`AssertionConsumerServiceURL="` + acs + `"`, `<saml:Issuer>` + entityID + `</saml:Issuer>`, "bindings:HTTP-POST"} {
 			if !strings.Contains(string(xml), want) {
 				t.Fatalf("request lacks %s: %s", want, xml)

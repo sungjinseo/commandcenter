@@ -1,6 +1,6 @@
-// Package ldaptest is an in-process fake LDAP server for tests. It speaks
-// the BER subset of package ldap: simple bind, search with and/or/not,
-// equality and presence filters, unbind and StartTLS.
+// Package ldaptest is an in-process fake LDAP server for tests, on the BER
+// codec of go-ldap (github.com/go-asn1-ber/asn1-ber). It speaks simple bind,
+// search with and/or/not, equality and presence filters, unbind and StartTLS.
 //
 // Like real servers, it accepts a bind with an empty password as an
 // unauthenticated bind, so tests can prove the client never sends one.
@@ -16,18 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"commandcenter/internal/ldap/ber"
-)
-
-const (
-	opBindRequest     byte = ber.ClassApplication | ber.Constructed | 0
-	opBindResponse    byte = ber.ClassApplication | ber.Constructed | 1
-	opUnbindRequest   byte = ber.ClassApplication | 2
-	opSearchRequest   byte = ber.ClassApplication | ber.Constructed | 3
-	opSearchEntry     byte = ber.ClassApplication | ber.Constructed | 4
-	opSearchDone      byte = ber.ClassApplication | ber.Constructed | 5
-	opExtendedRequest byte = ber.ClassApplication | ber.Constructed | 23
-	opExtendedResp    byte = ber.ClassApplication | ber.Constructed | 24
+	ber "github.com/go-asn1-ber/asn1-ber"
+	goldap "github.com/go-ldap/ldap/v3"
 )
 
 // Entry is a directory entry. Password, when set, is its bind password.
@@ -49,6 +39,7 @@ type Server struct {
 	down     bool
 	notice   bool
 	hook     func(base string) int64
+	mangle   func(msg *ber.Packet) []byte
 	filters  []string
 	as       []string
 	binds    atomic.Int64
@@ -123,6 +114,14 @@ func (s *Server) SetSearchHook(hook func(base string) int64) {
 	s.mu.Unlock()
 }
 
+// SetMangle makes the server send mangle(reply) in place of every reply it
+// would send: a broken server. nil restores the replies.
+func (s *Server) SetMangle(mangle func(reply *ber.Packet) []byte) {
+	s.mu.Lock()
+	s.mangle = mangle
+	s.mu.Unlock()
+}
+
 // SetDown makes the server drop every new connection at once (an outage).
 func (s *Server) SetDown(down bool) {
 	s.mu.Lock()
@@ -174,68 +173,128 @@ func (s *Server) accept() {
 	}
 }
 
+// Message returns the encoded LDAPMessage of op with id.
+func Message(id int64, op *ber.Packet) []byte {
+	return message(id, op).Bytes()
+}
+
+func message(id int64, op *ber.Packet) *ber.Packet {
+	m := ber.NewSequence("LDAPMessage")
+	m.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, id, "id"))
+	m.AppendChild(op)
+	return m
+}
+
+// Result is an LDAPResult of the application tag op (a bind, search done or
+// extended response) with code.
+func Result(op ber.Tag, code int64, diagnostic string) *ber.Packet {
+	p := ber.Encode(ber.ClassApplication, ber.TypeConstructed, op, nil, "result")
+	p.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagEnumerated, code, "code"))
+	p.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "matchedDN"))
+	p.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, diagnostic, "diagnostic"))
+	return p
+}
+
+// SearchEntry is a SearchResultEntry of dn with attributes (Attribute).
+func SearchEntry(dn string, attrs ...*ber.Packet) *ber.Packet {
+	p := ber.Encode(ber.ClassApplication, ber.TypeConstructed, goldap.ApplicationSearchResultEntry, nil, "entry")
+	p.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, dn, "dn"))
+	list := ber.NewSequence("attributes")
+	for _, a := range attrs {
+		list.AppendChild(a)
+	}
+	p.AppendChild(list)
+	return p
+}
+
+// Attribute is a PartialAttribute of a SearchResultEntry.
+func Attribute(name string, vals ...string) *ber.Packet {
+	p := ber.NewSequence("attribute")
+	p.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, name, "name"))
+	set := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSet, nil, "values")
+	for _, v := range vals {
+		set.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, v, "value"))
+	}
+	p.AppendChild(set)
+	return p
+}
+
+// Reference is a SearchResultReference to url.
+func Reference(url string) *ber.Packet {
+	p := ber.Encode(ber.ClassApplication, ber.TypeConstructed, goldap.ApplicationSearchResultReference, nil, "reference")
+	p.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, url, "url"))
+	return p
+}
+
+// Notice is the unsolicited notice of disconnection (RFC 4511 4.4.1).
+func Notice() []byte {
+	p := Result(goldap.ApplicationExtendedResponse, 52, "going away")
+	p.AppendChild(ber.NewString(ber.ClassContext, ber.TypePrimitive, 10, "1.3.6.1.4.1.1466.20036", "responseName"))
+	return Message(0, p)
+}
+
 func (s *Server) serve(c net.Conn) {
 	r := bufio.NewReader(c)
 	bound := ""
 	for {
 		c.SetDeadline(time.Now().Add(10 * time.Second))
-		msg, err := ber.ReadElement(r, ber.MaxLen)
-		if err != nil {
+		msg, err := ber.ReadPacket(r)
+		if err != nil || len(msg.Children) < 2 {
 			return
 		}
-		body, _, err := ber.Expect(msg, ber.TagSequence)
-		if err != nil {
+		id, _ := msg.Children[0].Value.(int64)
+		op := msg.Children[1]
+		if op.ClassType != ber.ClassApplication {
 			return
 		}
-		idc, rest, err := ber.Expect(body, ber.TagInteger)
-		if err != nil {
-			return
+		reply := func(p *ber.Packet) {
+			m := message(id, p)
+			s.mu.Lock()
+			mangle := s.mangle
+			s.mu.Unlock()
+			if mangle != nil {
+				c.Write(mangle(m))
+				return
+			}
+			c.Write(m.Bytes())
 		}
-		id, _ := ber.ParseInt(idc)
-		tag, content, _, err := ber.Parse(rest)
-		if err != nil {
+		switch op.Tag {
+		case goldap.ApplicationUnbindRequest:
 			return
-		}
-		reply := func(op []byte) { c.Write(ber.TLV(ber.TagSequence, ber.Int(ber.TagInteger, id), op)) }
-		switch tag {
-		case opUnbindRequest:
-			return
-		case opBindRequest:
+		case goldap.ApplicationBindRequest:
 			s.binds.Add(1)
-			dn, code := s.bind(content)
+			dn, code := s.bind(op)
 			if code == 0 {
 				bound = dn
 			}
-			reply(result(opBindResponse, code))
-		case opSearchRequest:
+			reply(Result(goldap.ApplicationBindResponse, code, ""))
+		case goldap.ApplicationSearchRequest:
 			s.searches.Add(1)
 			s.mu.Lock()
 			notice, hook := s.notice, s.hook
 			s.as = append(s.as, bound)
 			s.mu.Unlock()
 			if notice {
-				c.Write(ber.TLV(ber.TagSequence, ber.Int(ber.TagInteger, 0), ber.TLV(opExtendedResp, ber.Int(ber.TagEnumerated, 52),
-					ber.String(ber.TagOctetString, ""), ber.String(ber.TagOctetString, "going away"), ber.String(ber.ClassContext|10, "1.3.6.1.4.1.1466.20036"))))
+				c.Write(Notice())
 				return
 			}
-			if hook != nil {
-				base, _, _ := ber.Expect(content, ber.TagOctetString)
-				if code := hook(string(base)); code >= 0 {
-					reply(result(opSearchDone, code))
+			if hook != nil && len(op.Children) > 0 {
+				if code := hook(op.Children[0].Data.String()); code >= 0 {
+					reply(Result(goldap.ApplicationSearchResultDone, code, ""))
 					continue
 				}
 			}
-			entries, code := s.search(content)
+			entries, code := s.search(op)
 			for _, e := range entries {
 				reply(e)
 			}
-			reply(result(opSearchDone, code))
-		case opExtendedRequest:
+			reply(Result(goldap.ApplicationSearchResultDone, code, ""))
+		case goldap.ApplicationExtendedRequest:
 			if s.TLS == nil {
-				reply(result(opExtendedResp, 2)) // protocolError
+				reply(Result(goldap.ApplicationExtendedResponse, 2, "")) // protocolError
 				continue
 			}
-			reply(result(opExtendedResp, 0))
+			reply(Result(goldap.ApplicationExtendedResponse, 0, ""))
 			tc := tls.Server(c, s.TLS)
 			if tc.Handshake() != nil {
 				return
@@ -247,80 +306,51 @@ func (s *Server) serve(c net.Conn) {
 	}
 }
 
-func result(op byte, code int64) []byte {
-	return ber.TLV(op, ber.Int(ber.TagEnumerated, code), ber.String(ber.TagOctetString, ""), ber.String(ber.TagOctetString, ""))
-}
-
 // bind returns who a simple bind is bound as and its result code.
-func (s *Server) bind(content []byte) (string, int64) {
-	_, rest, err := ber.Expect(content, ber.TagInteger)
-	if err != nil {
+func (s *Server) bind(op *ber.Packet) (string, int64) {
+	if len(op.Children) != 3 || op.Children[2].ClassType != ber.ClassContext || op.Children[2].Tag != 0 {
 		return "", 2
 	}
-	dn, rest, err := ber.Expect(rest, ber.TagOctetString)
-	if err != nil {
-		return "", 2
-	}
-	pw, _, err := ber.Expect(rest, ber.ClassContext|0)
-	if err != nil {
-		return "", 2
-	}
-	if len(pw) == 0 {
+	dn, pw := op.Children[1].Data.String(), op.Children[2].Data.String()
+	if pw == "" {
 		return "", 0 // unauthenticated bind: real servers accept it
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, e := range s.entries {
-		if strings.EqualFold(e.DN, string(dn)) && e.Password != "" && e.Password == string(pw) {
-			return string(dn), 0
+		if strings.EqualFold(e.DN, dn) && e.Password != "" && e.Password == pw {
+			return dn, 0
 		}
 	}
 	return "", 49
 }
 
-func (s *Server) search(content []byte) ([][]byte, int64) {
-	base, rest, err := ber.Expect(content, ber.TagOctetString)
-	if err != nil {
+func (s *Server) search(op *ber.Packet) ([]*ber.Packet, int64) {
+	if len(op.Children) != 8 {
 		return nil, 2
 	}
-	var scope, sizeLimit int64
-	for i, want := range []byte{ber.TagEnumerated, ber.TagEnumerated, ber.TagInteger, ber.TagInteger, ber.TagBoolean} {
-		var c []byte
-		if c, rest, err = ber.Expect(rest, want); err != nil {
-			return nil, 2
-		}
-		switch i {
-		case 0:
-			scope, _ = ber.ParseInt(c)
-		case 2:
-			sizeLimit, _ = ber.ParseInt(c)
-		}
-	}
-	_, _, frest, err := ber.Parse(rest)
-	if err != nil {
-		return nil, 2
-	}
-	filter := rest[:len(rest)-len(frest)]
-	attrsC, _, err := ber.Expect(frest, ber.TagSequence)
-	if err != nil {
-		return nil, 2
-	}
+	base := op.Children[0].Data.String()
+	scope, _ := op.Children[1].Value.(int64)
+	sizeLimit, _ := op.Children[3].Value.(int64)
+	filter := op.Children[6]
 	var want []string
-	parts, _ := ber.Children(attrsC)
-	for _, p := range parts {
-		a, _, _ := ber.Expect(p, ber.TagOctetString)
-		want = append(want, strings.ToLower(string(a)))
+	for _, a := range op.Children[7].Children {
+		want = append(want, strings.ToLower(a.Data.String()))
+	}
+	described, err := goldap.DecompileFilter(filter)
+	if err != nil {
+		described = "?"
 	}
 	s.mu.Lock()
-	s.filters = append(s.filters, describe(filter))
+	s.filters = append(s.filters, described)
 	entries := append([]Entry(nil), s.entries...)
 	s.mu.Unlock()
-	var out [][]byte
+	var out []*ber.Packet
 	for _, e := range entries {
-		if !underBase(e.DN, string(base)) {
+		if !underBase(e.DN, base) {
 			continue
 		}
-		if scope == 1 && strings.Count(strings.TrimSuffix(strings.ToLower(e.DN), ","+strings.ToLower(string(base))), ",") > 0 {
+		if scope == 1 && strings.Count(strings.TrimSuffix(strings.ToLower(e.DN), ","+strings.ToLower(base)), ",") > 0 {
 			continue // below a direct child
 		}
 		ok, valid := match(filter, e)
@@ -343,19 +373,15 @@ func underBase(dn, base string) bool {
 	return base == "" || dn == base || strings.HasSuffix(dn, ","+base)
 }
 
-func encodeEntry(e Entry, want []string) []byte {
-	var attrs [][]byte
+func encodeEntry(e Entry, want []string) *ber.Packet {
+	var attrs []*ber.Packet
 	for name, vals := range e.Attrs {
 		if len(want) > 0 && !contains(want, strings.ToLower(name)) {
 			continue
 		}
-		var vs [][]byte
-		for _, v := range vals {
-			vs = append(vs, ber.String(ber.TagOctetString, v))
-		}
-		attrs = append(attrs, ber.TLV(ber.TagSequence, ber.String(ber.TagOctetString, name), ber.TLV(ber.TagSet, vs...)))
+		attrs = append(attrs, Attribute(name, vals...))
 	}
-	return ber.TLV(opSearchEntry, ber.String(ber.TagOctetString, e.DN), ber.TLV(ber.TagSequence, attrs...))
+	return SearchEntry(e.DN, attrs...)
 }
 
 func contains(list []string, s string) bool {
@@ -376,20 +402,15 @@ func attrValues(e Entry, name string) []string {
 	return nil
 }
 
-// match evaluates a BER filter against e; valid is false for an unknown choice.
-func match(f []byte, e Entry) (ok, valid bool) {
-	tag, c, _, err := ber.Parse(f)
-	if err != nil {
+// match evaluates a filter against e; valid is false for an unknown choice.
+func match(f *ber.Packet, e Entry) (ok, valid bool) {
+	if f.ClassType != ber.ClassContext {
 		return false, false
 	}
-	switch tag {
-	case ber.ClassContext | ber.Constructed | 0, ber.ClassContext | ber.Constructed | 1: // and, or
-		parts, err := ber.Children(c)
-		if err != nil {
-			return false, false
-		}
-		and := tag&0x1f == 0
-		for _, p := range parts {
+	switch f.Tag {
+	case goldap.FilterAnd, goldap.FilterOr:
+		and := f.Tag == goldap.FilterAnd
+		for _, p := range f.Children {
 			m, v := match(p, e)
 			if !v {
 				return false, false
@@ -402,66 +423,29 @@ func match(f []byte, e Entry) (ok, valid bool) {
 			}
 		}
 		return and, true
-	case ber.ClassContext | ber.Constructed | 2: // not
-		m, v := match(c, e)
+	case goldap.FilterNot:
+		if len(f.Children) != 1 {
+			return false, false
+		}
+		m, v := match(f.Children[0], e)
 		return !m, v
-	case ber.ClassContext | ber.Constructed | 3: // equality
-		a, rest, err := ber.Expect(c, ber.TagOctetString)
-		if err != nil {
+	case goldap.FilterEqualityMatch:
+		if len(f.Children) != 2 {
 			return false, false
 		}
-		v, _, err := ber.Expect(rest, ber.TagOctetString)
-		if err != nil {
-			return false, false
-		}
-		for _, x := range attrValues(e, string(a)) {
-			if strings.EqualFold(x, string(v)) {
+		a, v := f.Children[0].Data.String(), f.Children[1].Data.String()
+		for _, x := range attrValues(e, a) {
+			if strings.EqualFold(x, v) {
 				return true, true
 			}
 		}
 		return false, true
-	case ber.ClassContext | 7: // present
-		if strings.EqualFold(string(c), "objectClass") {
+	case goldap.FilterPresent:
+		a := f.Data.String()
+		if strings.EqualFold(a, "objectClass") {
 			return true, true
 		}
-		return len(attrValues(e, string(c))) > 0, true
+		return len(attrValues(e, a)) > 0, true
 	}
 	return false, false
-}
-
-// describe renders a BER filter back as a string, for assertions.
-func describe(f []byte) string {
-	tag, c, _, err := ber.Parse(f)
-	if err != nil {
-		return "?"
-	}
-	switch tag {
-	case ber.ClassContext | ber.Constructed | 0, ber.ClassContext | ber.Constructed | 1:
-		op := "&"
-		if tag&0x1f == 1 {
-			op = "|"
-		}
-		parts, _ := ber.Children(c)
-		var b strings.Builder
-		b.WriteString("(" + op)
-		for _, p := range parts {
-			b.WriteString(describe(p))
-		}
-		return b.String() + ")"
-	case ber.ClassContext | ber.Constructed | 2:
-		return "(!" + describe(c) + ")"
-	case ber.ClassContext | ber.Constructed | 3:
-		a, rest, _ := ber.Expect(c, ber.TagOctetString)
-		v, _, _ := ber.Expect(rest, ber.TagOctetString)
-		return "(" + string(a) + "=" + escape(string(v)) + ")"
-	case ber.ClassContext | 7:
-		return "(" + string(c) + "=*)"
-	}
-	return "?"
-}
-
-// escape renders an assertion value as RFC 4515 would.
-func escape(s string) string {
-	r := strings.NewReplacer(`\`, `\5c`, `*`, `\2a`, `(`, `\28`, `)`, `\29`, "\x00", `\00`)
-	return r.Replace(s)
 }

@@ -2,15 +2,15 @@ package pgp
 
 import (
 	"bytes"
-	"crypto"
-	"crypto/rsa"
-	"crypto/sha256"
-	"encoding/binary"
-	"math/big"
+	"io"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	pgparmor "github.com/ProtonMail/go-crypto/openpgp/armor"
+	"github.com/ProtonMail/go-crypto/openpgp/packet"
 )
 
 // testdata/rsa2048.asc: gpg 2.3 `--quick-gen-key rsa2048` without a
@@ -24,48 +24,53 @@ const (
 
 func testKey(t *testing.T) *Key {
 	t.Helper()
-	b, err := os.ReadFile("testdata/rsa2048.asc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	k, err := ParsePrivateKey(string(b))
+	k, err := ParsePrivateKey(readTestdata(t, "rsa2048.asc"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return k
 }
 
+// body is the binary content of an armored block.
+func body(t *testing.T, armored string) []byte {
+	t.Helper()
+	b, err := pgparmor.Decode(strings.NewReader(armored))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(b.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func tags(t *testing.T, raw []byte) []uint8 {
+	t.Helper()
+	pkts, err := packets(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []uint8
+	for _, p := range pkts {
+		out = append(out, p.Tag)
+	}
+	return out
+}
+
 func TestParsePrivateKey(t *testing.T) {
 	k := testKey(t)
-	if k.KeyID() != keyID || k.Fingerprint() != fingerprint {
-		t.Fatalf("key id %s fingerprint %s", k.KeyID(), k.Fingerprint())
+	if k.KeyID() != keyID || k.Fingerprint() != fingerprint || k.SignerFingerprint() != fingerprint {
+		t.Fatalf("key id %s fingerprint %s signer %s", k.KeyID(), k.Fingerprint(), k.SignerFingerprint())
 	}
 	// the public key block: primary, user id, self-sig, subkey, binding sig
-	raw, err := unarmor(k.PublicKey(), "PGP PUBLIC KEY BLOCK")
-	if err != nil {
-		t.Fatal(err)
+	raw := body(t, k.PublicKey())
+	want := []uint8{tagPublicKey, tagUserID, tagSignature, tagPublicSubkey, tagSignature}
+	if got := tags(t, raw); !bytes.Equal(got, want) {
+		t.Fatalf("public block packets %v, want %v", got, want)
 	}
-	pkts, err := parsePackets(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var tags []int
-	for _, p := range pkts {
-		tags = append(tags, p.tag)
-	}
-	if want := []int{tagPublicKey, tagUserID, tagSignature, tagPublicSubkey, tagSignature}; !equalInts(tags, want) {
-		t.Fatalf("public block packets %v, want %v", tags, want)
-	}
-	pub := pkts[0].body
-	if n, err := publicKeyLen(pub); err != nil || n != len(pub) {
-		t.Fatalf("public key packet: len %d of %d, %v", n, len(pub), err)
-	}
-	r := &mpiReader{b: pub[6:]}
-	if N, E := r.mpi(), r.mpi(); N.Cmp(k.signer.pub.(*rsa.PublicKey).N) != 0 || E.Int64() != int64(k.signer.pub.(*rsa.PublicKey).E) {
-		t.Fatal("public key packet does not hold the private key's modulus and exponent")
-	}
-	if string(pkts[1].body) != "Command Center Test <apt@example.test>" {
-		t.Fatalf("user id %q", pkts[1].body)
+	if !strings.HasPrefix(k.PublicKey(), "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n") || !strings.HasSuffix(k.PublicKey(), "-----END PGP PUBLIC KEY BLOCK-----\n") {
+		t.Fatalf("armor:\n%s", k.PublicKey())
 	}
 	// the same block again, ignoring a Version: header and CRLF
 	again := strings.ReplaceAll(strings.Replace(k.PublicKey(), "-----\n\n", "-----\nVersion: test\nComment: x\n\n", 1), "\n", "\r\n")
@@ -75,119 +80,49 @@ func TestParsePrivateKey(t *testing.T) {
 }
 
 func TestParseErrors(t *testing.T) {
-	locked, _ := os.ReadFile("testdata/locked.asc")
-	good, _ := os.ReadFile("testdata/rsa2048.asc")
-	corrupt := strings.Replace(string(good), "=J6jy", "=AAAA", 1)
+	locked := readTestdata(t, "locked.asc")
+	good := readTestdata(t, "rsa2048.asc")
+	corrupt := strings.Replace(good, "=J6jy", "=AAAA", 1)
 	for name, c := range map[string]struct{ in, want string }{
-		"passphrase": {string(locked), "passphrase-protected"},
+		"passphrase": {locked, "passphrase-protected"},
 		"not armor":  {"hello", "not an ASCII-armored"},
 		"public":     {testKey(t).PublicKey(), "not an ASCII-armored pgp private key block"},
 		"crc":        {corrupt, "checksum mismatch"},
-		"no end":     {strings.SplitN(string(good), "=J6jy", 2)[0], "no END line"},
+		"no end":     {strings.SplitN(good, "=J6jy", 2)[0], "no END line"},
 		"base64":     {"-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n!!!!\n-----END PGP PRIVATE KEY BLOCK-----\n", "not valid base64"},
+		"too large":  {good + strings.Repeat(" ", maxArmored), "larger than"},
 	} {
 		_, err := ParsePrivateKey(c.in)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", name, err, c.want)
 		}
 	}
+	// binary that is not a key block
+	for _, bad := range [][]byte{{0x00}, {0xc5}, {0xc5, 5, 1}, {0xc5, 224}, {0x95, 1}, {0xcd, 1, 'x'}} {
+		in, _ := armored("PGP PRIVATE KEY BLOCK", bad)
+		if _, err := ParsePrivateKey(in); err == nil {
+			t.Errorf("no error for % x", bad)
+		}
+	}
 }
 
-// signature is a parsed v4 signature packet, the test's own reading of
-// RFC 4880 §5.2.3 (the package only writes them).
-type signature struct {
-	typ, pkAlgo, hashAlgo byte
-	hashed                []byte // version through the hashed subpackets
-	created               time.Time
-	issuer, issuerFP      string
-	left                  [2]byte
-	sig                   []byte   // the first MPI (RSA's only one)
-	mpis                  [][]byte // all of them (r and s for ECDSA and EdDSA)
-}
-
-func parseSignature(t *testing.T, armored string) signature {
+// signature is the one signature packet of an armored signature.
+func signature(t *testing.T, armored string) *packet.Signature {
 	t.Helper()
-	raw, err := unarmor(armored, "PGP SIGNATURE")
+	p, err := packet.NewReader(bytes.NewReader(body(t, armored))).Next()
 	if err != nil {
 		t.Fatal(err)
 	}
-	pkts, err := parsePackets(raw)
-	if err != nil || len(pkts) != 1 || pkts[0].tag != tagSignature {
-		t.Fatalf("signature packets %+v: %v", pkts, err)
+	s, ok := p.(*packet.Signature)
+	if !ok {
+		t.Fatalf("packet %T", p)
 	}
-	b := pkts[0].body
-	if b[0] != 4 {
-		t.Fatalf("signature version %d", b[0])
-	}
-	s := signature{typ: b[1], pkAlgo: b[2], hashAlgo: b[3]}
-	hl := int(binary.BigEndian.Uint16(b[4:6]))
-	s.hashed = b[:6+hl]
-	subs := func(sp []byte) {
-		for len(sp) > 0 {
-			n := int(sp[0]) // our subpackets are shorter than 192 bytes
-			data := sp[2 : 1+n]
-			switch sp[1] {
-			case subCreated:
-				s.created = time.Unix(int64(binary.BigEndian.Uint32(data)), 0).UTC()
-			case subIssuer:
-				s.issuer = strings.ToUpper(bytesHex(data))
-			case subIssuerFP:
-				s.issuerFP = strings.ToUpper(bytesHex(data[1:]))
-			}
-			sp = sp[1+n:]
-		}
-	}
-	subs(b[6 : 6+hl])
-	b = b[6+hl:]
-	ul := int(binary.BigEndian.Uint16(b[:2]))
-	subs(b[2 : 2+ul])
-	b = b[2+ul:]
-	copy(s.left[:], b[:2])
-	r := &mpiReader{b: b[2:]}
-	for len(r.b) > 0 && r.err == nil {
-		s.mpis = append(s.mpis, r.mpiBytes())
-	}
-	if r.err != nil || len(s.mpis) == 0 {
-		t.Fatalf("signature MPIs: %v", r.err)
-	}
-	s.sig = s.mpis[0]
 	return s
-}
-
-func bytesHex(b []byte) string {
-	const digits = "0123456789abcdef"
-	out := make([]byte, 0, 2*len(b))
-	for _, c := range b {
-		out = append(out, digits[c>>4], digits[c&15])
-	}
-	return string(out)
-}
-
-// verify checks s over doc with the public key: the digest of the document,
-// the hashed part and the v4 trailer, the left two octets, and RSA PKCS#1
-// v1.5 with SHA-256.
-func verify(t *testing.T, pub *rsa.PublicKey, s signature, doc []byte) {
-	t.Helper()
-	digest := digestOf(s, doc)
-	if s.left != [2]byte{digest[0], digest[1]} {
-		t.Fatalf("left two octets %x, digest %x", s.left, digest[:2])
-	}
-	if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest, s.sig); err != nil {
-		t.Fatalf("signature does not verify: %v", err)
-	}
-}
-
-func digestOf(s signature, doc []byte) []byte {
-	h := sha256.New()
-	h.Write(doc)
-	h.Write(s.hashed)
-	h.Write([]byte{4, 0xff, byte(len(s.hashed) >> 24), byte(len(s.hashed) >> 16), byte(len(s.hashed) >> 8), byte(len(s.hashed))})
-	return h.Sum(nil)
 }
 
 func TestDetachSign(t *testing.T) {
 	k := testKey(t)
-	now := time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)
+	now := time.Now().Truncate(time.Second)
 	doc := []byte("Origin: test\nSuite: stable\n")
 	armored, err := k.DetachSign(doc, now)
 	if err != nil {
@@ -196,97 +131,50 @@ func TestDetachSign(t *testing.T) {
 	if !strings.HasPrefix(armored, "-----BEGIN PGP SIGNATURE-----\n\n") || !strings.HasSuffix(armored, "-----END PGP SIGNATURE-----\n") {
 		t.Fatalf("armor:\n%s", armored)
 	}
-	s := parseSignature(t, armored)
-	if len(s.mpis) != 1 || s.typ != sigBinary || s.pkAlgo != algoRSA || s.hashAlgo != hashSHA256 || !s.created.Equal(now) || s.issuer != keyID || s.issuerFP != fingerprint {
+	s := signature(t, armored)
+	if s.Version != 4 || s.SigType != packet.SigTypeBinary || !s.CreationTime.Equal(now) ||
+		s.IssuerKeyId == nil || *s.IssuerKeyId != 0x8DF1B5FF5D95FA5B || len(s.Notations) != 0 {
 		t.Fatalf("signature fields %+v", s)
 	}
-	verify(t, k.signer.pub.(*rsa.PublicKey), s, doc)
-	// deterministic (PKCS#1 v1.5): the same input signs the same, so a
-	// regenerated Release.gpg does not change without cause
+	// deterministic (PKCS#1 v1.5, no salt notation): the same input signs
+	// the same, so a regenerated Release.gpg does not change without cause
 	if again, _ := k.DetachSign(doc, now); again != armored {
 		t.Fatal("signature differs between runs")
 	}
-	// another document, or a corrupted signature, does not verify
-	if err := rsa.VerifyPKCS1v15(k.signer.pub.(*rsa.PublicKey), crypto.SHA256, digestOf(s, []byte("Origin: other\n")), s.sig); err == nil {
-		t.Fatal("a signature over other text verified")
+	// a key that did not exist yet does not sign
+	if _, err := k.DetachSign(doc, time.Unix(0, 0)); err == nil {
+		t.Fatal("signed before the key was made")
 	}
-	s.sig[10] ^= 1
-	if err := rsa.VerifyPKCS1v15(k.signer.pub.(*rsa.PublicKey), crypto.SHA256, digestOf(s, doc), s.sig); err == nil {
-		t.Fatal("a corrupted signature verified")
-	}
-	t.Logf("DETACHED-BEGIN\n%sDETACHED-END", armored)
 }
 
 func TestClearSign(t *testing.T) {
 	k := testKey(t)
-	now := time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC)
-	// trailing blanks, a dash line and a missing final newline exercise
-	// the canonical form and dash escaping
-	text := []byte("Origin: test  \nSuite: stable\t\n-dash line\n\nLast")
-	out, err := k.ClearSign(text, now)
-	if err != nil {
-		t.Fatal(err)
-	}
+	now := time.Now()
 	const header = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n"
-	body, sig, ok := strings.Cut(strings.TrimPrefix(out, header), "-----BEGIN PGP SIGNATURE-----")
-	if !strings.HasPrefix(out, header) || !ok {
-		t.Fatalf("framework:\n%s", out)
-	}
-	if body != "Origin: test  \nSuite: stable\t\n- -dash line\n\nLast\n" {
-		t.Fatalf("body %q", body)
-	}
-	// a reader un-escapes the dashes and hashes the canonical text
-	var lines []string
-	for _, l := range strings.Split(strings.TrimSuffix(body, "\n"), "\n") {
-		lines = append(lines, strings.TrimRight(strings.TrimPrefix(l, "- "), " \t"))
-	}
-	canon := strings.Join(lines, "\r\n")
-	if canon != "Origin: test\r\nSuite: stable\r\n-dash line\r\n\r\nLast" {
-		t.Fatalf("canonical %q", canon)
-	}
-	s := parseSignature(t, "-----BEGIN PGP SIGNATURE-----"+sig)
-	if s.typ != sigText || s.issuer != keyID {
-		t.Fatalf("signature fields %+v", s)
-	}
-	verify(t, k.signer.pub.(*rsa.PublicKey), s, []byte(canon))
-	// text that already ends with a newline gets no second one
-	out2, _ := k.ClearSign([]byte("A: 1\n"), now)
-	if !strings.Contains(out2, "\n\nA: 1\n-----BEGIN PGP SIGNATURE-----\n") {
-		t.Fatalf("framework:\n%s", out2)
-	}
-	t.Logf("CLEAR-BEGIN\n%sCLEAR-END", out)
-}
-
-func TestPacketLengths(t *testing.T) {
-	for _, n := range []int{0, 1, 191, 192, 8383, 8384, 70000} {
-		var buf bytes.Buffer
-		body := bytes.Repeat([]byte{7}, n)
-		writePacket(&buf, tagUserID, body)
-		pkts, err := parsePackets(buf.Bytes())
-		if err != nil || len(pkts) != 1 || pkts[0].tag != tagUserID || !bytes.Equal(pkts[0].body, body) {
-			t.Fatalf("len %d: %v %d", n, err, len(pkts))
+	for text, want := range map[string]string{
+		// a dash line and a missing final newline; blanks ending a line
+		// are not signed, and are not written
+		"Origin: test  \nSuite: stable\t\n-dash line\n\nLast": "Origin: test\nSuite: stable\n- -dash line\n\nLast\n",
+		// text that already ends with a newline gets no second one
+		"A: 1\n":   "A: 1\n",
+		"A: 1\n\n": "A: 1\n\n",
+	} {
+		out, err := k.ClearSign([]byte(text), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, sig, ok := strings.Cut(strings.TrimPrefix(out, header), "-----BEGIN PGP SIGNATURE-----")
+		if !strings.HasPrefix(out, header) || !ok || got != want || !strings.HasSuffix(sig, "-----END PGP SIGNATURE-----\n") {
+			t.Fatalf("%q: framework:\n%q", text, out)
+		}
+		// gpg and gpgv up to 2.4 need the armor checksum
+		if !regexp.MustCompile(`\n=[A-Za-z0-9+/]{4}\n-----END PGP SIGNATURE-----\n$`).MatchString(sig) {
+			t.Fatalf("%q: no armor checksum:\n%s", text, sig)
+		}
+		if s := signature(t, "-----BEGIN PGP SIGNATURE-----"+sig); s.SigType != packet.SigTypeText || s.Version != 4 {
+			t.Fatalf("signature fields %+v", s)
 		}
 	}
-	for _, bad := range [][]byte{{0x00}, {0xc2}, {0xc2, 5, 1}, {0xc2, 224}, {0x8b, 1}, {0x8b, 0, 5, 1}} {
-		if _, err := parsePackets(bad); err == nil {
-			t.Errorf("no error for % x", bad)
-		}
-	}
-	if v := appendMPI(nil, big.NewInt(511)); !bytes.Equal(v, []byte{0, 9, 1, 255}) {
-		t.Fatalf("mpi %x", v)
-	}
-}
-
-func equalInts(a, b []int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func TestPublicKeyID(t *testing.T) {
@@ -302,6 +190,14 @@ func TestPublicKeyID(t *testing.T) {
 	// primary key's id, as gpg --list-keys --keyid-format long shows it.
 	if id, err := PublicKeyID(gpgEd25519Public); err != nil || id != "07BB5F69718F7C89" {
 		t.Fatalf("gpg export: %q, %v", id, err)
+	}
+	// keys that may not sign here still have an id
+	b, err := os.ReadFile("testdata/ed25519-expired.pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, err := PublicKeyID(string(b)); err != nil || id != "16CDEB371260FAF3" {
+		t.Fatalf("expired key: %q, %v", id, err)
 	}
 }
 

@@ -17,11 +17,14 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	ber "github.com/go-asn1-ber/asn1-ber"
+	goldap "github.com/go-ldap/ldap/v3"
+
 	"commandcenter/internal/ldap"
-	"commandcenter/internal/ldap/ber"
 	"commandcenter/internal/ldap/ldaptest"
 	"commandcenter/internal/meta"
 )
@@ -58,28 +61,47 @@ func TestEscapeFilter(t *testing.T) {
 	if got := ldap.UserFilter("(&(objectClass=person)(uid={user}))", "*)(uid=*"); got != `(&(objectClass=person)(uid=\2a\29\28uid=\2a))` {
 		t.Fatalf("UserFilter = %q", got)
 	}
+	// Bytes over 0x7f are escaped too (go-ldap's EscapeFilter): a name that is
+	// not UTF-8 still makes a filter, of its very bytes.
+	if got, want := ldap.EscapeFilter("jü\xff"), `j\c3\bc\ff`; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if err := ldap.CheckFilter(ldap.UserFilter("(uid={user})", "\xff")); err != nil {
+		t.Fatalf("a name that is not UTF-8: %v", err)
+	}
 }
 
-func TestCompileFilter(t *testing.T) {
+func TestCheckFilter(t *testing.T) {
 	for _, ok := range []string{"(uid=x)", "(&(objectClass=person)(uid=x))", "(|(a=1)(b=2))", "(!(a=1))", "(cn=*)",
-		`(uid=\2a\29)`, "(&(objectClass=person)(|(uid=a)(mail=a@b))(!(disabled=TRUE)))"} {
-		if _, err := ldap.CompileFilter(ok); err != nil {
+		`(uid=\2a\29)`, "(&(objectClass=person)(|(uid=a)(mail=a@b))(!(disabled=TRUE)))", "(uid=)", "(cn=Jürgen)",
+		"(uid=a&b|c!)", strings.Repeat("(!", 16) + "(a=1)" + strings.Repeat(")", 16)} {
+		if err := ldap.CheckFilter(ok); err != nil {
 			t.Errorf("%s: %v", ok, err)
 		}
 	}
 	for _, bad := range []string{"", "uid=x", "(uid=x", "(uid=x))", "(uid=a*)", "(uid>=1)", "(&)", "(=x)",
-		`(uid=\2)`, `(uid=\zz)`, "(uid=x)(uid=y)", "(uid=(x)", strings.Repeat("(!", 40) + "(a=1)" + strings.Repeat(")", 40)} {
-		if _, err := ldap.CompileFilter(bad); err == nil {
+		`(uid=\2)`, `(uid=\zz)`, "(uid=x)(uid=y)", "(uid=(x)", strings.Repeat("(!", 40) + "(a=1)" + strings.Repeat(")", 40),
+		strings.Repeat("(!", 17) + "(a=1)" + strings.Repeat(")", 17),
+		// What go-ldap compiles and this client does not send.
+		"(uid<=1)", "(uid~=x)", "(uid:=x)", "(uid:dn:2.4.6.8.10:=x)", "(:dn:2.4.6.8.10:=x)", "(*=x)", "(uid=*a)",
+		"((uid=x))", "(&((uid=x)))", "(uid=a&(b)", "(uid=a(b)", "(u id=x)", "( uid=x)", "(uid(=x)", "(c\\6e=x)", "(=*)",
+		"(|)", "(!)", "(!(a=1)(b=2))", "(&(a=1) (b=2))",
+		// Not UTF-8 (go-ldap refuses it; an escape says the same).
+		"(cn=\xff)"} {
+		if err := ldap.CheckFilter(bad); err == nil {
 			t.Errorf("%q accepted", bad)
+		} else if !strings.HasPrefix(err.Error(), "ldap filter: ") {
+			t.Errorf("%q: %v", bad, err)
 		}
 	}
 	// The escaped injection compiles to one equality with the literal value.
-	f, err := ldap.CompileFilter(ldap.UserFilter("(uid={user})", "*)(uid=*"))
-	if err != nil {
+	f := ldap.UserFilter("(uid={user})", "*)(uid=*")
+	if err := ldap.CheckFilter(f); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(f, []byte("*)(uid=*")) {
-		t.Fatalf("literal value missing: %x", f)
+	p, err := goldap.CompileFilter(f)
+	if err != nil || p.Tag != goldap.FilterEqualityMatch || p.Children[1].Data.String() != "*)(uid=*" {
+		t.Fatalf("not one literal value: %v %v", p, err)
 	}
 }
 
@@ -230,6 +252,11 @@ func TestStartTLSAndLDAPS(t *testing.T) {
 
 // rawServer answers every connection with reply, then waits for the client.
 func rawServer(t *testing.T, reply []byte) string {
+	return rawServerHold(t, reply, true)
+}
+
+// rawServerHold is rawServer; without hold it closes the connection after the reply.
+func rawServerHold(t *testing.T, reply []byte, hold bool) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -246,64 +273,57 @@ func rawServer(t *testing.T, reply []byte) string {
 				defer c.Close()
 				c.SetDeadline(time.Now().Add(5 * time.Second))
 				r := bufio.NewReader(c)
-				ber.ReadElement(r, ber.MaxLen) // the request
+				ber.ReadPacket(r) // the request
 				c.Write(reply)
-				r.ReadByte()
+				if hold {
+					r.ReadByte()
+				}
 			}()
 		}
 	}()
 	return "ldap://" + ln.Addr().String()
 }
 
+// A broken answer to the service bind fails the login, within the timeout
+// (an answer for another message id is not one: the bind waits for its own).
 func TestMalformedResponses(t *testing.T) {
-	ctx := context.Background()
-	cases := map[string][]byte{
-		"oversized length":  {0x30, 0x84, 0x7f, 0xff, 0xff, 0xff},
-		"length over 4":     {0x30, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00},
-		"indefinite length": {0x30, 0x80, 0x00, 0x00},
-		"truncated":         {0x30, 0x10, 0x02, 0x01, 0x01},
-		"wrong id":          ber.TLV(0x30, ber.Int(0x02, 7), ber.TLV(0x61, ber.Int(0x0a, 0), ber.String(4, ""), ber.String(4, ""))),
-		"inner overrun":     {0x30, 0x05, 0x02, 0x09, 0x01, 0x61, 0x00},
-		"not a sequence":    {0x04, 0x01, 0x00},
-		"high tag":          {0x1f, 0x01, 0x00},
-		"bad result":        ber.TLV(0x30, ber.Int(0x02, 1), ber.TLV(0x61, ber.String(4, "x"))),
-	}
-	for name, reply := range cases {
+	s := ldaptest.New(t, nil)
+	seed(s)
+	cfg := config(s.URL("ldap"))
+	for name, mangle := range map[string]func(m *ber.Packet) []byte{
+		"truncated": func(m *ber.Packet) []byte { b := m.Bytes(); return b[:len(b)-2] },
+		"wrong id":  func(m *ber.Packet) []byte { return ldaptest.Message(7, m.Children[1]) },
+		"bad result": func(m *ber.Packet) []byte {
+			op := ber.Encode(ber.ClassApplication, ber.TypeConstructed, goldap.ApplicationBindResponse, nil, "")
+			op.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "x", ""))
+			return ldaptest.Message(1, op)
+		},
+		"not a message": func(*ber.Packet) []byte {
+			return ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "x", "").Bytes()
+		},
+		// Ignored one by one, but not without end: past 2 MiB the bind fails.
+		"a flood for another id": func(m *ber.Packet) []byte {
+			return bytes.Repeat(ldaptest.Message(7, ldaptest.Result(goldap.ApplicationBindResponse, 0, strings.Repeat("x", 1000))), 3000)
+		},
+		"over the message cap": func(m *ber.Packet) []byte {
+			return ldaptest.Message(1, ldaptest.Result(goldap.ApplicationBindResponse, 0, strings.Repeat("x", 1<<20)))
+		},
+	} {
 		t.Run(name, func(t *testing.T) {
-			url := rawServer(t, reply)
-			c, err := ldap.Dial(ctx, ldap.DialOptions{URL: url, Timeout: 2 * time.Second})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer c.Close()
+			s.SetMangle(mangle)
+			defer s.SetMangle(nil)
 			start := time.Now()
-			if err := c.Bind("cn=x", "pw"); err == nil {
+			_, err := (&ldap.Client{}).Authenticate(context.Background(), cfg, "alice", "alice-pw")
+			if err == nil {
 				t.Fatal("accepted")
 			}
-			if time.Since(start) > 3*time.Second {
-				t.Fatal("not bounded")
+			if took := time.Since(start); took > 3*time.Second {
+				t.Fatalf("not bounded: %v", took)
+			}
+			if strings.HasPrefix(name, "a flood") && !strings.Contains(err.Error(), "bytes") {
+				t.Fatalf("flood: %v", err)
 			}
 		})
-	}
-}
-
-func TestBERRoundTrip(t *testing.T) {
-	for _, v := range []int64{0, 1, 127, 128, 255, 256, 65535, 1 << 24, -1, -128, -129} {
-		_, c, rest, err := ber.Parse(ber.Int(ber.TagInteger, v))
-		if err != nil || len(rest) != 0 {
-			t.Fatal(err)
-		}
-		if got, err := ber.ParseInt(c); err != nil || got != v {
-			t.Fatalf("%d: got %d %v", v, got, err)
-		}
-	}
-	long := strings.Repeat("x", 70000)
-	_, c, _, err := ber.Parse(ber.String(ber.TagOctetString, long))
-	if err != nil || string(c) != long {
-		t.Fatal("long string")
-	}
-	if _, err := ber.ParseInt(make([]byte, 9)); err == nil {
-		t.Fatal("9-byte integer accepted")
 	}
 }
 
@@ -432,24 +452,18 @@ func TestDiagnose(t *testing.T) {
 	}
 }
 
-// searchReply builds LDAPMessages with id 1 for a raw server.
-func msg1(op []byte) []byte { return ber.TLV(0x30, ber.Int(0x02, 1), op) }
+// msg1 builds an LDAPMessage with id 1 (the first request's) for a raw server.
+func msg1(op *ber.Packet) []byte { return ldaptest.Message(1, op) }
 
 func searchDone() []byte {
-	return msg1(ber.TLV(0x65, ber.Int(0x0a, 0), ber.String(4, ""), ber.String(4, "")))
+	return msg1(ldaptest.Result(goldap.ApplicationSearchResultDone, 0, ""))
 }
 
-func entryMsg(dn string, attrs ...[]byte) []byte {
-	return msg1(ber.TLV(0x64, ber.String(4, dn), ber.TLV(0x30, attrs...)))
+func entryMsg(dn string, attrs ...*ber.Packet) []byte {
+	return msg1(ldaptest.SearchEntry(dn, attrs...))
 }
 
-func attr(name string, vals ...string) []byte {
-	var vs [][]byte
-	for _, v := range vals {
-		vs = append(vs, ber.String(4, v))
-	}
-	return ber.TLV(0x30, ber.String(4, name), ber.TLV(0x31, vs...))
-}
+func attr(name string, vals ...string) *ber.Packet { return ldaptest.Attribute(name, vals...) }
 
 func rawSearch(t *testing.T, reply []byte, attrs ...string) ([]ldap.Entry, error) {
 	t.Helper()
@@ -476,11 +490,11 @@ func TestOversizedMessageRejected(t *testing.T) {
 	big := append(entryMsg("uid=a,dc=x", attr("uid", strings.Repeat("x", 2<<20))), searchDone()...)
 	var err error
 	n := allocated(func() { _, err = rawSearch(t, big, "uid") })
-	if err == nil || !errors.Is(err, ber.ErrTooLong) {
+	if err == nil || !strings.Contains(err.Error(), "greater than maximum 1048576") {
 		t.Fatalf("oversized message: %v", err)
 	}
 	t.Logf("allocated %d bytes", n)
-	if n > 1<<20 {
+	if n > 1<<20 && !raceEnabled {
 		t.Fatalf("allocated %d bytes for a refused message", n)
 	}
 }
@@ -495,11 +509,14 @@ func TestHighCardinalityEntryRejected(t *testing.T) {
 		t.Fatal("450k values accepted")
 	}
 	t.Logf("allocated %d bytes", n)
-	if n > 10<<20 {
+	// go-ldap's decoder builds the whole message, a packet of some 170 bytes
+	// per value, before the count refuses it: about 150 MiB for this one, at
+	// most the message cap (1 MiB) over 2 bytes a value.
+	if n > 256<<20 && !raceEnabled {
 		t.Fatalf("allocated %d bytes", n)
 	}
 	// Too many attributes.
-	var attrs [][]byte
+	var attrs []*ber.Packet
 	for i := 0; i < 65; i++ {
 		attrs = append(attrs, attr(fmt.Sprintf("a%d", i), "v"))
 	}
@@ -510,14 +527,6 @@ func TestHighCardinalityEntryRejected(t *testing.T) {
 	vals = make([]string, 2000)
 	if _, err := rawSearch(t, append(entryMsg("uid=a,dc=x", attr("junk", vals...)), searchDone()...), "uid"); err == nil {
 		t.Fatal("2000 unrequested values accepted")
-	}
-	// Children caps the number of elements.
-	many := make([]byte, 0, 5000*2)
-	for i := 0; i < 5000; i++ {
-		many = append(many, 0x04, 0x00)
-	}
-	if _, err := ber.Children(many); err == nil {
-		t.Fatal("Children: 5000 elements accepted")
 	}
 }
 
@@ -533,7 +542,7 @@ func TestOnlyRequestedAttributesKept(t *testing.T) {
 }
 
 func TestSearchReferenceIgnored(t *testing.T) {
-	ref := msg1(ber.TLV(0x73, ber.String(4, "ldap://elsewhere/dc=x")))
+	ref := msg1(ldaptest.Reference("ldap://elsewhere/dc=x"))
 	reply := append(append(ref, entryMsg("uid=a,dc=x", attr("uid", "a"))...), searchDone()...)
 	es, err := rawSearch(t, reply, "uid")
 	if err != nil || len(es) != 1 || es[0].DN != "uid=a,dc=x" {
@@ -541,11 +550,20 @@ func TestSearchReferenceIgnored(t *testing.T) {
 	}
 }
 
+// A notice of disconnection (message id 0) answers nothing: with the close
+// that follows it the search fails at once, and without one at the timeout.
 func TestNoticeOfDisconnection(t *testing.T) {
-	notice := ber.TLV(0x30, ber.Int(0x02, 0), ber.TLV(0x78, ber.Int(0x0a, 52), ber.String(4, ""), ber.String(4, "bye"),
-		ber.String(0x8a, "1.3.6.1.4.1.1466.20036")))
-	if _, err := rawSearch(t, notice, "uid"); err == nil || !strings.Contains(err.Error(), "closed") {
-		t.Fatalf("notice of disconnection: %v", err)
+	for _, hold := range []bool{false, true} {
+		c, err := ldap.Dial(context.Background(), ldap.DialOptions{URL: rawServerHold(t, ldaptest.Notice(), hold), Timeout: time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = c.Search(ldap.SearchRequest{BaseDN: "dc=x", Filter: "(uid=a)", Attributes: []string{"uid"}, SizeLimit: 2})
+		c.Close()
+		if took := time.Since(start); err == nil || took > 2*time.Second || !hold && took > 500*time.Millisecond {
+			t.Errorf("hold %v: %v after %v", hold, err, took)
+		}
 	}
 }
 
@@ -735,11 +753,12 @@ func TestGroupFilterEscapes(t *testing.T) {
 		if w := "(&(objectClass=posixGroup)(cn=*)(memberUid=" + want + "))"; got != w {
 			t.Errorf("%q: %s, want %s", name, got, w)
 		}
-		b, err := ldap.CompileFilter(got)
-		if err != nil {
+		if err := ldap.CheckFilter(got); err != nil {
 			t.Errorf("%q: %v", name, err)
-		} else if name != "${dn}" && !bytes.Contains(b, []byte(name)) {
-			t.Errorf("%q does not stay one literal value: %x", name, b)
+		}
+		p, err := goldap.CompileFilter(got)
+		if err != nil || len(p.Children) != 3 || p.Children[2].Children[1].Data.String() != name {
+			t.Errorf("%q does not stay one literal value: %v %v", name, p, err)
 		}
 	}
 	// The format's own text and a DN are one value with the name; the class
@@ -899,12 +918,13 @@ func TestGroupSearchBounded(t *testing.T) {
 		t.Errorf("past the size limit: %d entries, %v", len(es), err)
 	}
 	// References do not go on for ever.
-	ref := msg1(ber.TLV(0x73, ber.String(4, "ldap://elsewhere/dc=x")))
+	ref := msg1(ldaptest.Reference("ldap://elsewhere/dc=x"))
 	if _, err := search(bytes.Repeat(ref, 100), 10); err == nil || !strings.Contains(err.Error(), "too many") {
 		t.Errorf("references: %v", err)
 	}
 	// Few entries, each just under the message cap, kept whole: stopped at
-	// the bytes of the search, and what it held is a few MiB.
+	// the bytes the search may read (4 MiB). go-ldap's decoder copies a value
+	// at each level of the message: about 13 times what it reads.
 	big := append(bytes.Repeat(entryMsg("cn=big,dc=x", attr("cn", strings.Repeat("x", 900<<10))), 60), searchDone()...)
 	n := allocated(func() {
 		if _, err = search(big, 1000); err == nil || !strings.Contains(err.Error(), "bytes") {
@@ -912,7 +932,7 @@ func TestGroupSearchBounded(t *testing.T) {
 		}
 	})
 	t.Logf("allocated %d bytes", n)
-	if n > 40<<20 { // about 15 MiB, 27 with the race detector; twice what was offered without the bound
+	if n > 80<<20 && !raceEnabled { // about 54 MiB
 		t.Errorf("allocated %d bytes of the %d offered", n, len(big))
 	}
 }
@@ -950,6 +970,115 @@ func TestDiagnoseStaticGroups(t *testing.T) {
 		if last.Step != "groups" || !last.OK || !strings.Contains(last.Detail, "found under ou=groups,dc=example,dc=org: [team, cn=team,") ||
 			!strings.Contains(last.Detail, "roles: [deployer]") {
 			t.Errorf("%+v", steps)
+		}
+	}
+}
+
+// Several entries of many small values in one search, each under the message
+// cap: go-ldap decodes some of them at once (it reads ahead of what it hands
+// out), each costing far more memory than its bytes. The search is refused at
+// the first entry over 1024 values of one attribute, and what it costs is
+// bounded by the 4 MiB the search may read: the worst case of one connection.
+func TestSeveralLargeEntriesInOneSearch(t *testing.T) {
+	vals := make([]string, 450_000) // ~900 KiB of empty values
+	one := entryMsg("cn=g,dc=x", attr("cn", vals...))
+	reply := append(bytes.Repeat(one, 5), searchDone()...)
+	var err error
+	n := allocated(func() {
+		c, derr := ldap.Dial(context.Background(), ldap.DialOptions{URL: rawServer(t, reply), Timeout: 5 * time.Second})
+		if derr != nil {
+			t.Fatal(derr)
+		}
+		defer c.Close()
+		_, err = c.Search(ldap.SearchRequest{BaseDN: "dc=x", Filter: "(cn=*)", Attributes: []string{"cn"}, SizeLimit: 1000})
+	})
+	if err == nil || !strings.Contains(err.Error(), "more than 1024 values") && !strings.Contains(err.Error(), "bytes") {
+		t.Fatalf("five entries of 450k values: %v", err)
+	}
+	t.Logf("allocated %d bytes for %d offered: %v", n, len(reply), err)
+	if n > 512<<20 && !raceEnabled { // about 180 MB
+		t.Fatalf("allocated %d bytes", n)
+	}
+	// Entries within every per-entry bound (64 attributes of 1000 values)
+	// stop at the bytes of the search.
+	var attrs []*ber.Packet
+	for i := range 64 {
+		attrs = append(attrs, attr(fmt.Sprintf("a%d", i), slices.Repeat([]string{"fourteen-bytes"}, 1000)...))
+	}
+	reply = append(bytes.Repeat(entryMsg("cn=g,dc=x", attrs...), 6), searchDone()...)
+	n = allocated(func() { _, err = rawSearchLimit(t, reply, 1000, "a0") })
+	if err == nil || !strings.Contains(err.Error(), "bytes") {
+		t.Fatalf("six entries of 64000 values: %v", err)
+	}
+	t.Logf("allocated %d bytes for %d offered", n, len(reply))
+	if n > 512<<20 && !raceEnabled { // about 290 MB: 4 MiB read, some 70 times that
+		t.Fatalf("allocated %d bytes", n)
+	}
+}
+
+func rawSearchLimit(t *testing.T, reply []byte, limit int, attrs ...string) ([]ldap.Entry, error) {
+	t.Helper()
+	c, err := ldap.Dial(context.Background(), ldap.DialOptions{URL: rawServer(t, reply), Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	return c.Search(ldap.SearchRequest{BaseDN: "dc=x", Filter: "(uid=a)", Attributes: attrs, SizeLimit: limit})
+}
+
+// At most four LDAP connections are open at once in the process: a fifth
+// waits for one of them to close, and a caller that leaves while it waits
+// gets its context's error at once, without contacting the directory.
+func TestConnectionsBounded(t *testing.T) {
+	s := ldaptest.New(t, nil)
+	seed(s)
+	cfg := config(s.URL("ldap"))
+	cfg.TimeoutSeconds = 10
+	entered, gate := make(chan struct{}, 8), make(chan struct{})
+	s.SetSearchHook(func(string) int64 { entered <- struct{}{}; <-gate; return -1 })
+	open := sync.OnceFunc(func() { close(gate) })
+	defer open() // also when the test fails: the server waits for its connections
+	cl := &ldap.Client{}
+	done := make(chan error, 8)
+	find := func() { _, err := cl.Find(context.Background(), cfg, "alice"); done <- err }
+	for range 4 {
+		go find()
+	}
+	for range 4 {
+		<-entered
+	}
+	go find() // the fifth
+	time.Sleep(200 * time.Millisecond)
+	if d := s.Dials(); d != 4 {
+		t.Fatalf("%d connections while four are open", d)
+	}
+	left, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := cl.Authenticate(left, cfg, "alice", "alice-pw"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("waiting past the deadline: %v", err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("waited %v past a 100ms deadline", took)
+	}
+	if steps := cl.Diagnose(left, cfg, "", ""); len(steps) == 0 || steps[len(steps)-1].OK {
+		t.Errorf("diagnose past the deadline: %+v", steps)
+	}
+	if d := s.Dials(); d != 4 {
+		t.Fatalf("%d connections while four are open", d)
+	}
+	gate <- struct{}{} // one of the four finishes: the fifth goes on
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	if d := s.Dials(); d != 5 {
+		t.Fatalf("%d connections after one closed", d)
+	}
+	open()
+	for range 4 {
+		if err := <-done; err != nil {
+			t.Error(err)
 		}
 	}
 }
