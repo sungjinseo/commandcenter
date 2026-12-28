@@ -35,7 +35,7 @@ for t in "${targets[@]}"; do
   pkg="${t%:*}" name="${t#*:}"
   echo "=== $pkg $name (${secs}s)"
   # "go test -fuzz" with no matching target passes silently: a renamed one must fail.
-  if ! "${go[@]}" test -list="^${name}\$" "./${pkg}" | tr -d '\r' | grep -qx "$name"; then
+  if ! "${go[@]}" test -list="^${name}\$" "./${pkg}" | tr -d '\r' | grep -x "$name" >/dev/null; then
     echo "no fuzz target $name in $pkg" >&2
     failed+=("$t")
     continue

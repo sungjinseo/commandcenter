@@ -494,7 +494,7 @@ func TestOversizedMessageRejected(t *testing.T) {
 		t.Fatalf("oversized message: %v", err)
 	}
 	t.Logf("allocated %d bytes", n)
-	if n > 1<<20 {
+	if n > 1<<20 && !raceEnabled {
 		t.Fatalf("allocated %d bytes for a refused message", n)
 	}
 }
@@ -512,7 +512,7 @@ func TestHighCardinalityEntryRejected(t *testing.T) {
 	// go-ldap's decoder builds the whole message, a packet of some 170 bytes
 	// per value, before the count refuses it: about 150 MiB for this one, at
 	// most the message cap (1 MiB) over 2 bytes a value.
-	if n > 256<<20 {
+	if n > 256<<20 && !raceEnabled {
 		t.Fatalf("allocated %d bytes", n)
 	}
 	// Too many attributes.
@@ -932,7 +932,7 @@ func TestGroupSearchBounded(t *testing.T) {
 		}
 	})
 	t.Logf("allocated %d bytes", n)
-	if n > 80<<20 { // about 54 MiB
+	if n > 80<<20 && !raceEnabled { // about 54 MiB
 		t.Errorf("allocated %d bytes of the %d offered", n, len(big))
 	}
 }
@@ -996,7 +996,7 @@ func TestSeveralLargeEntriesInOneSearch(t *testing.T) {
 		t.Fatalf("five entries of 450k values: %v", err)
 	}
 	t.Logf("allocated %d bytes for %d offered: %v", n, len(reply), err)
-	if n > 512<<20 { // about 180 MB
+	if n > 512<<20 && !raceEnabled { // about 180 MB
 		t.Fatalf("allocated %d bytes", n)
 	}
 	// Entries within every per-entry bound (64 attributes of 1000 values)
@@ -1011,7 +1011,7 @@ func TestSeveralLargeEntriesInOneSearch(t *testing.T) {
 		t.Fatalf("six entries of 64000 values: %v", err)
 	}
 	t.Logf("allocated %d bytes for %d offered", n, len(reply))
-	if n > 512<<20 { // about 290 MB: 4 MiB read, some 70 times that
+	if n > 512<<20 && !raceEnabled { // about 290 MB: 4 MiB read, some 70 times that
 		t.Fatalf("allocated %d bytes", n)
 	}
 }
