@@ -20,6 +20,7 @@
   <a href="#features">Features</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#moving-off-nexus">Moving off Nexus</a> ·
+  <a href="docs/user-manual.md">User manual (Korean)</a> ·
   <a href="docs/guide.md">Operations guide (Korean)</a> ·
   <a href="#status-and-limits">Status</a>
 </p>
@@ -34,7 +35,7 @@ Everything an in-house package repository needs, in one binary, with no editions
 - **The same operating model.** hosted, proxy and group repositories, users, roles and privileges, cleanup policies, scheduled tasks, blob stores: nothing to relearn.
 - **Nexus REST API compatibility and a migration tool.** `/service/rest/v1` offers the same paths and JSON field names for what scripts and tools use. Jenkins's `nexusArtifactUploader` and Nexus Platform plugin (`nexusPublisher`, the tag and staging steps), Gradle, Maven, sbt and the Terraform provider `datadrivers/nexus` are run against it in `test/compat/`. There is no Groovy script API, so tools built on it (nexus3-cli's repository and file commands) do not work. `import-nexus -config` moves the configuration and the content of hosted repositories.
 - **Small.** One Go binary without CGO. It runs in a 128 MiB container; the load test peaks at 46 MiB RSS.
-- **No editions.** LDAP, OIDC (SSO), SAML, Crowd, user tokens, S3, Azure and Google Cloud Storage blob stores, staging and tags, group blob stores, retain-N cleanup, pull replication, export and import, database reconcile, configuration as code and active-active high availability are all included, under MIT or Apache-2.0 at your option.
+- **No editions.** LDAP, OIDC (SSO), SAML, Crowd, user tokens, S3, Azure and Google Cloud Storage blob stores, staging and tags, group blob stores, retain-N cleanup, pull replication, export and import, database reconcile, configuration as code, an S3-compatible API and active-active high availability are all included, under MIT or Apache-2.0 at your option.
 
 ## Formats
 
@@ -70,11 +71,12 @@ Known limits per format are listed under [limitations](docs/guide.md#제한-사�
 ## Features
 
 - **Web UI**: browse, search, upload, component metadata (dependencies, licenses), and administration of repositories, users, roles, realms, blob stores and tasks. Korean and English, light and dark, embedded in the binary so it works offline.
-- **Authentication and authorization**: local users, roles with per-repository privileges (browse, read, add, edit, delete), API tokens, **LDAP** (standard-library client), **OIDC** (Keycloak, Gitea, GitHub and others, with group-to-role mapping), Docker token auth.
+- **Authentication and authorization**: local users, roles with per-repository privileges (browse, read, add, edit, delete), API tokens, **LDAP**, **OIDC** (Keycloak, Gitea, GitHub and others, with group-to-role mapping), Docker token auth.
 - **SSO and external directories**: OIDC, SAML 2.0 (signed and encrypted assertions verified), Atlassian Crowd and reverse-proxy header (RUT) realms, with group-to-role mapping and default roles for every signed-in user.
 - **User tokens**: a name code and pass code pair that replaces the user name and password (expiry, and an option to accept only tokens on repository endpoints).
 - **Operational visibility**: per-repository requests, error rate, latency, upstream failures and cache hit rate; request trends, activity log, health checks, log viewer, failure e-mails.
 - **Storage**: file or **S3-compatible** blob stores (several at once), content-addressed deduplication, blob GC. Metadata in **PostgreSQL**.
+- **S3-compatible API**: raw hosted repositories serve as S3 buckets (separate port, AWS Signature V4, multipart, presigned URLs). Tested with the AWS CLI, boto3, rclone, restic, Velero and CloudNativePG (barman-cloud) backups. Users create their own S3 access keys in the web UI.
 - **Blob store groups and S3 failover**: several file or S3 stores as one store (round robin, read-only members, draining a member), soft quotas, read failover to replica buckets, SSE-S3 and SSE-KMS.
 - **Housekeeping**: cleanup policies (age, last download, name pattern), scheduled and maintenance tasks (blob verification, Maven snapshot purge, metadata rebuild, temp file sweep), per-repository online/offline.
 - **Cleanup retain-N**: keep the newest N versions of each component by each format's own version order, exclusion patterns, and a preview (CSV) before saving.
@@ -149,7 +151,7 @@ Open `http://localhost:8081/` and sign in as `admin`.
 
 ### Client setup
 
-Each repository's "usage" tab shows copy-ready client configuration (Maven `settings.xml`, `.npmrc`, `pip.conf`, `GOPROXY`, Cargo `config.toml`, `docker login`, `helm repo add`, `.repo` files). The full list is in the guide under [포맷별 클라이언트 설정](docs/guide.md#포맷별-클라이언트-설정).
+Each repository's "client setup" panel shows copy-ready client configuration (Maven `settings.xml`, `.npmrc`, `pip.conf`, `GOPROXY`, Cargo `config.toml`, `docker login`, `helm repo add`, `.repo` files). First-time users can start with the [user manual](docs/user-manual.md) (Korean). The full list is in the guide under [포맷별 클라이언트 설정](docs/guide.md#포맷별-클라이언트-설정).
 
 ## Moving off Nexus
 
@@ -172,7 +174,7 @@ Details: [Nexus에서 이전하기](docs/guide.md#nexus에서-이전하기) and 
 - Terminate TLS at the Ingress or reverse proxy and set `baseURL` to the `https://` address.
 - Turn off anonymous read (`anonymousRead`) for internal use; give CI API tokens, not passwords.
 - Set a key for stored secrets (SMTP, LDAP, OIDC, Crowd, SAML, remote credentials, S3) with `COMMANDCENTER_SECRET_KEY` or `secretKeyFile`, and keep it apart from backups.
-- Metadata lives in PostgreSQL (13 or newer). Keep the PostgreSQL that the chart or compose file runs on block storage, and at production scale use a replicated PostgreSQL or a managed service. To run several nodes (active-active), give them all the same PostgreSQL database and shared storage (ReadWriteMany).
+- Metadata lives in PostgreSQL (13 or newer). Keep the PostgreSQL that the chart or compose file runs on block storage, and at production scale use a replicated PostgreSQL or a managed service. To run several nodes (active-active), give them all the same PostgreSQL database, and keep blobs on shared storage (ReadWriteMany) or, in replication mode, on each node's own disk.
 - A 60-second stop grace period (already in the chart and compose file), regular backups (`pg_dump` and the blobs), and a backup before every upgrade. Downgrades are not supported.
 
 The full list is under [프로덕션 배포](docs/guide.md#프로덕션-배포).
@@ -199,14 +201,17 @@ The default container limit is 128 MiB (`GOMEMLIMIT=80MiB`).
 
 ## Status and limits
 
-- Active-active: several nodes share the same PostgreSQL database and shared storage (ReadWriteMany). More nodes add availability and read capacity, not write throughput (writes are serialized in the database).
+- Active-active: several nodes share the same PostgreSQL database and keep blobs in one of two ways. More nodes add availability and read capacity, not write throughput (writes are serialized in the database).
+  - **Shared storage**: every node mounts one `dataDir` on ReadWriteMany storage (NFS, CephFS).
+  - **Replication mode** (since 0.7.0): three or more nodes each keep every blob on their own block disk and replicate to each other. No shared filesystem is needed, which suits three VMs replacing MinIO as an S3 store. New installations only; on Kubernetes it is for testing ([replication mode](docs/guide.md#공유-스토리지-없이복제-모드), Korean).
 - The Nexus REST API covers repositories, components, assets, search, status, blob stores, cleanup policies, tasks, tags, staging and user tokens. User and role writes and the script API are not available.
 - Known limitations are listed in the guide ([제한 사항](docs/guide.md#제한-사항)); every release's fixes and changes are in the [CHANGELOG](CHANGELOG.md).
 - Report bugs as issues and security problems privately per the [security policy](SECURITY.md).
 
 ## Documentation
 
-- [Operations guide](docs/guide.md) (Korean): installation, Kubernetes, production deployment, configuration reference, authentication, LDAP, OIDC, SAML and Crowd, blob stores, per-format client setup, backup and upgrade, Nexus migration and the compatibility API
+- [User manual](docs/user-manual.md) (Korean): for first-time users. Signing in, choosing a repository, tokens, connecting Maven, Gradle, npm, PyPI, Docker, Helm, Go and raw, web upload, search and delete, S3 tools, common errors
+- [Operations guide](docs/guide.md) (Korean): installation, Kubernetes, production deployment, high availability and replication mode, configuration reference, authentication, LDAP, OIDC, SAML and Crowd, blob stores, the S3-compatible API, per-format client setup, backup and upgrade, Nexus migration and the compatibility API
 - [Helm chart](deploy/helm/commandcenter) · [Kubernetes reference manifest](deploy/kubernetes/commandcenter.yaml)
 - [CHANGELOG](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security policy](SECURITY.md) · [Attribution](ATTRIBUTION.md)
 

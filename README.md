@@ -20,6 +20,7 @@
   <a href="#기능">기능</a> ·
   <a href="#빠른-시작">빠른 시작</a> ·
   <a href="#nexus에서-갈아타기">Nexus에서 갈아타기</a> ·
+  <a href="docs/user-manual.md">사용자 매뉴얼</a> ·
   <a href="docs/guide.md">운영 가이드</a> ·
   <a href="#현황과-제한">현황</a>
 </p>
@@ -34,7 +35,7 @@
 - **같은 운영 모델.** hosted · proxy · group, 사용자 · 역할 · 권한, Cleanup 정책, 예약 작업, blob store. Nexus를 써 본 사람에게 설명이 필요 없는 구조입니다.
 - **Nexus REST API 호환과 이전 도구.** `/service/rest/v1`이 스크립트와 도구가 쓰는 경로와 JSON 필드를 같은 이름으로 제공합니다. Jenkins의 `nexusArtifactUploader`와 Nexus Platform 플러그인(`nexusPublisher`, 태그·스테이징 단계), Gradle, Maven, sbt, Terraform provider `datadrivers/nexus`는 실제로 돌려 확인했습니다. Nexus의 Groovy 스크립트 API는 없으므로 그 API에 기대는 도구(nexus3-cli의 저장소·파일 명령 등)는 쓸 수 없습니다. `import-nexus -config`가 설정과 hosted 저장소 내용을 옮겨 줍니다.
 - **작습니다.** CGO 없는 Go 바이너리 하나. 128 MiB 컨테이너에서 돌고, 부하 테스트 최대 RSS는 46 MiB입니다.
-- **에디션이 없습니다.** LDAP, OIDC(SSO), SAML, Crowd, 사용자 토큰, S3 · Azure · Google Cloud Storage blob store, 스테이징 · 태그, blob store 그룹, retain 정리, 풀 복제, 내보내기 · 가져오기, DB 복구, 구성 코드화, active-active 고가용성까지 전부 들어 있고, 라이선스는 MIT 또는 Apache-2.0 중 고르면 됩니다.
+- **에디션이 없습니다.** LDAP, OIDC(SSO), SAML, Crowd, 사용자 토큰, S3 · Azure · Google Cloud Storage blob store, 스테이징 · 태그, blob store 그룹, retain 정리, 풀 복제, 내보내기 · 가져오기, DB 복구, 구성 코드화, S3 호환 API, active-active 고가용성까지 전부 들어 있고, 라이선스는 MIT 또는 Apache-2.0 중 고르면 됩니다.
 
 ## 지원 포맷
 
@@ -70,11 +71,12 @@
 ## 기능
 
 - **웹 UI**: 둘러보기, 검색, 업로드, 컴포넌트 메타데이터(의존성·라이선스), 저장소 · 사용자 · 역할 · Realm · Blob store · 작업 관리. 한국어 · 영어, 라이트 · 다크. 바이너리에 내장되어 폐쇄망에서도 뜹니다.
-- **인증과 권한**: 로컬 사용자, 역할과 저장소별 권한(browse · read · add · edit · delete), API 토큰, **LDAP**(표준 라이브러리 구현), **OIDC**(Keycloak · Gitea · GitHub 등, 그룹→역할 매핑), Docker 토큰 인증.
+- **인증과 권한**: 로컬 사용자, 역할과 저장소별 권한(browse · read · add · edit · delete), API 토큰, **LDAP**, **OIDC**(Keycloak · Gitea · GitHub 등, 그룹→역할 매핑), Docker 토큰 인증.
 - **SSO와 외부 디렉터리**: OIDC, SAML 2.0(서명·암호화된 assertion 검증), Atlassian Crowd, 리버스 프록시 헤더(RUT) Realm. 그룹 → 역할 매핑과 로그인한 모든 사용자에게 주는 기본 역할.
 - **사용자 토큰**: 사용자 이름·비밀번호 대신 쓰는 이름 코드·패스 코드 한 쌍(만료, 저장소 접근에 토큰만 받기).
 - **운영 가시성**: 저장소별 요청 수 · 오류율 · 응답 시간 · 원격 실패 · 캐시 적중률, 요청 추이, 활동 로그, 상태 점검, 로그 뷰어, 실패 알림 메일.
 - **스토리지**: 파일 또는 **S3 호환** blob store(여러 개), 내용 주소 저장으로 중복 제거, blob GC. 메타데이터는 **PostgreSQL**.
+- **S3 호환 API**: raw hosted 저장소를 S3 버킷으로 씁니다(별도 포트, AWS Signature V4, 멀티파트, 미리 서명된 URL). aws CLI · boto3 · rclone · restic · Velero · CloudNativePG(barman-cloud) 백업을 실제로 돌려 확인했습니다. 사용자별 S3 액세스 키는 웹 UI에서 만듭니다.
 - **Blob store 그룹과 S3 장애 조치**: 파일·S3 store 여러 개를 한 store로 묶기(라운드 로빈, 읽기 전용 멤버, 멤버 비우기), 소프트 쿼터, 복제 버킷으로 읽기 장애 조치, SSE-S3 · SSE-KMS.
 - **정리와 자동화**: Cleanup 정책(나이 · 마지막 다운로드 · 이름 패턴), 예약 작업과 유지보수 작업(blob 검증, Maven 스냅샷 정리, 메타데이터 재생성, 임시 파일 정리), 저장소 Online/Offline 전환.
 - **Cleanup 버전 유지**: 컴포넌트마다 최신 N개 버전을 포맷별 버전 규칙으로 남기기(retain), 제외 패턴, 저장 전 미리보기(CSV).
@@ -149,7 +151,7 @@ docker compose up -d                   # PostgreSQL과 Command Center
 
 ### 클라이언트 설정
 
-저장소 화면의 "사용법" 탭이 포맷별 설정(Maven `settings.xml`, `.npmrc`, `pip.conf`, `GOPROXY`, Cargo `config.toml`, `docker login`, `helm repo add`, `.repo` 파일)을 복사할 수 있는 형태로 보여 줍니다. 전체 목록은 [포맷별 클라이언트 설정](docs/guide.md#포맷별-클라이언트-설정)에 있습니다.
+저장소 화면의 "클라이언트 설정"이 포맷별 설정(Maven `settings.xml`, `.npmrc`, `pip.conf`, `GOPROXY`, Cargo `config.toml`, `docker login`, `helm repo add`, `.repo` 파일)을 복사할 수 있는 형태로 보여 줍니다. 처음 쓰는 사람은 [사용자 매뉴얼](docs/user-manual.md)부터 보세요. 전체 포맷 목록은 [포맷별 클라이언트 설정](docs/guide.md#포맷별-클라이언트-설정)에 있습니다.
 
 ## Nexus에서 갈아타기
 
@@ -172,7 +174,7 @@ docker compose up -d                   # PostgreSQL과 Command Center
 - TLS는 Ingress나 리버스 프록시에서 끝내고 `baseURL`을 `https://` 주소로 둡니다.
 - 사내 전용이면 익명 읽기(`anonymousRead`)를 끕니다. CI에는 비밀번호 대신 API 토큰을 줍니다.
 - 저장된 비밀값(SMTP · LDAP · OIDC · Crowd · SAML · 원격 인증 · S3)을 암호화하는 키(`COMMANDCENTER_SECRET_KEY` 또는 `secretKeyFile`)를 두고 백업과 따로 보관합니다.
-- 메타데이터는 PostgreSQL(13 이상)에 둡니다. 차트·compose가 띄우는 PostgreSQL은 블록 스토리지에 두고, 운영 규모에서는 복제 구성된 PostgreSQL이나 관리형 서비스를 씁니다. 여러 대를 함께(active-active) 띄우려면 모든 노드가 같은 PostgreSQL DB와 공유 스토리지(ReadWriteMany)를 씁니다.
+- 메타데이터는 PostgreSQL(13 이상)에 둡니다. 차트·compose가 띄우는 PostgreSQL은 블록 스토리지에 두고, 운영 규모에서는 복제 구성된 PostgreSQL이나 관리형 서비스를 씁니다. 여러 대를 함께(active-active) 띄우려면 모든 노드가 같은 PostgreSQL DB를 쓰고, blob은 공유 스토리지(ReadWriteMany)에 두거나 복제 모드로 노드마다 자기 디스크에 둡니다.
 - 중지 대기 시간 60초(차트와 compose에 들어 있음), 정기 백업(`pg_dump`와 blob), 업그레이드 전 백업. 다운그레이드는 지원하지 않습니다.
 
 전체 목록은 [프로덕션 배포](docs/guide.md#프로덕션-배포)에 있습니다.
@@ -199,14 +201,17 @@ docker compose up -d                   # PostgreSQL과 Command Center
 
 ## 현황과 제한
 
-- 여러 대를 함께 띄우는 active-active 구성을 지원합니다. 모든 노드가 같은 PostgreSQL DB와 공유 스토리지(ReadWriteMany)를 씁니다. 쓰기는 DB에서 하나씩 처리되므로 늘어나는 것은 가용성과 읽기 처리량입니다.
+- 여러 대를 함께 띄우는 active-active 구성을 지원합니다. 모든 노드가 같은 PostgreSQL DB를 쓰고, blob은 두 방식 중 하나로 둡니다. 쓰기는 DB에서 하나씩 처리되므로 늘어나는 것은 가용성과 읽기 처리량입니다.
+  - **공유 스토리지**: 모든 노드가 `dataDir` 하나를 ReadWriteMany(NFS, CephFS)로 마운트합니다.
+  - **복제 모드**(0.7.0부터): 노드 3대 이상이 각자 블록 디스크에 blob 전체를 두고 서로 복제합니다. 공유 파일시스템이 필요 없어 VM 3대로 MinIO를 대신하는 S3 저장소에 맞습니다. 새 설치만 되며, Kubernetes에서는 시험용입니다([복제 모드](docs/guide.md#공유-스토리지-없이복제-모드)).
 - Nexus REST API는 저장소 · 컴포넌트 · 자산 · 검색 · 상태 · blob store · Cleanup 정책 · 작업 · 태그 · 스테이징 · 사용자 토큰 엔드포인트를 지원합니다. 사용자 · 역할 쓰기, 스크립트 API는 없습니다.
 - 알려진 제한은 [제한 사항](docs/guide.md#제한-사항), 릴리스마다 고친 것과 바뀐 것은 [CHANGELOG](CHANGELOG.md)에 있습니다.
 - 버그는 이슈로, 보안 문제는 [보안 정책](SECURITY.md)대로 비공개로 알려 주세요.
 
 ## 문서
 
-- [운영 가이드](docs/guide.md): 설치, Kubernetes, 프로덕션 배포, 설정 레퍼런스, 인증 · 권한, LDAP · OIDC · SAML · Crowd, blob store, 포맷별 설정, 백업과 업그레이드, Nexus 이전과 호환 API
+- [사용자 매뉴얼](docs/user-manual.md): 처음 쓰는 사람을 위한 안내. 로그인, 저장소 고르기, 토큰, Maven · Gradle · npm · PyPI · Docker · Helm · Go · raw 연결, 웹 업로드, 검색과 삭제, S3 도구, 자주 나는 오류
+- [운영 가이드](docs/guide.md): 설치, Kubernetes, 프로덕션 배포, 고가용성과 복제 모드, 설정 레퍼런스, 인증 · 권한, LDAP · OIDC · SAML · Crowd, blob store, S3 호환 API, 포맷별 설정, 백업과 업그레이드, Nexus 이전과 호환 API
 - [Helm 차트](deploy/helm/commandcenter) · [Kubernetes 참조 매니페스트](deploy/kubernetes/commandcenter.yaml)
 - [CHANGELOG](CHANGELOG.md) · [기여 안내](CONTRIBUTING.md) · [행동 강령](CODE_OF_CONDUCT.md) · [보안 정책](SECURITY.md) · [출처 표기](ATTRIBUTION.md)
 
