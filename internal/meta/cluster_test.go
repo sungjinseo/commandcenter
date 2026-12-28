@@ -635,6 +635,7 @@ func TestEnsureLiveRenewsLapsedRow(t *testing.T) {
 	if err := db.EnsureLive(ctx); err != nil || !alive() {
 		t.Fatalf("EnsureLive: %v, alive %v", err, alive())
 	}
+	waitListener(t, db)
 	lapse()
 	if err := db.Ready(ctx); err != nil || !alive() {
 		t.Fatalf("Ready: %v, alive %v", err, alive())
@@ -645,6 +646,17 @@ func TestEnsureLiveRenewsLapsedRow(t *testing.T) {
 	}
 	if nodes, err := db.Nodes(ctx); err != nil || len(nodes) != 0 {
 		t.Fatalf("nodes after Leave and EnsureLive: %+v, %v", nodes, err)
+	}
+}
+
+// waitListener waits for the change listener, which connects on its own
+// after Join (slowly under -race on a busy runner) and which Ready needs.
+func waitListener(t *testing.T, db *DB) {
+	t.Helper()
+	for deadline := time.Now().Add(15 * time.Second); !db.cl.up.Load(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("change listener not connected after Join")
+		}
 	}
 }
 
@@ -662,6 +674,7 @@ func TestEnsureLiveAndLeaveDoNotWaitOutABeat(t *testing.T) {
 	if _, err := db.sql.db.Exec(`UPDATE nodes SET heartbeat_at = heartbeat_at - $1 WHERE id = 'n1'`, (2 * NodeTTL).Milliseconds()); err != nil {
 		t.Fatal(err)
 	}
+	waitListener(t, db)
 	m.beatSem <- struct{}{} // a beat that does not return
 	held := true
 	release := func() {
