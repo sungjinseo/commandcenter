@@ -32,6 +32,9 @@ type Tx struct {
 	q       txConn
 	box     sealer
 	changes []Change // the content rows written, for OnCommit
+	// deleted are the files deleted, (repo, path, sha256): their upload
+	// verdicts go at commit (deleteFileVerdicts).
+	deleted [][3]string
 }
 
 // Tx runs fn in a write transaction, the only one at a time (see
@@ -49,6 +52,10 @@ func (d *DB) Tx(ctx context.Context, fn func(*Tx) error) error {
 	}()
 	t := &Tx{q: txConn{tx: tx}, box: d.box}
 	if err := fn(t); err != nil {
+		tx.Rollback()
+		return err
+	}
+	if err := t.deleteFileVerdicts(ctx); err != nil {
 		tx.Rollback()
 		return err
 	}
@@ -82,11 +89,13 @@ func (t *Tx) PutAsset(ctx context.Context, a Asset) error {
 	return err
 }
 
-// DeleteAsset removes an asset record and returns its size; ErrNotFound when
+// DeleteAsset removes an asset record, and at commit the upload verdict of
+// its content (deleteFileVerdicts), and returns its size; ErrNotFound when
 // there is none.
 func (t *Tx) DeleteAsset(ctx context.Context, repo, path string) (int64, error) {
 	var size int64
-	err := t.q.QueryRowContext(ctx, `SELECT size FROM assets WHERE repo = ? AND path = ?`, repo, path).Scan(&size)
+	var sha256 string
+	err := t.q.QueryRowContext(ctx, `SELECT size, blob_sha256 FROM assets WHERE repo = ? AND path = ?`, repo, path).Scan(&size, &sha256)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrNotFound
 	}
@@ -96,6 +105,7 @@ func (t *Tx) DeleteAsset(ctx context.Context, repo, path string) (int64, error) 
 	if err := deleteAsset(ctx, t.q, repo, path); err != nil {
 		return 0, err
 	}
+	t.deleted = append(t.deleted, [3]string{repo, path, sha256})
 	t.changes = append(t.changes, Change{Op: ChangeDelete, Kind: ChangeAsset, Repo: repo, Path: path})
 	return size, nil
 }
@@ -123,19 +133,20 @@ func (t *Tx) DeleteUnusedAssets(ctx context.Context, repo string, paths []string
 	rows, err := t.q.QueryContext(ctx, `DELETE FROM assets a USING (VALUES (?::text, ?::text, ?::text)`+strings.Repeat(`, (?::text, ?::text, ?::text)`, len(paths)-1)+`) AS v(path, lo, hi)
 WHERE a.repo = ? AND a.path = v.path AND a.last_downloaded < ? AND a.checked_at < ? AND a.created_at < ? AND a.last_modified < ?
   AND (v.lo IS NULL OR NOT EXISTS (SELECT 1 FROM assets f WHERE f.repo = a.repo AND f.path >= v.lo AND f.path < v.hi))
-RETURNING a.path, a.size`, append(args, repo, ms, ms, ms, ms)...)
+RETURNING a.path, a.size, a.blob_sha256`, append(args, repo, ms, ms, ms, ms)...)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var p string
+		var p, sha256 string
 		var s int64
-		if err := rows.Scan(&p, &s); err != nil {
+		if err := rows.Scan(&p, &s, &sha256); err != nil {
 			return 0, 0, err
 		}
 		t.changes = append(t.changes, Change{Op: ChangeDelete, Kind: ChangeAsset, Repo: repo, Path: p})
 		n, size = n+1, size+s
+		t.deleted = append(t.deleted, [3]string{repo, p, sha256})
 	}
 	return n, size, rows.Err()
 }

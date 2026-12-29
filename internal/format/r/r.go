@@ -401,6 +401,10 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, rp *repo.Reposi
 	if err != nil {
 		return err
 	}
+	pending, err := h.Store.AdmitUpload(ctx, rp, p, sums)
+	if err != nil {
+		return err
+	}
 	attrs, err := json.Marshal(rw)
 	if err != nil {
 		return err
@@ -439,6 +443,9 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, rp *repo.Reposi
 		return err
 	}
 	h.Store.Emit(r, "upload", rp.Name, component.Component{Group: dir, Name: name, Version: version}.Label(), p)
+	if pending {
+		repo.MarkPending(w)
+	}
 	w.WriteHeader(http.StatusCreated)
 	return nil
 }

@@ -1290,7 +1290,7 @@ commandcenter config apply -config /etc/commandcenter/config.yaml -f cc.yaml -pr
 | `contentDisposition` | raw, gitlfs, Maven hosted·proxy | `inline` | 다운로드 응답의 `Content-Disposition`. `attachment`이면 `attachment; filename=<파일 이름>`을 보내 브라우저가 열지 않고 내려받게 합니다. raw group은 자기 값이 있으면 그 값을, 없으면 파일을 가진 멤버의 값을 씁니다. Maven은 `maven-metadata.xml`을 뺀 모든 파일 응답에 이 헤더를 보내며(기본값이면 `inline`), Maven group에는 쓸 수 없고 파일을 가진 멤버의 값을 씁니다. Nexus 호환 API의 `raw.contentDisposition`·`maven.contentDisposition`(`INLINE`/`ATTACHMENT`)과 같습니다. |
 | `autoBlock` | proxy | `true` | 원격이 연달아 실패하면 잠시 원격에 묻지 않습니다(아래 "원격 자동 차단" 참고). 편집할 때 생략하면 저장된 값을 유지합니다. |
 | `blocked` | proxy | `false` | `true`이면 원격에 전혀 묻지 않습니다. 캐시된 파일만 내보내고(만료된 것은 `Warning: 110`과 함께), 없는 파일은 502입니다. 편집할 때 생략하면 `false`가 됩니다. |
-| `firewall` | proxy(취약점 데이터 대상 포맷) | 꺼짐 | OSV 취약점 데이터로 이 proxy가 내주는 컴포넌트를 격리합니다: `enabled`, `blockMalicious`(기본 `true`), `blockSeverityAtLeast`(`none`·`low`·`medium`·`high`·`critical`, 기본 `none`), `allowList`(`name@version`에 맞추는 RE2 정규식, 1000개까지). 편집할 때 생략하면 저장된 값을 유지합니다("취약점 데이터와 방화벽(OSV)" 참고). |
+| `firewall` | proxy·hosted(취약점 데이터 대상 포맷) | 꺼짐 | proxy는 내주는 컴포넌트를 OSV 데이터로 격리하고, hosted는 올라오는 파일을 검사합니다. 공통 필드: `enabled`, `mode`(`enforce` 기본·`audit`), `blockMalicious`(기본 `true`), `blockSeverityAtLeast`(`none`·`low`·`medium`·`high`·`critical`, 기본 `none`), `allowList`(`name@version`에 맞추는 RE2 정규식, 1000개까지). hosted 전용: `verify`(maven·npm·pypi), `verifyAgainst`(같은 포맷의 proxy 이름. 이렇게 지정된 proxy는 지울 수 없습니다, 409), `namespaces`(RE2 정규식, 1000개까지). `verify`와 `namespaces`는 함께 쓸 수 없고, Maven `layoutPolicy: permissive`와도 함께 쓸 수 없습니다(400). 편집할 때 생략하면 저장된 값을 유지합니다("방화벽(격리)", "업로드 방화벽(hosted)" 참고). |
 | `gpgPublicKey` | terraform hosted | 없음 | 프로바이더 `SHA256SUMS` 서명을 확인할 ASCII armor 공개키(`gpg --armor --export`). 다운로드 문서가 key id와 함께 알려 주며, 읽을 수 없는 키는 400입니다("Terraform 설정" 참고). |
 | `online` | 모두 | `true` | `false`이면 저장소가 Offline이 되어 요청에 503을 돌려줍니다("저장소 Online/Offline" 참고). |
 
@@ -1897,7 +1897,7 @@ SMTP 설정(`GET/PUT /-/api/settings/smtp`, 관리자)으로 예약 작업 실�
 
 ## Webhook
 
-Command Center는 Nexus Repository의 webhook처럼 서버에서 일어난 일을 HTTP POST로 외부 시스템에 알립니다. 관리자 화면의 Webhook 페이지(또는 `/-/api/webhooks` API)에서 등록하며, 전역 webhook은 모든 저장소의 이벤트를, 저장소 webhook은 그 저장소의 이벤트만 받습니다. 구독할 이벤트 종류는 `GET /-/api/webhooks/events`가 설명과 함께 나열하며 `*`는 전부를 뜻합니다. 주요 종류는 `component.created/deleted`, `auth.login/logout/failed`, `asset.created/deleted`, `repository.created/updated/deleted`, `user.*`, `role.*`, `token.*`, `realm.updated`, `task.finished`, `cleanup.finished`, `webhook.*`, `blobstore.updated`, `staging.move`, `staging.delete`, `firewall.blocked`, `firewall.released`, `vulnerability.updated`입니다. 활동(activity) 목록에 기록되는 모든 이벤트가 webhook으로도 나가며, 이 버전이 모르는 새 종류는 이름 그대로 `*` 구독자에게 전달됩니다.
+Command Center는 Nexus Repository의 webhook처럼 서버에서 일어난 일을 HTTP POST로 외부 시스템에 알립니다. 관리자 화면의 Webhook 페이지(또는 `/-/api/webhooks` API)에서 등록하며, 전역 webhook은 모든 저장소의 이벤트를, 저장소 webhook은 그 저장소의 이벤트만 받습니다. 구독할 이벤트 종류는 `GET /-/api/webhooks/events`가 설명과 함께 나열하며 `*`는 전부를 뜻합니다. 주요 종류는 `component.created/deleted`, `auth.login/logout/failed`, `asset.created/deleted`, `repository.created/updated/deleted`, `user.*`, `role.*`, `token.*`, `realm.updated`, `task.finished`, `cleanup.finished`, `webhook.*`, `blobstore.updated`, `staging.move`, `staging.delete`, `firewall.blocked`, `firewall.released`, `firewall.verified`, `firewall.checksums.import`, `vulnerability.updated`입니다. `firewall.blocked`의 data에는 `reason`(`vulnerability`, `namespace`, `checksum-mismatch`, `not-upstream`), `ids`(이유가 `vulnerability`일 때의 권고 ID, 그 밖에는 빈 목록), `repositoryType`(`proxy`·`hosted`), `detail`이 담깁니다. 활동(activity) 목록에 기록되는 모든 이벤트가 webhook으로도 나가며, 이 버전이 모르는 새 종류는 이름 그대로 `*` 구독자에게 전달됩니다.
 
 요청은 `Content-Type: application/json`이고 `X-Command-Center-Event`(이벤트 종류), `X-Command-Center-Delivery`(전달 ID) 헤더가 붙습니다. 비밀값(secret)을 설정하면 본문 전체의 HMAC-SHA256을 `X-Command-Center-Signature: sha256=<hex>`로, Nexus 호환용으로 HMAC-SHA1을 `X-Nexus-Webhook-Signature`로 함께 보냅니다(`X-Nexus-Webhook-Id`, `X-Nexus-Webhook-Delivery` 헤더도 붙습니다. Nexus용 수신기를 그대로 쓰려면 아래 "Nexus 형식" webhook을 만드세요). 본문은 다음과 같습니다.
 
@@ -1970,7 +1970,7 @@ assert hmac.compare_digest(expected, request.headers["X-Command-Center-Signature
 
 ## 취약점 데이터와 방화벽(OSV)
 
-Command Center는 OSV(https://osv.dev)의 공개 데이터로 컴포넌트의 알려진 취약점과 악성 패키지를 보고하고, 프록시 저장소에 방화벽(격리)을 적용합니다. Nexus Pro의 Repository Health Check·Firewall에 해당하는 기능이며 별도 라이선스가 필요 없습니다.
+Command Center는 OSV(https://osv.dev)의 공개 데이터로 컴포넌트의 알려진 취약점과 악성 패키지를 보고하고, 프록시 저장소에는 방화벽(격리)을, hosted 저장소에는 업로드 방화벽을 적용합니다. Nexus Pro의 Repository Health Check·Firewall에 해당하는 기능이며 별도 라이선스가 필요 없습니다.
 
 대상 포맷과 OSV 생태계는 npm(npm), PyPI(PyPI), Maven(Maven, 이름은 groupId:artifactId), Go(Go), Cargo(crates.io), NuGet(NuGet), RubyGems(RubyGems), Composer(Packagist), Conan(ConanCenter), R(CRAN)입니다. Docker, conda, apt, yum, Helm, raw, Git LFS는 OSV 데이터가 없거나 배포판 정보가 필요해 대상이 아닙니다.
 
@@ -1989,10 +1989,145 @@ Command Center는 OSV(https://osv.dev)의 공개 데이터로 컴포넌트의 �
 - `blockMalicious`(기본 true): OpenSSF malicious-packages(MAL-로 시작하는 ID)에 오른 패키지를 막습니다.
 - `blockSeverityAtLeast`: `none`(기본, 심각도로는 막지 않음), `low`, `medium`, `high`, `critical`. 심각도는 CVSS 3.x 기본 점수(직접 계산)나 권고가 주는 점수·등급입니다(CVSS 4는 권고가 준 점수나 등급만 씁니다). 등급이 없는 권고는 기준에 걸리지 않습니다.
 - `allowList`: `name@version`에 맞추는 RE2 정규식 목록(Maven은 `groupId:artifactId@version`, npm 스코프는 `@scope/name@version`)입니다.
+- `mode`: `enforce`(기본)는 막고, `audit`는 격리 목록과 `firewall.blocked` 이벤트만 남기고 파일을 내줍니다. 막기 전에 영향을 살필 때 씁니다.
 
-막힌 파일은 403과 함께 권고 ID를 본문(일반 텍스트)에 담아 응답합니다. 이미 캐시된 파일도 나중에 취약점이 알려지면 다음 다운로드부터 막히며, group을 거쳐도 그 proxy 멤버의 정책이 적용됩니다. 파일은 격리 상태로 캐시에 남으며, 격리 목록(`GET /-/api/firewall/quarantine`)에서 해제(`POST /-/api/firewall/quarantine/release`, 관리자)하면 allowList에 `^name@version$` 항목이 추가되고 다시 제공됩니다. 처음 격리될 때마다 `firewall.blocked` 이벤트(webhook)가 기록됩니다. hosted 저장소는 막지 않고 보고만 합니다.
+막힌 파일은 403과 함께 권고 ID를 본문(일반 텍스트)에 담아 응답합니다. 이미 캐시된 파일도 나중에 취약점이 알려지면 다음 다운로드부터 막히며, group을 거쳐도 그 proxy 멤버의 정책이 적용됩니다. 파일은 격리 상태로 캐시에 남으며, 격리 목록(`GET /-/api/firewall/quarantine`)에서 해제(`POST /-/api/firewall/quarantine/release`, 관리자)하면 allowList에 `^name@version$` 항목이 추가되고 다시 제공됩니다. 처음 격리될 때마다 `firewall.blocked` 이벤트(webhook)가 기록됩니다. hosted 저장소에서 `firewall`을 켜지 않았으면 막지 않고 보고만 합니다("업로드 방화벽(hosted)" 참고).
 
-온라인 조회가 실패하면(시간 초과 15초 포함) 파일을 내주고 결과를 `unknown`으로 표시합니다(fail open). 이때도 로컬 DB(내려받거나 올린 데이터, 이전 조회에서 저장된 권고)는 그대로 적용되므로, 로컬에 있는 악성 패키지는 API가 응답하지 않아도 막힙니다. 방화벽은 취약점 데이터가 켜져 있을 때만 동작합니다.
+온라인 조회가 실패하면(시간 초과 15초 포함) 파일을 내주고 결과를 `unknown`으로 표시합니다(fail open). 이때도 로컬 DB(내려받거나 올린 데이터, 이전 조회에서 저장된 권고)는 그대로 적용되므로, 로컬에 있는 악성 패키지는 API가 응답하지 않아도 막힙니다. 취약점·악성 패키지 차단은 취약점 데이터가 켜져 있을 때만 동작합니다. hosted의 `namespaces`와 `verify`는 취약점 데이터와 상관없이 동작합니다.
+
+### 업로드 방화벽(hosted)
+
+hosted 저장소에도 `firewall`을 켤 수 있습니다. 대상은 위의 OSV 대상 포맷(npm, pypi, maven, go, cargo, nuget, rubygems, composer, conan, r)이고 그 밖의 포맷은 400입니다. 올라오는 파일을 저장하기 전에 검사합니다. 저장소는 용도에 따라 둘로 나눕니다.
+
+```yaml
+- name: maven-thirdparty        # 외부 라이브러리: 밖에서 받아 올리는 공개 패키지
+  format: maven
+  type: hosted
+  firewall:
+    enabled: true
+    mode: enforce               # enforce(기본) | audit
+    blockMalicious: true
+    blockSeverityAtLeast: high
+    allowList: []
+    verify: true                # 공식 배포본과 체크섬 대조(maven, npm, pypi)
+    verifyAgainst: maven-central   # 선택. 같은 포맷의 proxy 저장소
+- name: maven-internal          # 사내 라이브러리
+  format: maven
+  type: hosted
+  firewall:
+    enabled: true
+    namespaces: ['^com\.example[.:]']
+```
+
+config.yaml의 `repositories`는 첫 시작 때만 가져오므로, 운영 중인 서버에서는 웹 UI의 저장소 편집, 저장소 REST API(Command Center 확장 필드 `firewall`), "구성 코드화"로 같은 필드를 설정합니다. `firewall` 값을 보내면 그 객체 전체가 바뀝니다.
+
+**검사 순서.** 처음 걸리는 것이 판정이 됩니다.
+
+1. `namespaces`: 이름이 어느 정규식에도 맞지 않으면 거부합니다(`namespace`).
+2. 취약점: proxy 방화벽과 같은 기준입니다(`vulnerability`). `allowList`는 이 검사만 건너뜁니다. 온라인 조회가 실패하면 로컬 DB만으로 판정합니다.
+3. `verify`: 공식 배포본과 대조합니다(아래).
+
+**이름 공간.** 정규식은 컴포넌트 이름에 맞춥니다. Maven은 `groupId:artifactId`, npm 스코프는 `@scope/name`입니다. 위 예의 `^com\.example[.:]`는 groupId가 `com.example`이거나 그 아래인 것을 허용합니다. `namespaces`와 `allowList`는 정규화한 이름에 맞춥니다. NuGet, Cargo, Composer는 소문자이고, PyPI는 소문자에 더해 연속한 `-`, `_`, `.`을 `-` 하나로 바꿉니다(`My_Corp.lib` → `my-corp-lib`). PyPI 패턴은 이 형태(`^my-corp-`)로 적으세요. `(?i)`는 대소문자만 무시하고 `_`·`.` 차이는 없애지 않습니다. 대문자로 패턴을 적으려면 `(?i)`를 앞에 붙이세요(예: `(?i)^MyCompany\.`). 사내 이름을 공개 패키지와 겹치지 않게 예약해 의존성 혼동을 막는 용도입니다.
+
+**판정 상태.**
+
+| `state` | 뜻 | 내려받기 |
+|---|---|---|
+| `passed` | 통과 | 가능 |
+| `pending` | 검증 대기(`no-evidence`). 파일은 저장됨 | 403 |
+| `rejected` | 거부. 업로드 때 거부한 파일은 저장하지 않고, 검증 대기였다가 거부된 파일은 남아 있습니다 | 403 |
+| `released` | 관리자가 해제 | 가능 |
+| `audit` | audit 모드에서 막았을 파일. `reason`에 이유 | 가능 |
+
+`reason`은 `vulnerability`, `namespace`, `checksum-mismatch`(공식 파일과 다름), `not-upstream`(공식 배포본에 없음), `no-evidence`(확인할 근거 없음)입니다.
+
+- 거부한 업로드는 403이고 본문(일반 텍스트, npm은 `{"error": "..."}`)에 `upload of <생태계> <이름>@<버전> refused by the firewall of repository "<저장소>" (<reason>): <설명>`이 담깁니다. 메타데이터는 바뀌지 않고, 저장했던 blob은 `gc`가 회수합니다.
+- `pending` 업로드는 포맷의 원래 성공 응답에 헤더 `X-Commandcenter-Firewall: pending`을 붙여 돌려줍니다. 빌드는 멈추지 않지만 그 파일을 내려받으면 403입니다(`... is pending verification against the official repository ...`).
+- hosted 다운로드(group 경유 포함)는 저장된 내용의 판정을 확인합니다. 판정을 읽지 못하면 503으로 막습니다(fail closed). 나중에 알려진 취약점은 proxy와 같이 막고 격리 목록에 남기며, 이 OSV 조회의 실패는 fail open입니다.
+- 판정은 저장소·경로·내용(sha256)마다 하나입니다. `passed`·`released`인 같은 내용을 같은 경로에 다시 올리면 다시 판정하지 않고, `pending`·`rejected`·`audit`였거나 내용이 다르면 다시 판정합니다. 파일을 지우면(삭제, Cleanup, 스테이징 이동의 원본 삭제) 그 내용의 판정도 지워집니다. 업로드 때 거부해 저장하지 않은 파일의 `rejected` 판정은 30일이 지나면 `firewall.verify-pending` 작업이 지웁니다.
+- 방화벽을 켜기 전에 저장한 파일은 판정이 없어 그대로 내려받을 수 있습니다(취약점 검사는 적용됩니다). Maven 체크섬 파일과 `maven-metadata.xml`, `archetype-catalog.xml`, `.meta/`·`.index/` 아래 파일, PyPI의 `.asc`·`.metadata`는 서버가 만들거나 판정하는 파일에 딸린 것이라 따로 판정하지 않습니다. 판정을 찾을 sha256이 없는 파일은 503으로 막습니다.
+- `verify`나 `namespaces`를 쓰는 Maven 저장소는 경로에서 컴포넌트(group/artifact/version)를 읽을 수 없는 파일을 403으로 거부합니다(audit 모드에서는 판정 없이 받습니다). 판정할 수 없는 파일을 판정 없이 저장하지 않기 위해서입니다. 같은 이유로 `layoutPolicy: permissive`와 `verify`·`namespaces`는 함께 쓸 수 없습니다(400).
+- 스테이징 이동과 저장소 가져오기(`repository.import`)도 대상 저장소의 방화벽이 파일마다 업로드처럼 판정합니다. 거부하면 그 컴포넌트는 옮기거나 가져오지 않습니다(이동은 결과의 `components failed`에, 가져오기는 작업 로그의 `skipped` 줄에 이유가 남습니다). 검증 대기면 옮기거나 가져오되 대상에서 내려받으면(group 경유 포함) 403입니다. 원본 저장소의 판정은 따라가지 않으므로, 원본에서 해제한 파일도 대상에서 다시 판정합니다. 원본 저장소의 방화벽이 붙잡고 있는 파일(`pending`, 저장된 `rejected`)은 대상에 방화벽이 없어도 옮기지 않습니다. 그 컴포넌트는 원본에 남고 `components failed`에 `held by the upload firewall`이 남으며, 판정을 읽지 못하면 503으로 옮기지 않습니다. 옮기려면 먼저 해제하세요.
+- 저장소 내보내기(`repository.export`)는 판정이 `pending`·`rejected`인 파일을 내보내지 않고, 그 수를 작업 결과(`N files held by the upload firewall not exported`)와 로그에 남깁니다. 방화벽을 끈 저장소여도 마찬가지입니다. 내보내려면 먼저 해제하세요.
+- Nexus 컴포넌트 업로드 API의 Maven 업로드는 원자적이지 않습니다. 여러 파일 중 일부가 거부되면 앞서 받아들인 파일은 저장된 채 남습니다.
+
+**audit 모드.** 거부와 대기 대신 `audit` 판정을 남기고 업로드를 받아들입니다. 이미 `pending`·`rejected`인 파일은 `mode`를 `audit`로 바꿔도 풀리지 않으니 해제하세요.
+
+**방화벽을 끄면.** `enabled: false`로 끄면 판정을 적용하지 않으므로 붙잡혀 있던 파일(`pending`, 저장된 `rejected`)을 모두 내려받을 수 있게 됩니다. 다시 켜면 다시 막습니다. 검증되지 않은 파일을 내주게 되므로 끄기 전에 업로드 판정 목록을 확인하세요. 반대로 방화벽을 켠 채 `verify`만 끄면 `pending` 파일은 계속 403이고 더는 다시 대조하지도 않으므로, 하나씩 해제해야 합니다.
+
+#### 공식 배포본 대조(`verify`)
+
+| 포맷 | 대조하는 파일 | 공식 체크섬 |
+|---|---|---|
+| maven | 올린 파일 전부(jar, pom, sources, `.asc` 등) | `<경로>.sha1`. `.asc.sha1`이 없으면 서명 파일 자체를 받아 비교합니다. 응답이 PGP 서명이 아니면 검증 대기 |
+| npm | tarball | 패키지 문서의 `dist.integrity`(sha512), 없으면 `shasum` |
+| pypi | wheel/sdist | simple 인덱스 링크의 `#sha256=` |
+
+근거는 들여온 체크섬 묶음, `verifyAgainst` proxy의 캐시, 그 proxy의 원격(제한 시간 15초) 순으로 찾습니다. 다르면 `checksum-mismatch`, 원격이 404·410이거나 문서에 그 파일이 없으면 `not-upstream`으로 거부합니다. 연결 실패, 5xx, proxy가 offline·차단 상태, `verifyAgainst` 없음처럼 근거를 얻지 못하면 `pending`입니다. 원격에는 그 proxy의 인증, HTTP 프록시, 신뢰 저장소를 씁니다. 폐쇄망에서는 `verifyAgainst` 없이 체크섬 묶음만 씁니다(아래 절).
+
+외부 라이브러리 저장소(`verify`)는 컴포넌트 업로드의 `generate-pom`을 400으로 거부합니다. 생성한 POM은 공식본과 다르므로 공식 POM을 함께 올리세요.
+
+**검증 대기 다시 대조.** 예약 작업 `firewall.verify-pending`(새 설치에는 `firewall-verify-pending`, `hourly:00`)이 `pending` 파일을 다시 대조해 `passed`나 `rejected`로 바꾸고, 30일이 지난 거부 업로드의 판정을 지웁니다. `verify`를 켠 hosted 저장소를 저장할 때 이 종류의 작업이 없으면 만듭니다. 그래서 지워도 다음 저장 때 다시 생기므로, 돌리지 않으려면 지우지 말고 비활성화하세요. `verify`를 끈 저장소의 `pending` 파일은 더 대조하지 않으니 해제해야 합니다.
+
+#### 판정 보기와 해제
+
+웹 UI는 관리 → 저장소 방화벽 → 격리 목록의 "업로드 판정" 탭입니다. API는 `GET /-/api/firewall/uploads?repository=&state=`(browse 권한이 있는 저장소만, 최대 1000건)이고, 해제는 관리자만 할 수 있습니다(API 토큰이 아닌 비밀번호·세션 로그인).
+
+```bash
+# repository, path, sha256은 목록의 값 그대로
+curl -u admin -H 'X-Command-Center-UI: 1' -H 'Content-Type: application/json' \
+  -d '{"repository":"maven-thirdparty","path":"org/example/lib/1.0/lib-1.0.jar","sha256":"<sha256>"}' \
+  https://repo.example/-/api/firewall/uploads/release
+```
+
+해제는 그 파일의 그 내용만 승인하고 `allowList`는 바꾸지 않습니다. 이유가 `vulnerability`인 것은 이 API로 해제할 수 없고(400) 격리 해제(`POST /-/api/firewall/quarantine/release`, 본문 `{"repository","name","version"}`. `name`과 `version`은 판정의 `coordinate`와 `version`)를 씁니다. 그러면 `allowList`에 `^name@version$`이 추가됩니다. 격리 목록에 그 행이 없어도 됩니다. "업로드 판정" 탭에서 취약점 행의 해제 버튼이 이 API를 부릅니다. 내려받다가 막힌 것은 격리 목록(취약점 격리 탭)에도 있습니다. 업로드 때 거부한 파일은 저장되지 않았으므로, 해제한 뒤 다시 올려야 합니다.
+
+활동 이벤트는 처음 거부·격리될 때 `firewall.blocked`(업로드 판정의 상세는 `hosted <reason>: <설명>`), 검증 대기가 통과하면 `firewall.verified`, 해제하면 `firewall.release`(webhook 종류는 `firewall.released`), 묶음을 들여오면 `firewall.checksums.import`입니다.
+
+### 폐쇄망: 체크섬 묶음
+
+인터넷이 안 되는 설치에서 `verify`를 쓰려면 반입할 파일의 공식 체크섬을 묶어 들여옵니다.
+
+**1. 만들기.** 인터넷이 되는 PC에서, 반입할 파일이 든 폴더에 대해 실행합니다.
+
+```bash
+commandcenter checksum-bundle -format maven -dir ./spring-boot-3.5 -out springboot.ccsum
+commandcenter checksum-bundle -format npm   -dir ./npm-tarballs   -out npm.ccsum
+commandcenter checksum-bundle -format pypi  -dir ./wheels         -out pypi.ccsum
+```
+
+| 플래그 | 뜻 |
+|---|---|
+| `-format` | `maven`, `npm`, `pypi`(필수) |
+| `-dir` | 파일 폴더(필수) |
+| `-out` | 만들 묶음 파일(필수) |
+| `-remote` | 공식 저장소나 그 미러(기본: `https://repo1.maven.org/maven2`, `https://registry.npmjs.org`, `https://pypi.org`). URL에 `사용자:비밀번호@`를 넣을 수 있습니다 |
+| `-gzip` | 묶음을 gzip으로 압축 |
+
+HTTP 프록시는 환경 변수(`HTTPS_PROXY` 등)를 따릅니다. Maven은 저장소 레이아웃 폴더(`org/.../x.jar`)이거나, 평평한 폴더라면 옆의 pom이나 jar 안의 `pom.properties`로 좌표를 찾습니다. npm은 tarball의 `package.json`, PyPI는 파일 이름을 씁니다. 숨김 파일, 체크섬 파일(`.sha1`, `.md5`, `.sha256`, `.sha512`), Maven의 `maven-metadata*`·`_remote.repositories`·`*.lastUpdated` 등, PyPI의 `.asc`·`.metadata`는 무시합니다.
+
+공식 체크섬과 같은 파일만 묶음에 넣습니다. 넣지 않은 파일은 표준 출력에 한 줄씩 알리고, 더 알릴 이유가 있으면 표준 오류에 적습니다.
+
+| 출력 | 뜻 |
+|---|---|
+| `mismatch <파일>` | 공식 파일과 내용이 다름. 손상이나 위조를 의심하세요 |
+| `not-upstream <파일>` | 공식 저장소에 없거나 저장소 경로를 정할 수 없음 |
+| `unavailable <파일>` | 공식 저장소에서 답을 얻지 못함. 다시 실행하세요 |
+| `skipped <파일>` | 읽지 않음(링크 등 일반 파일이 아닌 것) |
+| `bundle <파일> sha256 <해시>, <n> files` | 마지막 줄. 만든 묶음의 sha256 |
+
+종료 코드는 모두 넣었으면 0, 하나라도 빠졌거나 오류가 나면 1입니다. 빠진 파일이 있어도 나머지로 묶음은 만듭니다.
+
+**2. 반입.** 묶음과 함께 마지막 줄의 sha256을 따로 전달하고, 들여오기 전에 `sha256sum springboot.ccsum`이 같은지 반드시 확인하세요. 묶음에는 서명이 없어 이 대조가 반입 경로의 위조를 막는 수단입니다. 들여온 체크섬은 아직 고치거나 지울 수 없습니다(후속 기능). 같은 경로를 다른 체크섬으로 다시 들여와도 충돌로 셀 뿐 바뀌지 않으므로, 잘못 들여온 줄은 DB의 `upstream_checksums` 표에서 직접 지워야 합니다.
+
+**3. 들여오기.** 관리자만 합니다. 웹 UI는 관리 → 저장소 방화벽 → 취약점 데이터의 "체크섬 묶음 들여오기"이고, API는 다음과 같습니다.
+
+```bash
+curl -u admin -H 'X-Command-Center-UI: 1' --data-binary @springboot.ccsum \
+  https://repo.example/-/api/firewall/checksums/import
+```
+
+응답은 `added`, `same`, `conflicts`(경로 목록, 앞의 1000개), `conflictCount`, `bad`(쓸 수 없는 줄), `reverified.passed`, `reverified.rejected`입니다. 같은 경로가 다른 체크섬으로 다시 들어오면 덮어쓰지 않고 충돌로 셉니다. 크기(gzip은 푼 크기도)는 `maxImportMiB`와 일반 설정의 `maxUploadMiB` 중 작은 값까지입니다(넘으면 413, 묶음이 아니면 400). 들여온 뒤 해당 포맷의 `pending` 파일을 곧바로 다시 대조합니다. 묶음에 없는 파일은 거부하지 않고 `pending`으로 남습니다(`verifyAgainst`가 있으면 그쪽에 묻습니다).
 
 ### 취약점 보고
 
@@ -3135,6 +3270,7 @@ OPERATIONS → 예약 작업(Tasks)에서 만들고 편집하고 지웁니다. �
 | `repository.import` | 내보낸 디렉터리를 가져옴 | `source`(필수, `<destination>/<내보내기 ID>`), `repositories`(내보낸 이름 → 대상 이름, 비우면 같은 이름), `createMissing`, `overwrite` |
 | `vulnerability.sync` | OSV 덤프(`<dumpURL>/<생태계>/all.zip`)를 내려받아 로컬 취약점 DB에 저장("취약점 데이터와 방화벽(OSV)" 참고) | 없음 |
 | `vulnerability.scan` | hosted·proxy 저장소의 컴포넌트를 검사해 결과를 저장 | `repository`(선택. 비우면 대상 포맷의 모든 hosted·proxy 저장소) |
+| `firewall.verify-pending` | 업로드 방화벽의 검증 대기 파일을 다시 대조("업로드 방화벽(hosted)" 참고) | 없음 |
 | `repository.evaluate` | 감시 대상 저장소(취약점 데이터 설정과 저장소별 `evaluation`)의 새 컴포넌트와 다시 볼 컴포넌트만 OSV로 평가하고 새 권고를 `component.vulnerable`로 알림("저장소 평가" 참고) | `repository`(선택. 비우면 감시 대상 전체) |
 | `security.purge-expired-user-tokens` | 만료된 사용자 토큰을 지움. `expirationDays`가 0이면 아무것도 지우지 않음("사용자 토큰" 참고) | 없음 |
 | `security.purge-api-keys` | 소유자가 더 이상 없는 API 토큰과 사용자 토큰을 지움: 로컬 사용자 기록이 없는 ID, 설정된 LDAP·Crowd 디렉터리가 없다고 답한 사용자. 확인할 수 없는 소유자(OIDC·SAML·RUT 사용자, 응답하지 않거나 설정되지 않은 디렉터리)의 토큰은 남깁니다. 그런 토큰은 이미 인증에 쓸 수 없으므로 정리 작업입니다 | 없음 |
@@ -3187,7 +3323,7 @@ OPERATIONS → 예약 작업(Tasks)에서 만들고 편집하고 지웁니다. �
 
 내보내기는 `<destination>/<작업 ID>/`에 `manifest.json`, 저장소별 `assets.jsonl`(파일 메타데이터, 패키지 행, 태그), `blobs/`를 씁니다. 같은 파일 시스템의 파일 blob store라면 blob을 하드 링크로 만들고(`hardLinks`, 기본 켬), 그렇지 않으면 복사합니다. `manifest.json`은 마지막에 쓰므로, 이 파일이 없는 디렉터리는 끝나지 않은 내보내기입니다. 같은 작업을 다시 실행하면 같은 디렉터리를 다시 쓰고 이미 있는 blob은 건너뜁니다. `since`를 지정하면 그 시각 이후 바뀐 파일만 내보냅니다(증분). 프록시는 `includeProxies`를 켠 경우에만 포함하고, group은 내보내지 않습니다(멤버를 내보내세요).
 
-가져오기는 `source`에 `<destination>/<내보내기 ID>`를 지정합니다. 모든 blob의 SHA-256을 확인하며, 손상되거나 없는 blob이 있는 컴포넌트는 건너뛰고 작업 결과를 실패로 남깁니다. 다른 내용의 파일이 이미 있으면 `overwrite`를 켜지 않는 한 그대로 두고 로그에 남깁니다. 시각과 다운로드 수는 내보낸 값 그대로 가져옵니다. `createMissing`을 켜면 없는 저장소를 내보낸 설정으로 만듭니다(없는 blob store는 default, 없는 Cleanup 정책·라우팅 규칙은 빼고 경고를 남깁니다). 비밀값(원격 비밀번호·토큰, 원격 URL의 사용자 정보와 쿼리, apt `signingKey`)은 내보내지 않으므로 가져온 뒤 다시 입력하며, apt 저장소는 대상의 키로 다시 서명합니다. 비어 있는 저장소로 전체 내보내기를 가져오면 인덱스 문서(maven-metadata.xml, index.yaml, repodata 등)를 그대로 복사하고, 그 밖의 경우에는 가져온 뒤 다시 생성합니다.
+가져오기는 `source`에 `<destination>/<내보내기 ID>`를 지정합니다. 모든 blob의 SHA-256을 확인하며, 손상되거나 없는 blob이 있는 컴포넌트는 건너뛰고 작업 결과를 실패로 남깁니다. 대상 hosted 저장소에 업로드 방화벽이 있으면 파일마다 업로드처럼 판정해, 거부한 컴포넌트는 건너뛰고(작업 결과는 실패) 검증 대기 파일은 가져오되 내주지 않습니다. 내보내기는 업로드 방화벽이 붙잡은(`pending`·`rejected`) 파일을 빼고 그 수를 작업 결과에 남깁니다("업로드 방화벽(hosted)" 참고). 다른 내용의 파일이 이미 있으면 `overwrite`를 켜지 않는 한 그대로 두고 로그에 남깁니다. 시각과 다운로드 수는 내보낸 값 그대로 가져옵니다. `createMissing`을 켜면 없는 저장소를 내보낸 설정으로 만듭니다(없는 blob store는 default, 없는 Cleanup 정책·라우팅 규칙은 빼고 경고를 남깁니다). 비밀값(원격 비밀번호·토큰, 원격 URL의 사용자 정보와 쿼리, apt `signingKey`)은 내보내지 않으므로 가져온 뒤 다시 입력하며, apt 저장소는 대상의 키로 다시 서명합니다. 비어 있는 저장소로 전체 내보내기를 가져오면 인덱스 문서(maven-metadata.xml, index.yaml, repodata 등)를 그대로 복사하고, 그 밖의 경우에는 가져온 뒤 다시 생성합니다.
 
 진행 상황과 결과는 작업 로그(저장소마다 파일·바이트·행 수, 1만 파일마다 한 줄)에서 확인합니다. API로는 `POST /-/api/export`, `POST /-/api/import`(관리자, 비밀번호·세션 로그인과 `X-Command-Center-UI: 1` 헤더)에 파라미터를 보내면 수동 작업이 만들어져 바로 실행되고 202와 작업 ID가 돌아옵니다. 이렇게 만든 작업도 작업 개수 한도(100개)에 들어가므로 다 쓴 작업은 지우세요. 중지한 내보내기는 `manifest.json`을 남기지 않고, 중지한 가져오기는 그때까지 가져온 컴포넌트를 남깁니다.
 
@@ -3213,7 +3349,7 @@ OPERATIONS → 예약 작업(Tasks)에서 만들고 편집하고 지웁니다. �
   | `realms.ldap.update` / `realms.oidc.update` / `realms.crowd.update` / `realms.rutauth.update` / `realms.saml.update` / `realms.crowd.test` | Realm 설정 변경(바뀐 키 이름만), Crowd 연결 테스트 |
   | `tag.create` / `tag.update` / `tag.delete` / `tag.associate` / `tag.dissociate` / `staging.move` / `staging.delete` | 태그 변경과 연결, 스테이징 이동·삭제 |
   | `blobstore.update` / `blobstore.convert` / `blobstore.quota` / `repo.blobstore` / `repo.import` | blob store 쿼터·그룹 변경, 그룹으로 바꾸기, 소프트 쿼터 위반·해소, 저장소의 blob store 이동 시작·끝, 저장소 가져오기 |
-  | `firewall.blocked` / `firewall.release` / `vulnerability.settings` / `vulnerability.import` | 방화벽 격리·해제, 취약점 데이터 설정·가져오기 |
+  | `firewall.blocked` / `firewall.release` / `firewall.verified` / `firewall.checksums.import` / `vulnerability.settings` / `vulnerability.import` | 방화벽 격리·업로드 거부, 해제, 검증 대기 통과, 체크섬 묶음 들여오기, 취약점 데이터 설정·가져오기 |
   | `settings.http` / `logging.level` / `support.zip` / `ssl.add` / `ssl.remove` | 외부 HTTP 설정 변경, 로그 레벨 변경, 지원 번들 내려받기, 신뢰 저장소 변경 |
 
 활동 기록은 DB 테이블 외에 표준 출력에도 이벤트마다 JSON 한 줄로 나갑니다(`"audit":true`, `"msg":"audit"`, `kind`, `actor`, `repo`, `subject`, `detail`, `ip`, `node`). 로그 수집기에서 `audit=true`로 골라 오래 보관하면 DB가 지운 기록도 남습니다. 로그 레벨과 상관없이 나가고 로그 뷰어의 메모리 버퍼를 채우지 않습니다. `detail`과 `subject`의 URL에 든 자격 증명은 가립니다. DB 테이블의 보관 범위는 그대로입니다.
@@ -3326,7 +3462,9 @@ blob은 SHA-256 이름만 있고 저장소 경로를 모릅니다. 그래서 blo
 
 **0.3으로 올릴 때(Maven SNAPSHOT 빌드).** 0.3부터 Maven SNAPSHOT의 타임스탬프 빌드는 빌드마다 컴포넌트입니다("컴포넌트는 파생 값" 참고). 업그레이드는 `X-SNAPSHOT` 컴포넌트에 붙어 있던 태그를 그 아래 빌드들에 한 번 복사하고, 기존 `maven.purge-snapshots` 작업에 `scope: version`을 붙여 이전 동작을 유지합니다. Cleanup 정책은 이제 빌드를 하나씩 판단하므로, 배포가 계속되는 SNAPSHOT 안의 오래된 빌드가 `componentAgeDays`·`lastDownloadedDays` 기준으로 지워질 수 있습니다. 업그레이드 뒤 정책마다 미리보기("Cleanup 정책" 참고)로 후보를 확인하세요. 컴포넌트 수, 저장소 평가의 행 수, `delete` 활동은 빌드 단위로 늘어나며, Nexus 호환 API에서 SNAPSHOT 컴포넌트의 `id`가 바뀝니다. 업그레이드 도중 아직 이전 버전인 노드에서 표시된 작업을 편집하면 `scope`를 몰라 거부되니, 편집은 모든 노드를 올린 뒤에 하세요.
 
-**다운그레이드는 지원하지 않습니다.** DB에 스키마 버전(`schema_version` 테이블, 지금은 9)을 기록하고, 이 버전이 돌 수 없는 더 새 스키마의 DB로는 시작하지 않습니다. 이때 시작 오류는 `PostgreSQL database "commandcenter" on db.example was written by a newer version of Command Center (database schema 10, for builds of schema 10 and newer; this version supports up to 9) …`처럼 두 버전을 알려 주며, DB는 건드리지 않습니다. 되돌려야 하면 업그레이드 전에 받은 백업을 이전 버전의 이미지와 함께 복원하세요("백업과 복원" 참고). 백업 뒤에 올라온 패키지와 바뀐 설정은 사라집니다.
+**업로드 방화벽을 켜면.** 스키마 11의 업그레이드 자체는 새 표만 더합니다. 다만 hosted 저장소에 `firewall.enabled: true`를 처음 저장하면 DB의 최소 호환 버전이 11로 올라가, 이전 버전은 그 DB로 시작하지 않습니다(이전 버전은 검증 대기 파일을 내주기 때문입니다). 여러 노드라면 모든 노드를 올린 뒤에 켜세요.
+
+**다운그레이드는 지원하지 않습니다.** DB에 스키마 버전(`schema_version` 테이블, 지금은 11)을 기록하고, 이 버전이 돌 수 없는 더 새 스키마의 DB로는 시작하지 않습니다. 이때 시작 오류는 `PostgreSQL database "commandcenter" on db.example was written by a newer version of Command Center (database schema 12, for builds of schema 12 and newer; this version supports up to 11) …`처럼 두 버전을 알려 주며, DB는 건드리지 않습니다. 되돌려야 하면 업그레이드 전에 받은 백업을 이전 버전의 이미지와 함께 복원하세요("백업과 복원" 참고). 백업 뒤에 올라온 패키지와 바뀐 설정은 사라집니다.
 
 이 검사가 없는 이전 버전(구조 버전을 기록하지 않음)은 새 버전이 쓴 데이터로도 경고 없이 시작해 잘못 동작합니다. 사용자를 `config.yaml`에서 읽던 버전으로 내리면 인증이 `config.yaml`의 해시로 돌아가 UI에서 바꾼 비밀번호가 통하지 않습니다. 이름 붙은 blob store를 모르는 버전으로 내리면 기본이 아닌 store에 둔 저장소는 기존 파일을 찾지 못하고, 새로 올린 파일은 default store(`<dataDir>/blobs`)에 씁니다. 비밀값 키를 정해 두었다면 암호화된 값을 그대로 비밀번호로 보내 원격·SMTP·LDAP 인증이 실패합니다. 그렇게 돌린 뒤 이 버전으로 다시 올렸다면, default store의 GC는 어느 저장소든 참조하는 blob을 지우지 않으므로 그동안 쓴 파일은 남아 있습니다("Blob Store" 참고). 서버를 멈추고 default store의 blob을 그 저장소의 store로 복사하면 다시 받을 수 있습니다. 내용 주소 방식이라 이름이 같으면 내용도 같으므로 덮어써도 무해하고, 그 store의 저장소가 참조하지 않는 사본은 다음 compact 작업이 지웁니다. 경로를 비워 만든 store라면 아래와 같이 합니다(절대 경로로 만든 store는 그 경로를 마운트해 바꿔 쓰세요).
 

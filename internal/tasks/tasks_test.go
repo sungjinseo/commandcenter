@@ -376,6 +376,14 @@ func TestSeedOnFirstStartOnly(t *testing.T) {
 		!cl.NextRun.Equal(time.Date(2026, 10, 21, 1, 0, 0, 0, time.UTC)) {
 		t.Fatalf("cleanup seed: %+v", cl)
 	}
+	vp := h.get(t, VerifySeedID)
+	if vp.Type != TypeFirewallVerifyPending || vp.Schedule != "hourly:00" || !vp.Enabled ||
+		!vp.NextRun.Equal(time.Date(2026, 10, 20, 3, 0, 0, 0, time.UTC)) {
+		t.Fatalf("verify seed: %+v", vp)
+	}
+	if err := h.s.Delete(ctx, VerifySeedID); err != nil {
+		t.Fatal(err)
+	}
 	if err := h.s.Delete(ctx, CleanupSeedID); err != nil { // deletable, unlike the compaction seed
 		t.Fatal(err)
 	}
@@ -652,3 +660,30 @@ func (c *countHandler) Enabled(context.Context, slog.Level) bool  { return true 
 func (c *countHandler) Handle(context.Context, slog.Record) error { c.n.Add(1); return nil }
 func (c *countHandler) WithAttrs([]slog.Attr) slog.Handler        { return c }
 func (c *countHandler) WithGroup(string) slog.Handler             { return c }
+
+// A hosted repository that verifies uploads gets the seed's task when no
+// firewall.verify-pending task exists; one of another id counts.
+func TestEnsureVerifyPending(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	if ok, err := h.s.EnsureVerifyPending(ctx); err != nil || !ok {
+		t.Fatalf("first: %v %v", ok, err)
+	}
+	vp := h.get(t, VerifySeedID)
+	if vp.Type != TypeFirewallVerifyPending || vp.Schedule != "hourly:00" || !vp.Enabled || vp.NextRun.IsZero() {
+		t.Fatalf("task: %+v", vp)
+	}
+	if ok, err := h.s.EnsureVerifyPending(ctx); err != nil || ok {
+		t.Fatalf("again: %v %v", ok, err)
+	}
+	if err := h.s.Delete(ctx, VerifySeedID); err != nil {
+		t.Fatal(err)
+	}
+	h.create(t, Def{Name: "mine", Type: TypeFirewallVerifyPending, Schedule: "daily:02:00"})
+	if ok, err := h.s.EnsureVerifyPending(ctx); err != nil || ok {
+		t.Fatalf("with another task of the type: %v %v", ok, err)
+	}
+	if _, err := h.s.Get(ctx, VerifySeedID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("created beside the other task: %v", err)
+	}
+}

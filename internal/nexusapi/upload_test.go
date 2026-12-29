@@ -901,3 +901,91 @@ func TestNexusEditPrivilegePublishesNpm(t *testing.T) {
 	e.asWant("PUT", "/repository/npm-hosted/-/package/pkg/dist-tags/beta", "dep", "longenough1", `"1.0.0"`, 201)
 	e.asWant("DELETE", "/repository/npm-hosted/pkg", "dep", "longenough1", "", 403) // no delete privilege
 }
+
+// startFirewall runs the app with the proxy central of a fake Maven
+// Central, which publishes the .sha1 of official (and answers 503 to
+// everything while *down), and the hosted maven-ext, whose upload firewall
+// verifies against central; ci may write to it.
+func startFirewall(t *testing.T, official map[string]string, down *bool) *env {
+	t.Helper()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if *down {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		body, ok := official[strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/m2/"), ".sha1")]
+		if !ok || !strings.HasSuffix(r.URL.Path, ".sha1") {
+			http.NotFound(w, r)
+			return
+		}
+		sum := sha1.Sum([]byte(body))
+		io.WriteString(w, hex.EncodeToString(sum[:]))
+	}))
+	t.Cleanup(up.Close)
+	h, _ := bcrypt.GenerateFromPassword([]byte("pw"), bcrypt.MinCost)
+	cfg, err := config.Parse([]byte(fmt.Sprintf(`
+dataDir: %s
+baseURL: http://nexus.example.com
+users:
+  - { name: ci, passwordHash: %q, roles: [deployer] }
+roles:
+  deployer: { write: [maven-ext] }
+repositories:
+  - { name: central, format: maven, type: proxy, remote: %s/m2/ }
+  - { name: maven-ext, format: maven, type: hosted, writePolicy: allow_once, firewall: { enabled: true, verify: true, verifyAgainst: central } }
+`, t.TempDir(), string(h), up.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Database.URL = metatest.URL(t, cfg.DataDir)
+	a, err := app.New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(a.Handler)
+	t.Cleanup(func() { ts.Close(); a.Close() })
+	return &env{t, ts}
+}
+
+// A repository that verifies uploads takes no generated POM: it matches no
+// official one and names no dependencies. Nothing of the upload is stored.
+func TestGeneratePomRefusedOnVerify(t *testing.T) {
+	down := false
+	e := startFirewall(t, nil, &down)
+	e.wantInvalid("generate-pom", "this repository verifies uploads against the official repository: upload the official POM", "ci", "maven-ext",
+		fld("maven2.groupId", "org.example"), fld("maven2.artifactId", "app"), fld("maven2.version", "1.0"),
+		fld("maven2.generate-pom", "true"), fil("maven2.asset1", "app.jar", []byte("jar")), fld("maven2.asset1.extension", "jar"))
+	e.missing("/repository/maven-ext/org/example/app/1.0/app-1.0.jar")
+	e.missing("/repository/maven-ext/org/example/app/1.0/app-1.0.pom")
+}
+
+// The upload API goes through the Maven PUT and so through the firewall,
+// wired by the app to the remote of central: official files pass, a file
+// central does not publish is a 403, and files central cannot be asked
+// about are stored pending with the firewall header on the 204.
+func TestUploadFirewall(t *testing.T) {
+	pom, jar := simplePOM("org.springframework.boot", "spring-boot", "3.5.0"), "official jar"
+	const dir = "org/springframework/boot/spring-boot/3.5.0/"
+	down := false
+	e := startFirewall(t, map[string]string{dir + "spring-boot-3.5.0.pom": pom, dir + "spring-boot-3.5.0.jar": jar}, &down)
+	upload := func(pom string, files ...part) (int, []byte, http.Header) {
+		parts := append([]part{fil("maven2.asset1", "pom.xml", []byte(pom)), fld("maven2.asset1.extension", "pom")}, files...)
+		body, ct := form(parts...)
+		return e.send("POST", v1+"/components?repository=maven-ext", "ci", ct, body)
+	}
+	if st, b, h := upload(pom, fil("maven2.asset2", "x.jar", []byte(jar)), fld("maven2.asset2.extension", "jar")); st != 204 || h.Get("X-Commandcenter-Firewall") != "" {
+		t.Fatalf("official files: %d %s %v", st, b, h)
+	}
+	if b := e.body("/repository/maven-ext/" + dir + "spring-boot-3.5.0.jar"); b != jar {
+		t.Fatalf("jar: %q", b)
+	}
+	st, b, h := upload(simplePOM("org.springframework.boot", "spring-boot", "3.5.1"))
+	if st != 403 || !strings.Contains(string(b), "not-upstream") || h.Get("X-Commandcenter-Firewall") != "" {
+		t.Fatalf("a POM central does not publish: %d %s %v", st, b, h)
+	}
+	e.missing("/repository/maven-ext/org/springframework/boot/spring-boot/3.5.1/spring-boot-3.5.1.pom")
+	down = true
+	if st, b, h := upload(simplePOM("org.springframework.boot", "spring-boot", "3.6.0")); st != 204 || h.Get("X-Commandcenter-Firewall") != "pending" {
+		t.Fatalf("central down: %d %s %v", st, b, h)
+	}
+}

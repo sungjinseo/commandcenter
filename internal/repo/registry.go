@@ -62,6 +62,12 @@ type Registry struct {
 	// again.
 	OnDelete func(ctx context.Context, name string, roles []string)
 
+	// OnSave, if set, is called after Create or Update stored def (defaults
+	// applied), with the registry lock held. The app uses it for what a
+	// definition needs beside it: the firewall.verify-pending task of a
+	// hosted repository whose firewall verifies uploads.
+	OnSave func(ctx context.Context, def config.Repository)
+
 	// Policies looks up a cleanup policy's format ("all" or a format) by
 	// name; ok is false when there is no such policy (cleanup.PolicyLookup).
 	// Create and Update call it, under the registry lock, for a definition that
@@ -321,6 +327,9 @@ func (r *Registry) CreateDef(ctx context.Context, def config.Repository) (config
 	gens[def.Name] = gen
 	r.snap.Store(newSnapshot(list, gens))
 	r.written(ctx)
+	if r.OnSave != nil {
+		r.OnSave(ctx, cloneDef(def))
+	}
 	return cloneDef(def), nil
 }
 
@@ -450,12 +459,16 @@ func (r *Registry) UpdateDef(ctx context.Context, name string, def config.Reposi
 	}
 	r.snap.Store(newSnapshot(list, gens))
 	r.written(ctx)
+	if r.OnSave != nil {
+		r.OnSave(ctx, cloneDef(def))
+	}
 	return cloneDef(def), nil
 }
 
 // Delete removes the named repository, purges its rows (plan 9 Decision 4)
 // and removes the role privileges on it (QA N-25). A repository that is a
-// member or writeMember of a group is refused with 409, naming the groups.
+// member or writeMember of a group, or the verifyAgainst of a firewall, is
+// refused with 409, naming the repositories that use it.
 func (r *Registry) Delete(ctx context.Context, name string) error {
 	unlock, err := r.lock(ctx)
 	if err != nil {
@@ -474,6 +487,15 @@ func (r *Registry) Delete(ctx context.Context, name string) error {
 	}
 	if len(groups) > 0 {
 		return Errorf(http.StatusConflict, "repository %q is used by group repositories: %s", name, strings.Join(groups, ", "))
+	}
+	var verified []string
+	for _, rp := range s.Sorted {
+		if rp.Firewall != nil && rp.Firewall.VerifyAgainst == name {
+			verified = append(verified, rp.Name)
+		}
+	}
+	if len(verified) > 0 {
+		return Errorf(http.StatusConflict, "repository %q is the firewall.verifyAgainst of: %s", name, strings.Join(verified, ", "))
 	}
 	roles, err := r.db.DeleteRepository(ctx, name)
 	if err != nil {
@@ -639,6 +661,7 @@ func cloneDef(def config.Repository) config.Repository {
 	if def.Firewall != nil {
 		f := *def.Firewall
 		f.AllowList = slices.Clone(f.AllowList)
+		f.Namespaces = slices.Clone(f.Namespaces)
 		if f.BlockMalicious != nil {
 			v := *f.BlockMalicious
 			f.BlockMalicious = &v

@@ -27,6 +27,7 @@ import (
 	"commandcenter/internal/meta"
 	"commandcenter/internal/proxy"
 	"commandcenter/internal/repo"
+	"commandcenter/internal/upstream"
 )
 
 // Settings keys: the vulnerability settings, and the record of the last
@@ -125,6 +126,10 @@ type Service struct {
 	Events  repo.EventSink // firewall.blocked, firewall.release, vulnerability.import; nil records none
 	TempDir string         // where uploaded and downloaded dumps are spooled; "" is the system's
 	Log     *slog.Logger
+	// Upstream returns the Getter that reaches the remote of proxy rp, the
+	// verifyAgainst of a hosted firewall (Admit). Nil, or a nil Getter,
+	// means no remote: only checksum bundles and the proxy's cache count.
+	Upstream func(ctx context.Context, rp *repo.Repository) upstream.Getter
 
 	mu       sync.Mutex
 	settings Settings
@@ -715,10 +720,13 @@ func (s *Service) fetchDetails(ctx context.Context, c *http.Client, base string,
 var allowREs sync.Map // pattern -> *regexp.Regexp
 
 // allowListed reports whether coordinate (name@version) matches an entry
-// of list. Entries are validated on write; one that does not compile is
-// skipped.
-func allowListed(list []string, coordinate string) bool {
-	for _, p := range list {
+// of list.
+func allowListed(list []string, coordinate string) bool { return matchAny(list, coordinate) }
+
+// matchAny reports whether s matches one of the RE2 patterns. Patterns are
+// validated on write; one that does not compile is skipped.
+func matchAny(patterns []string, s string) bool {
+	for _, p := range patterns {
 		re, ok := allowREs.Load(p)
 		if !ok {
 			c, err := regexp.Compile(p)
@@ -727,7 +735,7 @@ func allowListed(list []string, coordinate string) bool {
 			}
 			re, _ = allowREs.LoadOrStore(p, c)
 		}
-		if re.(*regexp.Regexp).MatchString(coordinate) {
+		if re.(*regexp.Regexp).MatchString(s) {
 			return true
 		}
 	}
@@ -749,17 +757,33 @@ func Blocking(fw *config.Firewall, r Result) []Vulnerability {
 	return out
 }
 
-// Firewall decides whether the file at path of repository repoName may be
-// served (repo.Store.Firewall): a proxy with an enabled firewall refuses,
-// with 403, a file of a component its policy quarantines, whether the
-// file was just downloaded or cached long ago. Everything else is served:
-// hosted and group repositories, files that are no component, components
-// on the allow list, and any lookup that fails (fail open; the online
-// lookup's failure leaves the local data, which still blocks).
-func (s *Service) Firewall(ctx context.Context, repoName, path string) error {
+// Firewall decides whether the file at path of repository repoName, whose
+// stored content is sha256 (hex; "" for a file not stored, a proxy's HEAD
+// answered by its remote), may be served (repo.Store.Firewall).
+//
+// A hosted repository with an enabled firewall first applies the upload
+// verdict of that content: pending and rejected are refused with 403, a
+// file with no verdict (stored before the firewall was on, or no package
+// file) and passed, released or audit go on. A verdict that cannot be read
+// refuses with 503 (fail closed: a pending file must not slip out).
+//
+// Then a proxy or hosted repository with an enabled firewall refuses, with
+// 403, a file of a component its policy quarantines, whether the file was
+// just downloaded, cached or uploaded long ago (an advisory published
+// later); audit mode records the quarantine and the event but serves it.
+// Everything else is served: group repositories, files that are no
+// component, components on the allow list, and any OSV lookup that fails
+// (fail open; the online lookup's failure leaves the local data, which
+// still blocks).
+func (s *Service) Firewall(ctx context.Context, repoName, path, sha256 string) error {
 	rp := s.Repos.Get(repoName)
-	if rp == nil || rp.Type != "proxy" || rp.Firewall == nil || !rp.Firewall.Enabled {
+	if rp == nil || (rp.Type != "proxy" && rp.Type != "hosted") || rp.Firewall == nil || !rp.Firewall.Enabled {
 		return nil
+	}
+	if rp.Type == "hosted" {
+		if err := s.uploadVerdict(ctx, rp, path, sha256); err != nil {
+			return err
+		}
 	}
 	group, name, version, ok := component.DeriveAsset(rp.Format, path)
 	if !ok {
@@ -791,6 +815,10 @@ func (s *Service) Firewall(ctx context.Context, repoName, path string) error {
 	if created {
 		s.emit("firewall.blocked", auth.FromContext(ctx).Owner(), rp.Name, p.Coordinate(), truncate(strings.Join(ids, ","), 500))
 	}
+	if rp.Firewall.Audit() {
+		s.log().Info("firewall audit: a quarantined component is served", "repo", repoName, "component", p.Coordinate())
+		return nil
+	}
 	return &repo.Error{Status: http.StatusForbidden, Msg: refusal(p, rp.Name, block)}
 }
 
@@ -804,6 +832,13 @@ func truncate(s string, n int) string {
 // refusal is the 403 body: the component, the repository and the
 // advisories, which clients print.
 func refusal(p Package, repoName string, vs []Vulnerability) string {
+	return fmt.Sprintf("%s %s is quarantined by the firewall of repository %q: %s",
+		p.Ecosystem, p.Coordinate(), repoName, advisories(vs))
+}
+
+// advisories lists vs for a refusal, at most ten, with the OSV page of the
+// first.
+func advisories(vs []Vulnerability) string {
 	var parts []string
 	for i, v := range vs {
 		if i == 10 {
@@ -819,21 +854,20 @@ func refusal(p Package, repoName string, vs []Vulnerability) string {
 		}
 		parts = append(parts, v.ID+" ("+why+")")
 	}
-	return fmt.Sprintf("%s %s is quarantined by the firewall of repository %q: %s; see %s",
-		p.Ecosystem, p.Coordinate(), repoName, strings.Join(parts, ", "), osvURL(vs[0].ID))
+	return strings.Join(parts, ", ") + "; see " + osvURL(vs[0].ID)
 }
 
 // AllowEntry is the allow-list entry that releases one component.
 func AllowEntry(name, version string) string { return "^" + regexp.QuoteMeta(name+"@"+version) + "$" }
 
-// Release lets proxy repoName serve name@version again: its allow list
-// gets AllowEntry (once) and the quarantine row goes.
+// Release lets proxy or hosted repoName serve name@version again: its allow
+// list gets AllowEntry (once) and the quarantine row goes.
 func (s *Service) Release(ctx context.Context, repoName, name, version string) (string, error) {
 	rp := s.Repos.Get(repoName)
 	if rp == nil {
 		return "", repo.Errorf(http.StatusNotFound, "repository %q not found", repoName)
 	}
-	if rp.Type != "proxy" || rp.Firewall == nil {
+	if rp.Type != "proxy" && rp.Type != "hosted" || rp.Firewall == nil {
 		return "", repo.Errorf(http.StatusBadRequest, "repository %q has no firewall", repoName)
 	}
 	entry := AllowEntry(name, version)

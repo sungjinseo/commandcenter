@@ -323,6 +323,22 @@ func TestUploadWired(t *testing.T) {
 	}
 }
 
+// TestUploadVerdictVulnRelease: the upload verdicts tab releases a
+// vulnerability refusal through the allow list (quarantine release, which
+// needs no quarantine row), naming the verdict's coordinate and version.
+func TestUploadVerdictVulnRelease(t *testing.T) {
+	js := readStatic(t, "settings.js")
+	for _, want := range []string{
+		`if (x.reason === "vulnerability" && x.state !== "released" && x.state !== "passed") {`,
+		`api("firewall/quarantine/release", { method: "POST", body: { repository: x.repository, name: x.coordinate, version: x.version } })`,
+		`t("uv.vulnReleased", {`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("settings.js does not contain %s", want)
+		}
+	}
+}
+
 // TestOpsWired: the plan 11 operations screens are reachable and use the
 // operations APIs (Decision 8).
 func TestOpsWired(t *testing.T) {

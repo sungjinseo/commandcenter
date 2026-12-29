@@ -818,3 +818,35 @@ func TestRemoteChangeInvalidatesNpmProxy(t *testing.T) {
 		t.Fatalf("after the new remote: npm checked %v, maven checked %v", checked("n"), checked("m"))
 	}
 }
+
+// A proxy a hosted firewall verifies against cannot be deleted: the stored
+// list would no longer validate and the next start would refuse it.
+func TestRegistryDeleteVerifyAgainstConflicts(t *testing.T) {
+	reg, _ := newRegistry(t,
+		config.Repository{Name: "central", Format: "maven", Type: "proxy", Remote: "https://x.example/maven2"},
+		config.Repository{Name: "third", Format: "maven", Type: "hosted",
+			Firewall: &config.Firewall{Enabled: true, Verify: true, VerifyAgainst: "central"}})
+	ctx := context.Background()
+	err := reg.Delete(ctx, "central")
+	if StatusOf(err) != http.StatusConflict || !strings.Contains(err.Error(), "third") {
+		t.Fatalf("delete verifyAgainst proxy: %v", err)
+	}
+	if reg.Get("central") == nil {
+		t.Fatal("rejected delete removed the repository")
+	}
+	if err := reg.Delete(ctx, "third"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Delete(ctx, "central"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCloneDefCopiesFirewallNamespaces(t *testing.T) {
+	def := config.Repository{Firewall: &config.Firewall{Namespaces: []string{"^a"}}}
+	got := cloneDef(def)
+	got.Firewall.Namespaces[0] = "^b"
+	if def.Firewall.Namespaces[0] != "^a" {
+		t.Fatal("namespaces are shared with the copy")
+	}
+}

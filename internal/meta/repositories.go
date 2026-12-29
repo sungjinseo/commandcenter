@@ -191,6 +191,9 @@ func (d *DB) UpdateRepositoryGen(ctx context.Context, def config.Repository) (ui
 		if err := json.Unmarshal([]byte(old), &prev); err != nil {
 			return fmt.Errorf("repository %q: decode stored definition: %w", def.Name, err)
 		}
+		if err := raiseCompatFor(ctx, tx.q, def); err != nil {
+			return err
+		}
 		if _, err := tx.q.ExecContext(ctx, `UPDATE repositories SET format = ?, type = ?, config = ?, updated_at = ? WHERE name = ?`,
 			def.Format, def.Type, string(js), toMs(time.Now()), def.Name); err != nil {
 			return err
@@ -363,7 +366,7 @@ func dropRepoPrivileges(ctx context.Context, q querier, name string) ([]string, 
 }
 
 func purgeRepository(ctx context.Context, q querier, name string) error {
-	for _, table := range []string{"assets", "packages", "dist_tags", "negative_cache", "component_tags", "blob_store_moves", "vuln_findings", "firewall_quarantine", "repo_usage", "eval_components"} {
+	for _, table := range []string{"assets", "packages", "dist_tags", "negative_cache", "component_tags", "blob_store_moves", "vuln_findings", "firewall_quarantine", "upload_verdicts", "repo_usage", "eval_components"} {
 		if _, err := q.ExecContext(ctx, `DELETE FROM `+table+` WHERE repo = ?`, name); err != nil {
 			return fmt.Errorf("purge %s of %q: %w", table, name, err)
 		}
@@ -372,6 +375,9 @@ func purgeRepository(ctx context.Context, q querier, name string) error {
 }
 
 func insertRepository(ctx context.Context, q querier, def config.Repository, gen int64) error {
+	if err := raiseCompatFor(ctx, q, def); err != nil {
+		return err
+	}
 	js, err := json.Marshal(def)
 	if err != nil {
 		return err

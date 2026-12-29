@@ -45,6 +45,10 @@ func (h *Handler) push(w http.ResponseWriter, r *http.Request, rp *repo.Reposito
 	}
 	name, ver := a.Name, a.rowVersion()
 	now := repo.PublishedAt(r.Context(), h.Now()).UTC()
+	pending, err := h.Store.AdmitUpload(r.Context(), rp, gemFile(fullName(name, ver)), sums)
+	if err != nil {
+		return err
+	}
 	unlock, err := h.Store.Lock(r.Context(), "rubygems\x00"+rp.Name)
 	if err != nil {
 		return err
@@ -74,6 +78,9 @@ func (h *Handler) push(w http.ResponseWriter, r *http.Request, rp *repo.Reposito
 		return err
 	}
 	h.Store.Emit(r, "upload", rp.Name, name+"@"+ver, "")
+	if pending {
+		repo.MarkPending(w)
+	}
 	w.Header().Set("Content-Type", ctText)
 	fmt.Fprintf(w, "Successfully registered gem: %s (%s)\n", name, ver)
 	return nil

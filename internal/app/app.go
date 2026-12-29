@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +63,7 @@ import (
 	"commandcenter/internal/tasks"
 	"commandcenter/internal/transfer"
 	"commandcenter/internal/ui"
+	"commandcenter/internal/upstream"
 	"commandcenter/internal/vuln"
 	"commandcenter/internal/webhook"
 )
@@ -487,7 +489,7 @@ func openBlobStores(cfg *config.Config, db *meta.DB, peers blob.Peers, log *slog
 // without replication.
 func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, repl *replication, db *meta.DB, o options, node string) (*App, error) {
 	hasStore := func(name string) bool { return blobs[name] != nil } // before the map is shared
-	defs, err := loadRepositories(cfg, log, db, hasStore)
+	defs, imported, err := loadRepositories(cfg, log, db, hasStore)
 	if err != nil {
 		return nil, err
 	}
@@ -586,6 +588,11 @@ func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, r
 	if err := taskSvc.Seed(context.Background()); err != nil {
 		return nil, err
 	}
+	if imported && slices.ContainsFunc(defs, verifiesUploads) {
+		if _, err := taskSvc.EnsureVerifyPending(context.Background()); err != nil {
+			return nil, fmt.Errorf("create the firewall.verify-pending task: %w", err)
+		}
+	}
 	if taskSvc.Transfer, err = newTransfer(cfg, db, store, handlers, map[string]transfer.RebuildFunc{
 		"maven": func(ctx context.Context, rp *repo.Repository, logf func(string, ...any)) error {
 			res, err := mavenH.RebuildMetadata(ctx, rp, 0, logf)
@@ -630,6 +637,18 @@ func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, r
 	taskSvc.Mail = mailer
 
 	registry.Policies = cleanup.PolicyLookup(db)
+	// A hosted repository whose firewall verifies uploads needs the task
+	// that judges its pending uploads again. The save is done: a failure
+	// is logged.
+	registry.OnSave = func(ctx context.Context, def config.Repository) {
+		if !verifiesUploads(def) {
+			return
+		}
+		if _, err := taskSvc.EnsureVerifyPending(context.WithoutCancel(ctx)); err != nil {
+			log.Warn("could not create the firewall.verify-pending task; pending uploads are judged again only when a checksum bundle is imported",
+				"repository", def.Name, "err", logsafe.Err(err))
+		}
+	}
 	dockerH.Repos = registry
 	// Routing rules: loaded once here, reloaded by the UI after a change,
 	// and applied by both fetchers before any remote request.
@@ -746,10 +765,23 @@ func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, r
 	}
 	a.Tasks = taskSvc
 	store.SyncNodes = a.syncNodes
-	// Vulnerability data and the proxy firewall, asked before every file a
-	// format handler serves.
+	// Vulnerability data and the firewall (proxy quarantine, hosted upload
+	// verdicts), asked before every file a format handler serves.
 	vulnSvc := &vuln.Service{DB: db, Repos: registry, Events: hooks, TempDir: cfg.DataDir, Log: log}
 	store.Firewall = vulnSvc.Firewall
+	// The upload firewall of hosted repositories asks the remote of their
+	// verifyAgainst proxy through the proxy's egress, credentials and
+	// auto-block; Admit bounds each question (15 s).
+	vulnSvc.Upstream = func(_ context.Context, px *repo.Repository) upstream.Getter {
+		if !px.IsOnline() {
+			return nil
+		}
+		return func(ctx context.Context, u string) (*http.Response, error) { return fetcher.Request(ctx, px, u) }
+	}
+	store.Admit = func(ctx context.Context, rp *repo.Repository, path string, sums blob.Sums) (string, error) {
+		v, err := vulnSvc.Admit(ctx, rp, path, sums)
+		return v.State, err
+	}
 	taskSvc.Vuln, a.Vuln = vulnSvc, vulnSvc
 	webUI := &ui.UI{
 		Repos:    registry,
@@ -853,17 +885,18 @@ func (w *statusOnly) WriteHeader(code int) {
 func (w *statusOnly) Write(b []byte) (int, error) { w.WriteHeader(http.StatusOK); return len(b), nil }
 
 // loadRepositories imports cfg.Repositories into the database on the first
-// start, then returns the stored definitions (plan 9 Decision 1).
-func loadRepositories(cfg *config.Config, log *slog.Logger, db *meta.DB, hasStore func(string) bool) ([]config.Repository, error) {
+// start, then returns the stored definitions (plan 9 Decision 1) and whether
+// it imported them.
+func loadRepositories(cfg *config.Config, log *slog.Logger, db *meta.DB, hasStore func(string) bool) ([]config.Repository, bool, error) {
 	ctx := context.Background()
 	done, err := db.RepositoriesImported(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("load repositories: %w", err)
+		return nil, false, fmt.Errorf("load repositories: %w", err)
 	}
 	// The section only matters for the import; afterwards a problem in it
 	// is part of the "ignored" warning, not a startup failure.
 	if !done && cfg.RepositoriesErr != nil {
-		return nil, cfg.RepositoriesErr
+		return nil, false, cfg.RepositoriesErr
 	}
 	if !done {
 		var errs []error
@@ -873,12 +906,12 @@ func loadRepositories(cfg *config.Config, log *slog.Logger, db *meta.DB, hasStor
 			}
 		}
 		if err := errors.Join(errs...); err != nil {
-			return nil, fmt.Errorf("import repositories: %w", err)
+			return nil, false, fmt.Errorf("import repositories: %w", err)
 		}
 	}
 	imported, err := db.ImportRepositories(ctx, cfg.Repositories)
 	if err != nil {
-		return nil, fmt.Errorf("import repositories: %w", err)
+		return nil, false, fmt.Errorf("import repositories: %w", err)
 	}
 	if imported {
 		log.Info("imported repositories from the config file into the metadata database", "count", len(cfg.Repositories))
@@ -896,7 +929,7 @@ func loadRepositories(cfg *config.Config, log *slog.Logger, db *meta.DB, hasStor
 	}
 	defs, err := db.ListRepositories(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("load repositories: %w", err)
+		return nil, false, fmt.Errorf("load repositories: %w", err)
 	}
 	var plain []string // proxies whose remote URL holds credentials the secret key does not seal
 	// Older builds stored negative durations and groups listing a member
@@ -919,9 +952,9 @@ func loadRepositories(cfg *config.Config, log *slog.Logger, db *meta.DB, hasStor
 			"repos", strings.Join(plain, ", "))
 	}
 	if err := config.ValidateRepositories(defs); err != nil {
-		return nil, fmt.Errorf("stored repositories are invalid: %w", err)
+		return nil, false, fmt.Errorf("stored repositories are invalid: %w", err)
 	}
-	return defs, nil
+	return defs, imported, nil
 }
 
 // warnUnusableKeys reports the stored keys of a repository that pgp does
@@ -1608,4 +1641,10 @@ func newTransfer(cfg *config.Config, db *meta.DB, store *repo.Store, handlers ma
 		}
 	}
 	return &transfer.Service{DB: db, Store: store, Root: root, Version: Version, Lockers: lockers, Rebuild: rebuild}, nil
+}
+
+// verifiesUploads reports whether def is a hosted repository whose enabled
+// firewall compares uploads with the official distribution.
+func verifiesUploads(def config.Repository) bool {
+	return def.Type == "hosted" && def.Firewall != nil && def.Firewall.Enabled && def.Firewall.Verify
 }

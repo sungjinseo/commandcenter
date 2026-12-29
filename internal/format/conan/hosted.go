@@ -236,6 +236,12 @@ func (h *Handler) put(w http.ResponseWriter, r *http.Request, rp *repo.Repositor
 	if err != nil {
 		return uploadErr(err)
 	}
+	// Every file of a recipe or package names the reference, so the upload
+	// firewall judges each.
+	pending, err := h.Store.AdmitUpload(ctx, rp, path, sums)
+	if err != nil {
+		return err
+	}
 	unlock, err := h.Store.Lock(ctx, lockKey(rp, rt.Ref))
 	if err != nil {
 		return err
@@ -265,6 +271,9 @@ func (h *Handler) put(w http.ResponseWriter, r *http.Request, rp *repo.Repositor
 	})
 	if err != nil {
 		return err
+	}
+	if pending {
+		repo.MarkPending(w)
 	}
 	if !created {
 		w.WriteHeader(http.StatusOK)

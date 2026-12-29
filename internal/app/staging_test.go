@@ -31,14 +31,15 @@ import (
 )
 
 // stagingEnv runs the whole app: admin "admin", deployer "ci" (every
-// action everywhere) and "dev", all with password "pw".
+// action everywhere) and "dev", all with password "pw". extra are more
+// repositories, each a YAML flow mapping.
 type stagingEnv struct {
 	t  *testing.T
 	a  *App
 	ts *httptest.Server
 }
 
-func newStagingEnv(t *testing.T) *stagingEnv {
+func newStagingEnv(t *testing.T, extra ...string) *stagingEnv {
 	t.Helper()
 	h, _ := bcrypt.GenerateFromPassword([]byte("pw"), bcrypt.MinCost)
 	cfg, err := config.Parse([]byte(fmt.Sprintf(`
@@ -67,7 +68,7 @@ repositories:
   - { name: yum-b, format: yum, type: hosted }
   - { name: docker-a, format: docker, type: hosted }
   - { name: docker-b, format: docker, type: hosted }
-`, t.TempDir(), string(h), string(h), string(h))))
+%s`, t.TempDir(), string(h), string(h), string(h), extraRepos(extra))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,6 +81,14 @@ repositories:
 	ts := httptest.NewServer(a.Handler)
 	t.Cleanup(func() { ts.Close(); a.Tasks.Stop(); a.Close() })
 	return &stagingEnv{t, a, ts}
+}
+
+func extraRepos(extra []string) string {
+	var b strings.Builder
+	for _, r := range extra {
+		b.WriteString("  - " + r + "\n")
+	}
+	return b.String()
 }
 
 // do sends method path as user with body (a string or bytes) and the

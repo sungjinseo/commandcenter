@@ -251,10 +251,10 @@ func TestOnlineFailureFailsOpen(t *testing.T) {
 	if err != nil || res.Status != "unknown" || len(res.Vulnerabilities) != 0 {
 		t.Fatalf("lodash: %+v %v", res, err)
 	}
-	if err := e.s.Firewall(ctx, "npm-proxy", "lodash/-/lodash-4.17.20.tgz"); err != nil {
+	if err := e.s.Firewall(ctx, "npm-proxy", "lodash/-/lodash-4.17.20.tgz", ""); err != nil {
 		t.Fatalf("lodash refused while the API is down: %v", err)
 	}
-	err = e.s.Firewall(ctx, "npm-proxy", "evil/-/evil-1.0.0.tgz")
+	err = e.s.Firewall(ctx, "npm-proxy", "evil/-/evil-1.0.0.tgz", "")
 	if repo.StatusOf(err) != http.StatusForbidden || !strings.Contains(err.Error(), "MAL-2024-0001 (malicious package)") {
 		t.Fatalf("evil: %v", err)
 	}
@@ -284,24 +284,24 @@ func TestFirewallQuarantineAndRelease(t *testing.T) {
 	e.osv.affected["npm|evil|1.0.0"] = []string{"MAL-2024-0001"}
 	e.osv.vulns["GHSA-crit"], e.osv.vulns["GHSA-low"], e.osv.vulns["MAL-2024-0001"] = ghsaCritical, ghsaLow, malEvil
 
-	err := e.s.Firewall(ctx, "npm-proxy", "lodash/-/lodash-4.17.20.tgz")
+	err := e.s.Firewall(ctx, "npm-proxy", "lodash/-/lodash-4.17.20.tgz", "")
 	if repo.StatusOf(err) != http.StatusForbidden || !strings.Contains(err.Error(), "npm lodash@4.17.20 is quarantined") ||
 		!strings.Contains(err.Error(), "GHSA-crit (critical 9.8)") {
 		t.Fatalf("critical: %v", err)
 	}
-	if err := e.s.Firewall(ctx, "npm-proxy", "lodash/-/lodash-4.17.21.tgz"); err != nil {
+	if err := e.s.Firewall(ctx, "npm-proxy", "lodash/-/lodash-4.17.21.tgz", ""); err != nil {
 		t.Fatalf("low is served: %v", err)
 	}
-	if err := e.s.Firewall(ctx, "npm-proxy", "evil/-/evil-1.0.0.tgz"); repo.StatusOf(err) != http.StatusForbidden {
+	if err := e.s.Firewall(ctx, "npm-proxy", "evil/-/evil-1.0.0.tgz", ""); repo.StatusOf(err) != http.StatusForbidden {
 		t.Fatalf("malware: %v", err)
 	}
 	// Hosted repositories, proxies without a firewall and metadata files are never refused.
 	for _, c := range [][2]string{{"npm-hosted", "evil/-/evil-1.0.0.tgz"}, {"pypi-proxy", "packages/evil/evil-1.0.tar.gz"}, {"npm-proxy", "evil"}} {
-		if err := e.s.Firewall(ctx, c[0], c[1]); err != nil {
+		if err := e.s.Firewall(ctx, c[0], c[1], ""); err != nil {
 			t.Fatalf("%s %s: %v", c[0], c[1], err)
 		}
 	}
-	e.s.Firewall(ctx, "npm-proxy", "evil/-/evil-1.0.0.tgz") // counted, one event
+	e.s.Firewall(ctx, "npm-proxy", "evil/-/evil-1.0.0.tgz", "") // counted, one event
 	items, _ := e.s.DB.ListQuarantine(ctx, "npm-proxy", 10)
 	if len(items) != 2 {
 		t.Fatalf("quarantine: %+v", items)
@@ -324,14 +324,29 @@ func TestFirewallQuarantineAndRelease(t *testing.T) {
 	if fw := e.s.Repos.Get("npm-proxy").Firewall; !slices.Equal(fw.AllowList, []string{entry}) || !fw.Enabled || fw.BlockSeverityAtLeast != "critical" {
 		t.Fatalf("firewall after release: %+v", fw)
 	}
-	if err := e.s.Firewall(ctx, "npm-proxy", "lodash/-/lodash-4.17.20.tgz"); err != nil {
+	if err := e.s.Firewall(ctx, "npm-proxy", "lodash/-/lodash-4.17.20.tgz", ""); err != nil {
 		t.Fatalf("released: %v", err)
 	}
 	if items, _ := e.s.DB.ListQuarantine(ctx, "npm-proxy", 10); len(items) != 1 || items[0].Name != "evil" {
 		t.Fatalf("quarantine after release: %+v", items)
 	}
+	// A hosted repository's firewall is released the same way (its OSV
+	// download blocks are quarantined too); one without a firewall has none.
 	if _, err := e.s.Release(ctx, "npm-hosted", "x", "1"); repo.StatusOf(err) != http.StatusBadRequest {
-		t.Fatalf("release on hosted: %v", err)
+		t.Fatalf("release on hosted without a firewall: %v", err)
+	}
+	if _, err := e.s.Release(ctx, "pypi-proxy", "x", "1"); repo.StatusOf(err) != http.StatusBadRequest {
+		t.Fatalf("release on a proxy without a firewall: %v", err)
+	}
+	if _, err := e.s.Repos.UpdateDef(ctx, "npm-hosted", config.Repository{Firewall: &config.Firewall{Enabled: true}}, repo.ClearSecrets{}); err != nil {
+		t.Fatal(err)
+	}
+	entry, err = e.s.Release(ctx, "npm-hosted", "evil", "1.0.0")
+	if err != nil || entry != `^evil@1\.0\.0$` {
+		t.Fatalf("release on hosted: %q %v", entry, err)
+	}
+	if fw := e.s.Repos.Get("npm-hosted").Firewall; !slices.Equal(fw.AllowList, []string{entry}) || !fw.Enabled {
+		t.Fatalf("hosted firewall after release: %+v", fw)
 	}
 }
 

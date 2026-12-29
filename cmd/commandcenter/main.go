@@ -63,13 +63,15 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		return healthcheck(args[1:])
 	case "import-nexus":
 		return importNexus(args[1:], stdout)
+	case "checksum-bundle":
+		return checksumBundle(args[1:], stdout)
 	case "version":
 		fmt.Fprintln(stdout, version)
 		return nil
 	case "config":
 		return configCmd(args[1:], stdin, stdout)
 	}
-	return fmt.Errorf("unknown command %q (commands: serve, hash-password, token create, user reset-password, secret-key rotate, gc, import-nexus, healthcheck, version, config export|apply)", args[0])
+	return fmt.Errorf("unknown command %q (commands: serve, hash-password, token create, user reset-password, secret-key rotate, gc, import-nexus, checksum-bundle, healthcheck, version, config export|apply)", args[0])
 }
 
 // pickConfigPath returns the config file to load. A -config given explicitly

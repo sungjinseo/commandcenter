@@ -10,7 +10,7 @@ import {
   OSV_FORMATS, FORMAT_NAMES, sevBadge, osvLink, icon,
 } from "./util.js";
 import { t } from "./i18n.js";
-import { confirmDelete } from "./browse.js";
+import { confirmDelete, tabs } from "./browse.js";
 import { modal } from "./shell.js";
 import { field, fields, sel, textIn, button, formState, errList, checks } from "./ops.js";
 
@@ -1001,18 +1001,62 @@ export async function viewVulnerability(view) {
       h("div", { class: "stack" },
         card(t("vs.status"), t("vs.statusSub"), statusBody, refresh),
         card(t("vs.importTitle"), t("vs.importSub"), [field(t("vs.file"), file, t("vs.fileHelp"), { full: true }), h("div", { class: "actions" }, go), prog, result]),
+        checksumImportCard(isLive),
         notice([t("vs.tasks"), " ", h("a", { href: "#admin/system/tasks:create" }, t("rf.vulnScanTask"))]))));
   loadStatus();
 }
 
-export async function viewQuarantine(view) {
-  const isLive = alive();
-  const repos = await loadRepos(true);
-  if (!isLive()) return;
-  const fw = repos.filter((r) => r.type === "proxy" && OSV_FORMATS.includes(r.format));
+// checksumImportCard uploads a checksum bundle (JSON Lines, gzip allowed) of
+// the official distribution's files, for hosted repositories that verify
+// uploads: the pending ones are judged again.
+function checksumImportCard(isLive) {
+  const file = h("input", { type: "file", accept: ".jsonl,.gz,.json,application/gzip,application/x-ndjson" });
+  const go = button(t("ck.import"), "primary");
+  const prog = h("p", { class: "tiny muted", role: "status" });
+  const result = h("div", { "aria-live": "polite" });
+  go.addEventListener("click", async () => {
+    const f = file.files && file.files[0];
+    if (!f) { put(result, notice(t("ck.e.file"), "amber")); return; }
+    go.disabled = file.disabled = true;
+    put(result);
+    prog.textContent = t("vs.uploading", { pct: 0, size: fmtBytes(f.size) });
+    try {
+      const d = await upload("firewall/checksums/import", f, (p) => {
+        prog.textContent = p < 1 ? t("vs.uploading", { pct: Math.floor(p * 100), size: fmtBytes(f.size) }) : t("ck.processing");
+      });
+      if (!isLive()) return;
+      prog.textContent = "";
+      const rv = d.reverified || {};
+      const conflicts = d.conflicts || [];
+      put(result, notice(t("ck.imported", { added: fmtNum(d.added), same: fmtNum(d.same), conflicts: fmtNum(d.conflictCount), bad: fmtNum(d.bad),
+        passed: fmtNum(rv.passed), rejected: fmtNum(rv.rejected) }), d.conflictCount ? "amber" : "ok"),
+        conflicts.length ? h("details", null, h("summary", null, t("ck.conflicts", { n: fmtNum(d.conflictCount) })),
+          h("ul", { class: "tiny mono" }, conflicts.slice(0, 50).map((p) => h("li", null, p))),
+          conflicts.length > 50 ? h("div", { class: "tiny muted" }, "+" + fmtNum(d.conflictCount - 50)) : null) : null);
+      file.value = "";
+    } catch (e) {
+      if (!isLive()) return;
+      prog.textContent = "";
+      put(result, notice(e.status === 413 ? t("ck.tooBig") : e.message, "amber"));
+      if (e.status === 401 || e.status === 403) handleError(e);
+    } finally { go.disabled = file.disabled = false; }
+  });
+  return card(t("ck.title"), t("ck.sub"), [field(t("ck.file"), file, t("ck.fileHelp"), { full: true }), h("div", { class: "actions" }, go), prog, result]);
+}
+
+const VERDICT_STATES = { pending: "amber", rejected: "red", audit: "blue", released: "green", passed: "green" };
+const stateText = (s) => ({ pending: t("uv.sPending"), rejected: t("uv.sRejected"), audit: t("uv.sAudit"), released: t("uv.sReleased"), passed: t("uv.sPassed") }[s] || s);
+const REASONS = () => [["vulnerability", t("uv.rVulnerability")], ["namespace", t("uv.rNamespace")], ["checksum-mismatch", t("uv.rMismatch")],
+  ["not-upstream", t("uv.rNotUpstream")], ["no-evidence", t("uv.rNoEvidence")]];
+const reasonText = (r) => (REASONS().find((x) => x[0] === r) || [r, r])[1];
+const verdictBadge = (s) => badge(stateText(s), VERDICT_STATES[s]);
+
+// quarantinePanel lists the components firewalls quarantined for a
+// vulnerability; Release adds them to the repository's allow list.
+function quarantinePanel(isLive, repos, ok) {
+  const fw = repos.filter((r) => (r.type === "proxy" || r.type === "hosted") && OSV_FORMATS.includes(r.format));
   const filter = sel([["", t("q.allRepos")]].concat(fw.map((r) => [r.name, r.name + " · " + (FORMAT_NAMES[r.format] || r.format)])), "", { "aria-label": t("col.repo") });
   const box = h("div", null, loading());
-  const ok = h("div", { class: "notice ok", role: "status", hidden: true });
   const load = async () => {
     put(box, loading());
     try {
@@ -1052,8 +1096,104 @@ export async function viewQuarantine(view) {
   filter.addEventListener("change", load);
   const refresh = button([icon("refresh"), t("st.refresh")], "small");
   refresh.addEventListener("click", load);
-  const c = h("section", { class: "card" }, h("div", { class: "toolbar" }, filter, h("span", { class: "grow" }), refresh), box);
-  put(view, pageHead(t("nav.quarantine"), sub(t("q.sub")), acts(h("a", { class: "btn", href: "#admin/firewall/settings" }, t("nav.vulnerability"))), { eyebrow: t("task.eyebrow") }),
-    ok, c, fw.length ? null : notice(t("q.noFirewall"), "amber"), notice(t("q.note")));
   load();
+  return [h("section", { class: "card" }, h("div", { class: "toolbar" }, filter, h("span", { class: "grow" }), refresh), box),
+    fw.length ? null : notice(t("q.noFirewall"), "amber"), notice(t("q.note"))];
+}
+
+// uploadsPanel lists the upload firewall's verdicts on hosted repositories'
+// files, grouped by component version; Release lets one file's content be
+// served (its sha256 only: the allow list does not change).
+function uploadsPanel(isLive, repos, ok) {
+  const hosted = repos.filter((r) => r.type === "hosted" && OSV_FORMATS.includes(r.format));
+  const repoSel = sel([["", t("uv.allRepos")]].concat(hosted.map((r) => [r.name, r.name + " · " + (FORMAT_NAMES[r.format] || r.format)])), "", { "aria-label": t("col.repo") });
+  const stateSel = sel([["", t("uv.allStates")]].concat(Object.keys(VERDICT_STATES).map((s) => [s, stateText(s)])), "", { "aria-label": t("col.status") });
+  const reasonSel = sel([["", t("uv.allReasons")]].concat(REASONS()), "", { "aria-label": t("uv.reason") });
+  const box = h("div", null, loading());
+  const load = async () => {
+    put(box, loading());
+    try {
+      const q = [];
+      if (repoSel.value) q.push("repository=" + enc(repoSel.value));
+      if (stateSel.value) q.push("state=" + enc(stateSel.value));
+      const list = (await api("firewall/uploads" + (q.length ? "?" + q.join("&") : ""))) || [];
+      if (!isLive()) return;
+      const items = list.filter((x) => !reasonSel.value || x.reason === reasonSel.value);
+      const groups = new Map(); // repository and coordinate@version -> verdicts, in the list's order
+      for (const x of items) {
+        const k = x.repository + "\n" + x.coordinate + "@" + x.version;
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k).push(x);
+      }
+      const rows = [];
+      for (const vs of groups.values()) {
+        const g = vs[0];
+        rows.push(h("tr", { class: "group" },
+          h("td", { colspan: 6 }, h("strong", null, g.coordinate + "@" + g.version), " · ", h("a", { href: adminRepoLink(g.repository) }, g.repository),
+            vs.length > 1 ? h("span", { class: "tiny muted" }, " " + t("uv.files", { n: fmtNum(vs.length) })) : null)));
+        for (const x of vs) {
+          let act = null;
+          if (x.reason === "vulnerability" && x.state !== "released" && x.state !== "passed") {
+            // A vulnerability is released to the allow list (as on the
+            // Vulnerabilities tab), which needs no quarantine row: the next
+            // upload of the version passes.
+            act = button(t("q.release"), "small");
+            act.addEventListener("click", async () => {
+              if (!(await confirmDelete(t("uv.vulnReleaseText", { name: x.coordinate, version: x.version, repo: x.repository }), t("q.releaseTitle"), t("q.release")))) return;
+              act.disabled = true;
+              try {
+                const out = await api("firewall/quarantine/release", { method: "POST", body: { repository: x.repository, name: x.coordinate, version: x.version } });
+                if (!isLive()) return;
+                put(ok, t("uv.vulnReleased", { name: x.coordinate + "@" + x.version, entry: out.allowListEntry, repo: x.repository }));
+                ok.hidden = false;
+                load();
+              } catch (e) { act.disabled = false; handleError(e); }
+            });
+          } else if (x.state === "pending" || x.state === "rejected" || x.state === "audit") {
+            act = button(t("q.release"), "small");
+            act.addEventListener("click", async () => {
+              if (!(await confirmDelete(t("uv.releaseText", { path: x.path, repo: x.repository }), t("uv.releaseTitle"), t("q.release")))) return;
+              act.disabled = true;
+              try {
+                await api("firewall/uploads/release", { method: "POST", body: { repository: x.repository, path: x.path, sha256: x.sha256 } });
+                if (!isLive()) return;
+                put(ok, t("uv.released", { path: x.path, repo: x.repository }));
+                ok.hidden = false;
+                load();
+              } catch (e) { act.disabled = false; handleError(e); }
+            });
+          }
+          rows.push(h("tr", null,
+            h("td", { class: "name" }, h("span", { class: "mono" }, x.path), h("div", { class: "tiny muted mono", title: x.sha256 }, "sha256 " + x.sha256.slice(0, 12))),
+            h("td", { class: "nowrap" }, verdictBadge(x.state)),
+            h("td", null, x.reason ? reasonText(x.reason) : dash, x.detail ? h("div", { class: "tiny muted" }, x.detail) : null),
+            h("td", { class: "nowrap" }, x.uploadedBy || dash),
+            h("td", { class: "nowrap" }, fmtDate(x.created), x.updated !== x.created ? h("div", { class: "tiny muted" }, t("uv.updated", { time: fmtDate(x.updated) })) : null),
+            h("td", { class: "act" }, act)));
+        }
+      }
+      put(box, tbl([t("uv.file"), t("col.status"), t("uv.reason"), t("uv.uploadedBy"), t("uv.created"), { t: h("span", { class: "sr-only" }, t("col.actions")), cls: "act" }],
+        rows, t("uv.none")),
+        list.length >= 1000 ? h("div", { class: "notice amber" }, t("q.truncated")) : null);
+    } catch (e) {
+      if (!isLive()) return;
+      put(box, h("div", { class: "empty" }, e.message));
+      if (e.status !== 404) handleError(e);
+    }
+  };
+  for (const el of [repoSel, stateSel, reasonSel]) el.addEventListener("change", load);
+  const refresh = button([icon("refresh"), t("st.refresh")], "small");
+  refresh.addEventListener("click", load);
+  load();
+  return [h("section", { class: "card" }, h("div", { class: "toolbar" }, repoSel, stateSel, reasonSel, h("span", { class: "grow" }), refresh), box),
+    hosted.length ? null : notice(t("uv.noHosted"), "amber"), notice(t("uv.note"))];
+}
+
+export async function viewQuarantine(view) {
+  const isLive = alive();
+  const repos = await loadRepos(true);
+  if (!isLive()) return;
+  const ok = h("div", { class: "notice ok", role: "status", hidden: true });
+  put(view, pageHead(t("nav.quarantine"), sub(t("q.sub")), acts(h("a", { class: "btn", href: "#admin/firewall/settings" }, t("nav.vulnerability"))), { eyebrow: t("task.eyebrow") }),
+    ok, tabs([[t("q.tabVuln"), () => quarantinePanel(isLive, repos, ok)], [t("q.tabUploads"), () => uploadsPanel(isLive, repos, ok)]]));
 }

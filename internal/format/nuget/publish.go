@@ -70,6 +70,11 @@ func (h *Handler) push(w http.ResponseWriter, r *http.Request, rp *repo.Reposito
 	if err != nil {
 		return err
 	}
+	// The upload firewall judges the package; the .nuspec goes with it.
+	pending, err := h.Store.AdmitUpload(r.Context(), rp, assetPath(id, ver, NupkgFile(id, ver)), sums)
+	if err != nil {
+		return err
+	}
 	nuspecSums, err := h.Store.WriteBlob(rp.Name, bytes.NewReader(raw), nil)
 	if err != nil {
 		return err
@@ -103,6 +108,9 @@ func (h *Handler) push(w http.ResponseWriter, r *http.Request, rp *repo.Reposito
 		return err
 	}
 	h.Store.Emit(r, "upload", rp.Name, id+"@"+ver, "")
+	if pending {
+		repo.MarkPending(w)
+	}
 	w.WriteHeader(http.StatusCreated)
 	return nil
 }

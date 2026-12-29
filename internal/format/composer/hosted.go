@@ -126,6 +126,10 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, rp *repo.Reposi
 	if err != nil {
 		return err
 	}
+	pending, err := h.Store.AdmitUpload(r.Context(), rp, distPath(rt.Name, normalized), sums)
+	if err != nil {
+		return err
+	}
 	unlock, err := h.Store.Lock(r.Context(), "composer\x00"+rp.Name+"\x00"+rt.Name)
 	if err != nil {
 		return err
@@ -152,6 +156,9 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, rp *repo.Reposi
 		return err
 	}
 	h.Store.Emit(r, "upload", rp.Name, rt.Name+"@"+normalized, "")
+	if pending {
+		repo.MarkPending(w)
+	}
 	w.WriteHeader(http.StatusCreated)
 	return nil
 }

@@ -150,7 +150,12 @@ type querier interface {
 //	   beside a replicating cluster would keep its writes on its own disk, so
 //	   the first replica's registration raises compat to 10 (raiseCompat) and
 //	   the upgrade itself stays rolling.
-const schemaVersion = 10
+//	11: upload_verdicts and upstream_checksums (uploadgate.go): expand-only,
+//	   new tables. An older build would serve the files the upload firewall
+//	   holds as pending or rejected, so every write of a hosted repository
+//	   definition with its firewall enabled raises compat to 11 in its
+//	   transaction (raiseCompatFor) and the upgrade itself stays rolling.
+const schemaVersion = 11
 
 // schemaCompat is the oldest schemaVersion that may run on a database this
 // build upgraded, stamped in schema_version.compat. A change older builds

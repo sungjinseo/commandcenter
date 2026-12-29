@@ -246,6 +246,7 @@ td.nowrap { white-space: nowrap; }
 td.name { overflow-wrap: anywhere; min-width: 140px; }
 td.url { min-width: 220px; }
 td.url code { white-space: nowrap; }
+tr.group td { background: var(--surface); padding-top: 8px; padding-bottom: 8px; }
 td.act { text-align: right; width: 1%; white-space: nowrap; }
 td.act .actions { flex-wrap: nowrap; justify-content: flex-end; }
 .row-ico { display: inline-flex; vertical-align: -3px; margin-right: 8px; color: var(--text-3); }

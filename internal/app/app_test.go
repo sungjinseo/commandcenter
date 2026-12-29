@@ -567,7 +567,7 @@ func TestTasksWired(t *testing.T) {
 		t.Fatalf("cleanup seed: %+v %v", cl, err)
 	}
 	// Deleted (the API refuses; QA L-3), the seeds do not come back on the next start.
-	for _, id := range []string{tasks.SeedID, tasks.CleanupSeedID} {
+	for _, id := range []string{tasks.SeedID, tasks.CleanupSeedID, tasks.VerifySeedID} {
 		if err := a.Tasks.DB.DeleteTask(ctx, id); err != nil {
 			t.Fatal(err)
 		}

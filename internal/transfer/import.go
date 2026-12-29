@@ -410,6 +410,24 @@ func (im *importer) unit(ctx context.Context, lines []Line) error {
 		return err
 	}
 	defer unlock()
+	// The upload firewall of a hosted destination judges each file it gets
+	// as an upload: a refusal skips the component, a file held pending is
+	// written and not served until it passes or is released.
+	for _, it := range items {
+		if !it.write {
+			continue
+		}
+		if _, err := im.s.Store.AdmitUpload(ctx, im.rp, it.l.Path, it.sums); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			var re *repo.Error
+			if errors.As(err, &re) {
+				return skip("%s", re.Msg)
+			}
+			return skip("%s: the firewall could not judge it: %v", it.l.Path, err)
+		}
+	}
 	var written, bytes, same, conflicts, rows int64
 	var changed, keptTags []string
 	err = im.s.Store.Tx(ctx, im.rp, func(tx *meta.Tx) error {

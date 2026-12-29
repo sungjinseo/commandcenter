@@ -128,6 +128,29 @@ func (h *Handler) publish(ctx context.Context, w http.ResponseWriter, rp *repo.R
 			return err
 		}
 	}
+	// A caller who may not publish these versions (Add, and Edit for one
+	// published again) is refused before the firewall judges their tarballs
+	// and asks the official repository; the transaction checks the whole
+	// document again (publishAllowed).
+	again := false
+	for _, v := range fresh {
+		_, stored := old[v]
+		again = again || stored
+	}
+	if len(fresh) > 0 && !h.publishAllowed(ctx, rp, true, again) {
+		return repo.Errorf(http.StatusForbidden, "user %q is not allowed to do this", auth.FromContext(ctx).User)
+	}
+	// The upload firewall judges each tarball under the path it is stored
+	// at; a refusal leaves the whole document unpublished.
+	pending := false
+	for _, v := range fresh {
+		file := TarballFile(name, v)
+		p, err := h.Store.AdmitUpload(ctx, rp, TarballKey(name, file), tarballs[file])
+		if err != nil {
+			return err
+		}
+		pending = pending || p
+	}
 	// A version published now is newer than every stored one, by a millisecond
 	// if the clock has not moved on: unpublish refuses to delete a version
 	// newer than the _rev a client read (packumentRev), one published again
@@ -246,6 +269,9 @@ func (h *Handler) publish(ctx context.Context, w http.ResponseWriter, rp *repo.R
 	})
 	if err != nil {
 		return err
+	}
+	if pending {
+		repo.MarkPending(w)
 	}
 	for _, v := range added {
 		published(v)

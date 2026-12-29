@@ -58,7 +58,7 @@ func (h *Handler) ImportComponent(ctx context.Context, src, dst *repo.Repository
 			return nil, err
 		}
 	}
-	if err := h.Store.CopyBlobs(src.Name, dst.Name, assets); err != nil {
+	if err := h.Store.ImportBlobs(ctx, src, dst, assets); err != nil {
 		return nil, err
 	}
 	return assets, h.Store.Tx(ctx, dst, func(tx *meta.Tx) error {

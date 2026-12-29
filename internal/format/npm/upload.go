@@ -13,6 +13,19 @@ import (
 	"commandcenter/internal/repo"
 )
 
+// TarballPackage returns the name and version `npm publish` gives the package
+// tarball r, from its package.json. A tarball without a valid one is a 400.
+func TarballPackage(ctx context.Context, r io.Reader) (name, version string, err error) {
+	left := maxTarballBytes
+	pj, err := packageJSON(ctx, r, &left, func(format string, a ...any) error {
+		return repo.Errorf(http.StatusBadRequest, "invalid npm tarball: %s", fmt.Sprintf(format, a...))
+	})
+	if err != nil {
+		return "", "", err
+	}
+	return pj.Name, cleanVersion(pj.Version), nil
+}
+
 // UploadDocument is what `npm publish` sends for the package tarball f of
 // size bytes, for the component upload API: the package name, which the
 // publish URL names, and the document with the tarball's package.json as

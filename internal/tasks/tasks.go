@@ -62,6 +62,9 @@ const (
 	seedFlag            = "tasks.seeded"
 	seedSchedule        = "daily:03:00"
 	cleanupSeedSchedule = "daily:01:00"
+	// VerifySeedID retries the uploads the firewall has pending, hourly.
+	VerifySeedID       = "firewall-verify-pending"
+	verifySeedSchedule = "hourly:00"
 )
 
 // Defaults of the run limits.
@@ -315,6 +318,7 @@ func (s *Service) Seed(ctx context.Context) error {
 	seeds := []meta.Task{
 		{ID: SeedID, Name: "Compact blob store", Type: TypeCompact, Schedule: seedSchedule, Params: "{}", Enabled: true},
 		{ID: CleanupSeedID, Name: "Cleanup service", Type: TypeCleanup, Schedule: cleanupSeedSchedule, Params: `{"repos":[]}`, Enabled: true},
+		verifySeed(),
 	}
 	for i := range seeds {
 		seeds[i].NextRun = s.NextRun(seeds[i], s.now())
@@ -329,6 +333,39 @@ func (s *Service) Seed(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// verifySeed is the firewall.verify-pending task Seed and EnsureVerifyPending
+// create.
+func verifySeed() meta.Task {
+	return meta.Task{ID: VerifySeedID, Name: "Verify pending uploads", Type: TypeFirewallVerifyPending, Schedule: verifySeedSchedule, Params: "{}", Enabled: true}
+}
+
+// EnsureVerifyPending creates the firewall.verify-pending task of the seed
+// (hourly) when no task of that type exists, and reports whether it did. A
+// hosted repository whose firewall verifies uploads calls it when it is
+// saved: without the task, a pending upload is judged again only when a
+// checksum bundle is imported.
+func (s *Service) EnsureVerifyPending(ctx context.Context) (bool, error) {
+	list, err := s.DB.ListTasks(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, t := range list {
+		if t.Type == TypeFirewallVerifyPending {
+			return false, nil
+		}
+	}
+	t := verifySeed()
+	t.NextRun = s.NextRun(t, s.now())
+	switch err := s.DB.CreateTask(ctx, t); {
+	case errors.Is(err, meta.ErrExists): // another node's save created it meanwhile
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	s.log().Info("created the scheduled task "+t.ID, "schedule", t.Schedule)
+	return true, nil
 }
 
 // Def is a task definition as the API receives it. Enabled nil means true

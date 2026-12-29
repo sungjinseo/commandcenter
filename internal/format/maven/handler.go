@@ -54,10 +54,14 @@ func (h *Handler) Serve(w http.ResponseWriter, r *http.Request, rp *repo.Reposit
 		}
 		if r.Method == http.MethodPut {
 			err = validateWritePath(p.Path)
+			pending := false
 			if err == nil {
-				err = h.put(r, target, p)
+				pending, err = h.put(r, target, p)
 			}
 			if err == nil {
+				if pending {
+					repo.MarkPending(w)
+				}
 				w.WriteHeader(http.StatusCreated)
 			}
 		} else {
@@ -215,44 +219,46 @@ func mergeMetadata(_ context.Context, members []io.ReadSeeker, w io.Writer) erro
 	return err
 }
 
-func (h *Handler) put(r *http.Request, rp *repo.Repository, p Path) error {
+// put stores the file of p. pending reports that the upload firewall
+// stored it awaiting verification (repo.Store.AdmitUpload).
+func (h *Handler) put(r *http.Request, rp *repo.Repository, p Path) (pending bool, err error) {
 	ctx := r.Context()
 	if rp.WritePolicy == "deny" {
-		return repo.Errorf(http.StatusBadRequest, "repository %q is read-only", rp.Name)
+		return false, repo.Errorf(http.StatusBadRequest, "repository %q is read-only", rp.Name)
 	}
 	if p.Hash != "" {
 		// Checksums are generated from the stored content; uploaded ones are ignored.
 		io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
-		return nil
+		return false, nil
 	}
 	if policyApplies(p) {
 		if err := checkVersionPolicy(rp.VersionPolicy, p); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if p.Metadata {
-		return h.putMetadata(ctx, rp, p.Main, r.Body)
+		return false, h.putMetadata(ctx, rp, p.Main, r.Body)
 	}
 	c := p.Coords
 	if c == nil {
 		c = sbtLegacy(p.Main)
 	}
 	if c == nil && (rp.LayoutPolicy != "permissive" || reservedPath(p.Main) || strings.HasSuffix(p.Main, "/")) {
-		return repo.Errorf(http.StatusBadRequest, "%q is not a valid maven artifact path", p.Main)
+		return false, repo.Errorf(http.StatusBadRequest, "%q is not a valid maven artifact path", p.Main)
 	}
 	body, err := repo.StrictBody(rp, p.Main, r.Header.Get("Content-Type"), r.Body)
 	if err != nil {
-		return err
+		return false, err
 	}
-	facts, err := h.storeArtifact(ctx, rp, p, c, body)
+	facts, pending, err := h.storeArtifact(ctx, rp, p, c, body)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !strings.HasSuffix(p.Main, ".asc") { // signatures are sidecars, not components
 		h.Store.Emit(r, "upload", rp.Name, p.Main, "")
 	}
 	if p.Coords == nil {
-		return nil // an sbt legacy-layout file or another file: no version of a GA, so no metadata changes
+		return pending, nil // an sbt legacy-layout file or another file: no version of a GA, so no metadata changes
 	}
 	if facts.Packaging == archetypePackaging {
 		if err := h.addArchetype(ctx, rp, p.Coords); err != nil {
@@ -270,7 +276,7 @@ func (h *Handler) put(r *http.Request, rp *repo.Repository, p Path) error {
 			slog.Warn("snapshot version metadata rebuild failed", "repo", rp.Name, "path", p.Main, "err", err)
 		}
 	}
-	return nil
+	return pending, nil
 }
 
 // storeArtifact writes the asset. The per-asset lock makes the writePolicy
@@ -278,11 +284,12 @@ func (h *Handler) put(r *http.Request, rp *repo.Repository, p Path) error {
 // (writePolicy allow) needs Edit, a new one only the Add the server checked
 // (plan 12 Decision 2). A POM is checked once on disk, before it is recorded,
 // against c: p.Coords, or sbtLegacy's for a file in sbt's legacy layout.
-func (h *Handler) storeArtifact(ctx context.Context, rp *repo.Repository, p Path, c *Coordinates, body io.Reader) (pomFacts, error) {
-	var facts pomFacts
+// The upload firewall judges the file between its blob and its record;
+// pending reports that it is stored awaiting verification.
+func (h *Handler) storeArtifact(ctx context.Context, rp *repo.Repository, p Path, c *Coordinates, body io.Reader) (facts pomFacts, pending bool, err error) {
 	unlock, err := h.Store.Lock(ctx, "maven\x00asset\x00"+rp.Name+"\x00"+p.Main)
 	if err != nil {
-		return facts, err
+		return facts, false, err
 	}
 	defer unlock()
 	_, err = h.Store.Get(ctx, rp.Name, p.Main)
@@ -290,11 +297,11 @@ func (h *Handler) storeArtifact(ctx context.Context, rp *repo.Repository, p Path
 	case err == nil && rp.WritePolicy == "allow_once" && !strings.HasSuffix(p.Main, ".asc"):
 		// A signature may be redeployed, as Nexus allows: re-signing, or a
 		// deploy retried after it failed between the file and its .asc.
-		return facts, repo.Errorf(http.StatusBadRequest, "repository %q does not allow updating assets: %s", rp.Name, p.Main)
+		return facts, false, repo.Errorf(http.StatusBadRequest, "repository %q does not allow updating assets: %s", rp.Name, p.Main)
 	case err == nil && !h.Auth.Permits(ctx, rp.Name, auth.Edit):
-		return facts, repo.Errorf(http.StatusForbidden, "user %q may not overwrite %s", auth.FromContext(ctx).User, p.Main)
+		return facts, false, repo.Errorf(http.StatusForbidden, "user %q may not overwrite %s", auth.FromContext(ctx).User, p.Main)
 	case err != nil && !errors.Is(err, repo.ErrNotFound):
-		return facts, err
+		return facts, false, err
 	}
 	var verify func(blob.Sums) error
 	if c != nil && c.Extension == "pom" && c.Classifier == "" {
@@ -317,9 +324,12 @@ func (h *Handler) storeArtifact(ctx context.Context, rp *repo.Repository, p Path
 	}
 	sums, err := h.Store.WriteBlob(rp.Name, body, verify)
 	if err != nil {
-		return facts, err
+		return facts, false, err
 	}
-	return facts, h.Store.DB.PutAsset(ctx, h.Store.PublishedAsset(ctx, rp.Name, p.Main, ContentType(p.Main), sums))
+	if pending, err = h.Store.AdmitUpload(ctx, rp, p.Main, sums); err != nil {
+		return facts, false, err
+	}
+	return facts, pending, h.Store.DB.PutAsset(ctx, h.Store.PublishedAsset(ctx, rp.Name, p.Main, ContentType(p.Main), sums))
 }
 
 func (h *Handler) delete(r *http.Request, rp *repo.Repository, p Path) error {

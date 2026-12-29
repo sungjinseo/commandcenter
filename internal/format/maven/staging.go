@@ -53,7 +53,7 @@ func (h *Handler) ImportComponent(ctx context.Context, src, dst *repo.Repository
 	}
 	defer unlock()
 	now := h.Store.Now() // the copy is published at the move (repo.ComponentImporter)
-	if err := h.Store.CopyBlobs(src.Name, dst.Name, files); err != nil {
+	if err := h.Store.ImportBlobs(ctx, src, dst, files); err != nil {
 		return nil, err
 	}
 	if err := h.Store.Tx(ctx, dst, func(tx *meta.Tx) error {
