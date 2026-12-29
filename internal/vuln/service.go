@@ -27,6 +27,7 @@ import (
 	"commandcenter/internal/meta"
 	"commandcenter/internal/proxy"
 	"commandcenter/internal/repo"
+	"commandcenter/internal/upstream"
 )
 
 // Settings keys: the vulnerability settings, and the record of the last
@@ -125,6 +126,10 @@ type Service struct {
 	Events  repo.EventSink // firewall.blocked, firewall.release, vulnerability.import; nil records none
 	TempDir string         // where uploaded and downloaded dumps are spooled; "" is the system's
 	Log     *slog.Logger
+	// Upstream returns the Getter that reaches the remote of proxy rp, the
+	// verifyAgainst of a hosted firewall (Admit). Nil, or a nil Getter,
+	// means no remote: only checksum bundles and the proxy's cache count.
+	Upstream func(ctx context.Context, rp *repo.Repository) upstream.Getter
 
 	mu       sync.Mutex
 	settings Settings
@@ -715,10 +720,13 @@ func (s *Service) fetchDetails(ctx context.Context, c *http.Client, base string,
 var allowREs sync.Map // pattern -> *regexp.Regexp
 
 // allowListed reports whether coordinate (name@version) matches an entry
-// of list. Entries are validated on write; one that does not compile is
-// skipped.
-func allowListed(list []string, coordinate string) bool {
-	for _, p := range list {
+// of list.
+func allowListed(list []string, coordinate string) bool { return matchAny(list, coordinate) }
+
+// matchAny reports whether s matches one of the RE2 patterns. Patterns are
+// validated on write; one that does not compile is skipped.
+func matchAny(patterns []string, s string) bool {
+	for _, p := range patterns {
 		re, ok := allowREs.Load(p)
 		if !ok {
 			c, err := regexp.Compile(p)
@@ -727,7 +735,7 @@ func allowListed(list []string, coordinate string) bool {
 			}
 			re, _ = allowREs.LoadOrStore(p, c)
 		}
-		if re.(*regexp.Regexp).MatchString(coordinate) {
+		if re.(*regexp.Regexp).MatchString(s) {
 			return true
 		}
 	}
@@ -804,6 +812,13 @@ func truncate(s string, n int) string {
 // refusal is the 403 body: the component, the repository and the
 // advisories, which clients print.
 func refusal(p Package, repoName string, vs []Vulnerability) string {
+	return fmt.Sprintf("%s %s is quarantined by the firewall of repository %q: %s",
+		p.Ecosystem, p.Coordinate(), repoName, advisories(vs))
+}
+
+// advisories lists vs for a refusal, at most ten, with the OSV page of the
+// first.
+func advisories(vs []Vulnerability) string {
 	var parts []string
 	for i, v := range vs {
 		if i == 10 {
@@ -819,8 +834,7 @@ func refusal(p Package, repoName string, vs []Vulnerability) string {
 		}
 		parts = append(parts, v.ID+" ("+why+")")
 	}
-	return fmt.Sprintf("%s %s is quarantined by the firewall of repository %q: %s; see %s",
-		p.Ecosystem, p.Coordinate(), repoName, strings.Join(parts, ", "), osvURL(vs[0].ID))
+	return strings.Join(parts, ", ") + "; see " + osvURL(vs[0].ID)
 }
 
 // AllowEntry is the allow-list entry that releases one component.
