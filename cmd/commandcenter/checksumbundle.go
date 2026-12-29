@@ -44,6 +44,9 @@ var officialRemotes = map[string]string{
 // lookupTimeout bounds one upstream.Lookup, as the server does.
 const lookupTimeout = 15 * time.Second
 
+// bundleStderr is where the reasons of left-out files go; tests replace it.
+var bundleStderr io.Writer = os.Stderr
+
 // checksumBundle writes the official checksums of the files of a folder as a
 // bundle for a server without access to the official repository. Only a file
 // that equals the official one is put into the bundle; every other one is
@@ -71,7 +74,7 @@ func checksumBundle(args []string, stdout io.Writer) error {
 	shown := *base
 	shown.User = nil
 
-	files, err := bundleFiles(*format, *dir, *out)
+	files, skipped, err := bundleFiles(*format, *dir, *out)
 	if err != nil {
 		return err
 	}
@@ -81,15 +84,27 @@ func checksumBundle(args []string, stdout io.Writer) error {
 			return nil, err
 		}
 		req.Header.Set("User-Agent", "commandcenter/"+version)
+		if base.User != nil && req.URL.Host == base.Host {
+			password, _ := base.User.Password()
+			req.SetBasicAuth(base.User.Username(), password)
+		}
 		return http.DefaultClient.Do(req) // the proxy comes from the environment
 	}
 
 	root := os.DirFS(*dir)
 	var entries []upstream.BundleEntry
 	seen := map[upstream.BundleEntry]bool{}
-	left := 0
+	for _, file := range skipped {
+		fmt.Fprintln(stdout, "skipped", file)
+	}
+	left := len(skipped)
+	placed := map[string]string{} // file to its path in the repository
 	for _, file := range files {
-		e, problem, err := bundleEntry(get, *format, *remote, root, file)
+		// Without credentials, so that no error names them.
+		e, problem, reason, err := bundleEntry(get, *format, shown.String(), root, file, placed)
+		if reason != nil {
+			fmt.Fprintf(bundleStderr, "%s: %v\n", file, reason)
+		}
 		switch {
 		case err != nil:
 			return err
@@ -116,12 +131,11 @@ func checksumBundle(args []string, stdout io.Writer) error {
 
 // bundleFiles returns the files of dir, as slash-separated paths, that the
 // bundle must account for: all but hidden ones, the checksums and metadata a
-// repository makes itself, and out.
-func bundleFiles(format, dir, out string) ([]string, error) {
+// repository makes itself, and out. skipped holds what is not read at all:
+// links, to files or folders, and other things than regular files.
+func bundleFiles(format, dir, out string) (files, skipped []string, err error) {
 	outInfo, _ := os.Stat(out) // nil if there is none yet
-	root := os.DirFS(dir)
-	var files []string
-	err := fs.WalkDir(root, ".", func(p string, d fs.DirEntry, err error) error {
+	err = fs.WalkDir(os.DirFS(dir), ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -132,23 +146,26 @@ func bundleFiles(format, dir, out string) ([]string, error) {
 			}
 			return nil
 		}
-		if d.IsDir() || ignoredFile(format, name) {
+		if d.IsDir() {
 			return nil
 		}
-		info, err := fs.Stat(root, p) // follows a link
+		info, err := d.Info() // of a link itself
 		if err != nil {
 			return err
 		}
-		if info.IsDir() || (outInfo != nil && os.SameFile(info, outInfo)) {
-			return nil
+		switch {
+		case outInfo != nil && os.SameFile(info, outInfo):
+		case !info.Mode().IsRegular():
+			skipped = append(skipped, p)
+		case !ignoredFile(format, name):
+			files = append(files, p)
 		}
-		files = append(files, p)
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", dir, err)
+		return nil, nil, fmt.Errorf("read %s: %w", dir, err)
 	}
-	return files, nil
+	return files, skipped, nil
 }
 
 // ignoredFile reports whether name is no package file: what the server does
@@ -161,7 +178,7 @@ func ignoredFile(format, name string) bool {
 	switch format {
 	case "maven":
 		return strings.HasPrefix(name, "maven-metadata") || name == "_remote.repositories" ||
-			name == "resolver-status.properties" || strings.HasSuffix(name, ".lastUpdated")
+			name == "_maven.repositories" || name == "resolver-status.properties" || strings.HasSuffix(name, ".lastUpdated")
 	case "pypi":
 		return strings.HasSuffix(name, ".asc") || strings.HasSuffix(name, ".metadata")
 	}
@@ -169,36 +186,43 @@ func ignoredFile(format, name string) bool {
 }
 
 // bundleEntry compares one file with the official one. problem is "" and e
-// its entry when they are equal, else the word the file is reported with.
-// err is that of a file that cannot be read.
-func bundleEntry(get upstream.Getter, format, remote string, root fs.FS, file string) (e upstream.BundleEntry, problem string, err error) {
+// its entry when they are equal, else the word the file is reported with, and
+// reason, if there is more to say. err is that of a file that cannot be read.
+// placed collects the paths of the files, for the signatures that follow them.
+func bundleEntry(get upstream.Getter, format, remote string, root fs.FS, file string,
+	placed map[string]string) (e upstream.BundleEntry, problem string, reason, err error) {
 	f, err := root.Open(file)
 	if err != nil {
-		return e, "", err
+		return e, "", nil, err
 	}
 	defer f.Close()
 	h1, h256, h512 := sha1.New(), sha256.New(), sha512.New()
 	if _, err := io.Copy(io.MultiWriter(h1, h256, h512), f); err != nil {
-		return e, "", fmt.Errorf("read %s: %w", file, err)
+		return e, "", nil, fmt.Errorf("read %s: %w", file, err)
 	}
 	sums := [3]string{hex.EncodeToString(h1.Sum(nil)), hex.EncodeToString(h256.Sum(nil)), hex.EncodeToString(h512.Sum(nil))}
 
-	// A file whose place in a repository cannot be told is not in the official one.
 	path, ok := hostedPath(format, root, file)
-	// What the server refuses to import (upstream.ReadBundle).
-	if !ok || !fs.ValidPath(path) || strings.ContainsAny(path, "\\\x00") || len(path) > 4096 {
-		return e, "not-upstream", nil
+	// A maven signature goes where its file went; a file sorts before it.
+	if signed, isSig := strings.CutSuffix(file, ".asc"); isSig && format == "maven" && placed[signed] != "" {
+		path, ok = placed[signed]+".asc", true
 	}
+	// A file whose place in a repository cannot be told is not in the official
+	// one; nor is one the server would refuse to import (upstream.ReadBundle).
+	if !ok || !fs.ValidPath(path) || strings.ContainsAny(path, "\\\x00") || len(path) > 4096 {
+		return e, "not-upstream", errors.New("cannot place this file in a " + format + " repository"), nil
+	}
+	placed[file] = path
 	ctx, cancel := context.WithTimeout(context.Background(), lookupTimeout)
 	defer cancel()
 	official, err := upstream.Lookup(ctx, get, format, remote, path)
 	switch {
 	case errors.Is(err, upstream.ErrNotUpstream):
-		return e, "not-upstream", nil
+		return e, "not-upstream", nil, nil
 	case err != nil:
-		return e, "unavailable", nil
+		return e, "unavailable", err, nil
 	case !official.Matches(sums[0], sums[1], sums[2]):
-		return e, "mismatch", nil
+		return e, "mismatch", nil, nil
 	}
 	e = upstream.BundleEntry{Format: format, Path: path, SHA1: sums[0], SHA256: sums[1], SHA512: sums[2]}
 	// The names the server gives the file.
@@ -207,7 +231,7 @@ func bundleEntry(get upstream.Getter, format, remote string, root fs.FS, file st
 			e.Coordinate, e.Version = p.Name, p.Version
 		}
 	}
-	return e, "", nil
+	return e, "", nil, nil
 }
 
 // hostedPath returns the path file has in a hosted repository of format.
@@ -319,6 +343,9 @@ func mavenPath(root fs.FS, file string) (string, bool) {
 }
 
 func pomGAV(root fs.FS, file string) (gav, bool) {
+	if info, err := fs.Lstat(root, file); err != nil || !info.Mode().IsRegular() { // no link is followed
+		return gav{}, false
+	}
 	f, err := root.Open(file)
 	if err != nil {
 		return gav{}, false

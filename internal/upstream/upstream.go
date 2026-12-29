@@ -68,8 +68,9 @@ func (c Checksums) Matches(sha1, sha256, sha512 string) bool {
 	return compared
 }
 
-// fetch returns the body of a 200 answer to a GET of target.
-func fetch(ctx context.Context, get Getter, target string) ([]byte, error) {
+// fetch returns the body, of at most limit bytes, of a 200 answer to a GET of
+// target.
+func fetch(ctx context.Context, get Getter, target string, limit int) ([]byte, error) {
 	resp, err := get(ctx, target)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
@@ -84,12 +85,12 @@ func fetch(ctx context.Context, get Getter, target string) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("%w: status %d", ErrUnavailable, resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
-	if len(b) > maxBody {
-		return nil, fmt.Errorf("%w: answer over %d bytes", ErrUnavailable, maxBody)
+	if len(b) > limit {
+		return nil, fmt.Errorf("%w: answer over %d bytes", ErrUnavailable, limit)
 	}
 	return b, nil
 }

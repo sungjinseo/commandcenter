@@ -125,6 +125,7 @@ func TestChecksumBundleMavenLayout(t *testing.T) {
 		"org/acme/lib/1.0/lib-1.0.pom":          []byte(pom),
 		"org/acme/lib/1.0/lib-1.0.jar.sha1":     []byte("ignored"),
 		"org/acme/lib/1.0/_remote.repositories": []byte("ignored"),
+		"org/acme/lib/1.0/_maven.repositories":  []byte("ignored"),
 		"org/acme/lib/maven-metadata.xml":       []byte("ignored"),
 	})
 	out, entries, err := bundle(t, "maven", dir, url)
@@ -295,5 +296,89 @@ func TestChecksumBundleUsage(t *testing.T) {
 		if _, err := os.Stat(out); err == nil {
 			t.Fatalf("%q wrote a bundle", args)
 		}
+	}
+}
+
+func init() { bundleStderr = io.Discard } // keeps test output clean
+
+// errorsOf captures what checksum-bundle writes to stderr during the test.
+func errorsOf(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := bundleStderr
+	bundleStderr = &buf
+	t.Cleanup(func() { bundleStderr = old })
+	return &buf
+}
+
+func TestChecksumBundleSkipsLinks(t *testing.T) {
+	jar := []byte("jar")
+	url := remote(t, map[string]string{"/g/a/1/a-1.jar.sha1": sha1Hex(jar)})
+	dir := folder(t, map[string][]byte{"g/a/1/a-1.jar": jar})
+	outside := folder(t, map[string][]byte{"a-1.jar": jar})
+	for link, target := range map[string]string{
+		"dangling.jar": filepath.Join(dir, "missing"),
+		"linked.jar":   filepath.Join(outside, "a-1.jar"),
+		"linkeddir":    outside,
+	} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			t.Skipf("cannot create symlinks: %v", err)
+		}
+	}
+	out, entries, err := bundle(t, "maven", dir, url)
+	if err == nil || len(entries) != 1 {
+		t.Fatalf("err=%v entries=%v output=%q", err, entries, out)
+	}
+	for _, line := range []string{"skipped dangling.jar\n", "skipped linked.jar\n", "skipped linkeddir\n"} {
+		if !strings.Contains(out, line) {
+			t.Errorf("output %q lacks %q", out, line)
+		}
+	}
+}
+
+// A signature goes where its file went, also when the file's own name does
+// not tell its coordinates.
+func TestChecksumBundleMavenFlatSignature(t *testing.T) {
+	jar, sig := jarWith(t, "groupId=org.acme\nartifactId=lib\nversion=1.0\n"), []byte("signature")
+	url := remote(t, map[string]string{
+		"/org/acme/lib/1.0/lib-1.0.jar.sha1": sha1Hex(jar),
+		"/org/acme/lib/1.0/lib-1.0.jar.asc":  string(sig),
+	})
+	dir := folder(t, map[string][]byte{"renamed.jar": jar, "renamed.jar.asc": sig})
+	out, entries, err := bundle(t, "maven", dir, url)
+	if err != nil || len(entries) != 2 || entries["org/acme/lib/1.0/lib-1.0.jar.asc"].SHA1 != sha1Hex(sig) {
+		t.Fatalf("err=%v entries=%v output=%q", err, entries, out)
+	}
+}
+
+// Why a file could not be placed or asked about goes to stderr; the remote's
+// credentials are sent to it and appear nowhere.
+func TestChecksumBundleReasons(t *testing.T) {
+	var auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, password, _ := r.BasicAuth()
+		auth = user + ":" + password
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv.Close()
+	stderr := errorsOf(t)
+	dir := folder(t, map[string][]byte{"g/a/1/a-1.jar": []byte("jar"), "unknown.jar": []byte("x")})
+	out, _, _ := bundle(t, "maven", dir, strings.Replace(srv.URL, "://", "://token:secret@", 1))
+	if auth != "token:secret" {
+		t.Errorf("credentials = %q", auth)
+	}
+	if !strings.Contains(out, "unavailable g/a/1/a-1.jar\n") || !strings.Contains(out, "not-upstream unknown.jar\n") {
+		t.Errorf("stdout = %q", out)
+	}
+	got := stderr.String()
+	for _, want := range []string{"g/a/1/a-1.jar: ", "status 502", "unknown.jar: cannot place this file"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("stderr %q lacks %q", got, want)
+		}
+	}
+	srv.Close() // a transport error names the URL
+	bundle(t, "maven", dir, strings.Replace(srv.URL, "://", "://token:secret@", 1))
+	if s := stderr.String(); strings.Contains(s, "secret") || strings.Contains(s, "token") {
+		t.Errorf("stderr holds the credentials: %q", s)
 	}
 }

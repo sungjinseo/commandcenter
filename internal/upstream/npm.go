@@ -58,7 +58,7 @@ func npm(ctx context.Context, get Getter, base, path string) (Checksums, error) 
 	version, named := strings.CutPrefix(file, pathpkg.Base(name)+"-")
 	version, tgz := strings.CutSuffix(version, ".tgz")
 	if named && tgz && version != "" {
-		b, err := fetch(ctx, get, doc+"/"+url.PathEscape(version))
+		b, err := fetch(ctx, get, doc+"/"+url.PathEscape(version), maxBody)
 		switch {
 		case err == nil:
 			var v struct {
@@ -74,7 +74,7 @@ func npm(ctx context.Context, get Getter, base, path string) (Checksums, error) 
 		}
 	}
 
-	b, err := fetch(ctx, get, doc)
+	b, err := fetch(ctx, get, doc, maxBody)
 	if err != nil {
 		return Checksums{}, err
 	}

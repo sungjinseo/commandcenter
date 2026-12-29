@@ -3,14 +3,22 @@ package upstream
 import (
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 )
 
 // maven reads the .sha1 file next to path, which every file of a Maven
-// repository has, poms and jars alike.
+// repository has, poms and jars alike. Maven Central often has none of a
+// signature (.asc): that small file is then read and summed here.
 func maven(ctx context.Context, get Getter, base, path string) (Checksums, error) {
-	b, err := fetch(ctx, get, base+escapePath(path)+".sha1")
+	b, err := fetch(ctx, get, base+escapePath(path)+".sha1", maxBody)
+	if errors.Is(err, ErrNotUpstream) && strings.HasSuffix(path, ".asc") {
+		return signature(ctx, get, base+escapePath(path))
+	}
 	if err != nil {
 		return Checksums{}, err
 	}
@@ -21,4 +29,17 @@ func maven(ctx context.Context, get Getter, base, path string) (Checksums, error
 		}
 	}
 	return Checksums{}, fmt.Errorf("%w: %s.sha1 holds no SHA-1", ErrUnavailable, path)
+}
+
+// maxSignature bounds a .asc file read to sum it.
+const maxSignature = 1 << 20
+
+// signature returns the checksums of the file at target itself.
+func signature(ctx context.Context, get Getter, target string) (Checksums, error) {
+	b, err := fetch(ctx, get, target, maxSignature)
+	if err != nil {
+		return Checksums{}, err
+	}
+	s1, s256, s512 := sha1.Sum(b), sha256.Sum256(b), sha512.Sum512(b)
+	return Checksums{SHA1: hex.EncodeToString(s1[:]), SHA256: hex.EncodeToString(s256[:]), SHA512: hex.EncodeToString(s512[:])}, nil
 }

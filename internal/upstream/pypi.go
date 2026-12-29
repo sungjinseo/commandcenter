@@ -49,7 +49,7 @@ func pypi(ctx context.Context, get Getter, base, path string) (Checksums, error)
 	if name == "" {
 		return Checksums{}, ErrNotUpstream
 	}
-	b, err := fetch(ctx, get, base+"simple/"+url.PathEscape(name)+"/")
+	b, err := fetch(ctx, get, base+"simple/"+url.PathEscape(name)+"/", maxBody)
 	if err != nil {
 		return Checksums{}, err
 	}
