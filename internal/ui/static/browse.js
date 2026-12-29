@@ -210,7 +210,7 @@ const sameOrigin = (r, p) => repoBase(r) + encPath(p);
 
 // tabs renders WAI-ARIA tabs in the concept's subtab style; each entry is
 // [label, render], render returning the panel's nodes when it is picked.
-function tabs(list) {
+export function tabs(list) {
   list = list.filter(Boolean); // a null entry is a tab this format does not have
   const panel = h("div", { role: "tabpanel", class: "tabpanel" });
   const btns = list.map(([label]) => h("button", { type: "button", class: "subtab", role: "tab", id: uid("tab"), "aria-selected": "false", tabindex: "-1" }, label));

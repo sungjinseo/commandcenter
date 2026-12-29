@@ -7,7 +7,7 @@
 // never sees a create or edit control.
 import {
   state, h, put, api, apiRepo, adminRepoLink, browseLink, typeBadge, fmtBytes, fmtNum, fmtDate, FORMAT_NAMES,
-  copyLine, pageHead, needAdmin, loadRepos, handleError, card, kv, alive, icon, markBusy, bar, OSV_FORMATS, SEVERITIES, sevBadge, sevText, repoFlags, NO_REPLICATION, MERGE_FORMATS,
+  copyLine, pageHead, needAdmin, loadRepos, handleError, card, kv, alive, icon, markBusy, bar, OSV_FORMATS, VERIFY_FORMATS, SEVERITIES, sevBadge, sevText, repoFlags, NO_REPLICATION, MERGE_FORMATS,
 } from "./util.js";
 import { modal, rerender } from "./shell.js";
 import { t } from "./i18n.js";
@@ -451,13 +451,21 @@ export async function viewRepoForm(view, o) {
   // Proxy: a manual block, and the auto-block after repeated remote failures (on by default).
   const blocked = isProxy ? checkbox(t("rf.blocked"), cfg.blocked) : null;
   const autoBlock = isProxy ? checkbox(t("rf.autoBlock"), cfg.autoBlock !== false) : null;
-  // Proxy of a format with OSV data: the firewall.
-  const fw0 = cfg.firewall || { enabled: false, blockMalicious: true, blockSeverityAtLeast: "none", allowList: [] };
-  const hasFw = isProxy && OSV_FORMATS.includes(cfg.format);
+  // Proxy or hosted repository of a format with OSV data: the firewall. A hosted one judges uploads:
+  // reserved name spaces, and (maven, npm, pypi) the official distribution's checksums.
+  const fw0 = cfg.firewall || { enabled: false, blockMalicious: true, blockSeverityAtLeast: "none", allowList: [], mode: "enforce", verify: false, verifyAgainst: "", namespaces: [] };
+  const hasFw = (isProxy || isHosted) && OSV_FORMATS.includes(cfg.format);
+  const hostedFw = hasFw && isHosted, canVerify = hostedFw && VERIFY_FORMATS.includes(cfg.format);
   const fwOn = hasFw ? checkbox(t("rf.fwEnabled"), fw0.enabled) : null;
   const fwMal = hasFw ? checkbox(t("rf.fwMalicious"), fw0.blockMalicious !== false) : null;
   const fwSev = hasFw ? select([["none", t("rf.fwSevNone")]].concat(SEVERITIES.slice().reverse().map((s) => [s, t("rf.fwSevAtLeast", { sev: sevText(s) })])), fw0.blockSeverityAtLeast || "none") : null;
   const fwAllow = hasFw ? h("textarea", { id: uid("fa"), class: "mono", rows: 4, spellcheck: "false", autocomplete: "off", placeholder: "^lodash@4\\.17\\.20$" }, (fw0.allowList || []).join("\n")) : null;
+  const fwMode = hasFw ? select([["enforce", t("rf.fwModeEnforce")], ["audit", t("rf.fwModeAudit")]], fw0.mode === "audit" ? "audit" : "enforce") : null;
+  const fwVerify = canVerify ? checkbox(t("rf.fwVerify"), fw0.verify) : null;
+  const againstNames = all.filter((r) => r.type === "proxy" && r.format === cfg.format).map((r) => r.name);
+  if (fw0.verifyAgainst && !againstNames.includes(fw0.verifyAgainst)) againstNames.unshift(fw0.verifyAgainst);
+  const fwAgainst = canVerify ? select([["", t("rf.fwAgainstNone")]].concat(againstNames.map((n) => [n, n])), fw0.verifyAgainst || "") : null;
+  const fwNs = hostedFw ? h("textarea", { id: uid("fn"), class: "mono", rows: 3, spellcheck: "false", autocomplete: "off", placeholder: cfg.format === "maven" ? "^com\\.acme\\." : "^@acme/" }, (fw0.namespaces || []).join("\n")) : null;
   // Proxy of a format with pull replication: pre-emptive pull from the hosted repository the remote names.
   const hasRepl = isProxy && !NO_REPLICATION.includes(cfg.format);
   const rp0 = cfg.replication || {};
@@ -628,11 +636,15 @@ export async function viewRepoForm(view, o) {
           h("div", { class: "field full" }, cCookies.el, h("small", null, t("rf.cnCookiesHelp"))),
           h("div", { class: "field" }, cCircular.el, h("small", null, t("rf.cnNexusOnly"))),
           h("div", { class: "field" }, cTrust.el, h("small", null, t("rf.cnNexusOnly"))))) : null,
-        hasFw ? card(t("rf.fw"), t("rf.fwSub"), fields(
-          h("div", { class: "field full" }, fwOn.el, h("small", null, t("rf.fwEnabledHelp"), " ", h("a", { href: "#admin/firewall/settings" }, t("nav.vulnerability")))),
+        hasFw ? card(t("rf.fw"), hostedFw ? t("rf.fwSubHosted") : t("rf.fwSub"), fields(
+          h("div", { class: "field full" }, fwOn.el, h("small", null, hostedFw ? t("rf.fwEnabledHostedHelp") : t("rf.fwEnabledHelp"), " ", h("a", { href: "#admin/firewall/settings" }, t("nav.vulnerability")))),
+          field(t("rf.fwMode"), fwMode, hostedFw ? t("rf.fwModeHostedHelp") : t("rf.fwModeHelp"), { full: true }),
           h("div", { class: "field full" }, fwMal.el, h("small", null, t("rf.fwMaliciousHelp"))),
           field(t("rf.fwSev"), fwSev, t("rf.fwSevHelp"), { full: true }),
-          field(t("rf.fwAllow"), fwAllow, t("rf.fwAllowHelp"), { full: true }))) : null,
+          field(t("rf.fwAllow"), fwAllow, t("rf.fwAllowHelp"), { full: true }),
+          fwVerify ? h("div", { class: "field full" }, fwVerify.el, h("small", null, t("rf.fwVerifyHelp"), " ", h("a", { href: "#admin/firewall/settings" }, t("rf.fwBundleLink")))) : null,
+          fwAgainst ? field(t("rf.fwAgainst"), fwAgainst, t("rf.fwAgainstHelp"), { full: true }) : null,
+          fwNs ? field(t("rf.fwNs"), fwNs, t("rf.fwNsHelp"), { full: true }) : null)) : null,
         hasRepl ? card(t("rf.rp"), t("rf.rpSub"), fields(
           h("div", { class: "field full" }, rpOn.el, h("small", null, t("rf.rpOnHelp"))),
           field(t("rf.rpRegex"), rpRe, t("rf.rpRegexHelp"), { full: true }),
@@ -688,6 +700,16 @@ export async function viewRepoForm(view, o) {
       blocked: false,
     };
     if (bstore) b.blobStore = bstore.value;
+    if (hasFw) {
+      const lines = (el) => el.value.split("\n").map((x) => x.trim()).filter(Boolean);
+      b.firewall = { enabled: fwOn.box.checked, blockMalicious: fwMal.box.checked, blockSeverityAtLeast: fwSev.value, allowList: lines(fwAllow) };
+      if (fwMode.value === "audit") b.firewall.mode = "audit"; // absent: enforce
+      if (fwNs) b.firewall.namespaces = lines(fwNs);
+      if (fwVerify) {
+        b.firewall.verify = fwVerify.box.checked;
+        b.firewall.verifyAgainst = fwAgainst.value;
+      }
+    } else if (cfg.firewall) b.firewall = cfg.firewall;
     if (polPick) b.cleanupPolicies = polPick.get(); // absent keeps the stored ones (the list did not load)
     if (layout) b.layoutPolicy = layout.value;
     if (evalSel) b.evaluation = evalSel.value;
@@ -716,8 +738,6 @@ export async function viewRepoForm(view, o) {
       b.routingRule = rule ? rule.value : storedRule;
       b.blocked = blocked.box.checked;
       b.autoBlock = autoBlock.box.checked;
-      if (hasFw) b.firewall = { enabled: fwOn.box.checked, blockMalicious: fwMal.box.checked, blockSeverityAtLeast: fwSev.value, allowList: fwAllow.value.split("\n").map((x) => x.trim()).filter(Boolean) };
-      else if (cfg.firewall) b.firewall = cfg.firewall;
       if (hasRepl) b.replication = { preemptivePullEnabled: rpOn.box.checked, assetPathRegex: rpRe.value.trim(), verifyChecksums: rpSum.box.checked };
       const a = { username: user.value.trim(), password: pass.value, bearerToken: bearer.value };
       if (clrPass && clrPass.box.checked) a.clearPassword = true;
@@ -751,6 +771,8 @@ export async function viewRepoForm(view, o) {
     if (isProxy && !b.remote) errs.push(t("rf.e.remote"));
     if (isGroup && !b.members.length) errs.push(t("rf.e.members"));
     if (b.firewall && b.firewall.allowList.some((x) => x.length > 512)) errs.push(t("rf.e.fwLong"));
+    if (b.firewall && (b.firewall.namespaces || []).some((x) => x.length > 512)) errs.push(t("rf.e.fwNsLong"));
+    if (b.firewall && b.firewall.verify && (b.firewall.namespaces || []).length) errs.push(t("rf.e.fwVerifyNs"));
     if (b.signingKeyPassphrase && !b.signingKey) errs.push(t("rf.e.passphrase"));
     if (b.enforceDistribution && !b.distribution) errs.push(t("rf.e.enforce"));
     const cx = b.connection || {};

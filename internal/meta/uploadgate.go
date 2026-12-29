@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
+
+	"commandcenter/internal/config"
 )
 
 // The upload firewall of hosted repositories.
@@ -255,6 +258,28 @@ FROM upstream_checksums WHERE format = ? AND path = ?`, format, path).Scan(&c.SH
 // repository's firewall has pending or rejected. An older build would serve
 // them.
 const schemaUploadGate = 11
+
+// raiseCompatFor raises compat to schemaUploadGate when def is a hosted
+// repository with its firewall enabled: every write of a definition
+// (ImportRepositories, CreateRepositoryGen, UpdateRepositoryGen) calls it
+// in its transaction, so no such repository is stored while a build that
+// would serve its pending files can run.
+func raiseCompatFor(ctx context.Context, q querier, def config.Repository) error {
+	if def.Type != "hosted" || def.Firewall == nil || !def.Firewall.Enabled {
+		return nil
+	}
+	if err := raiseCompat(ctx, q, schemaUploadGate); err != nil {
+		return fmt.Errorf("repository %q: the upload firewall: %w", def.Name, err)
+	}
+	return nil
+}
+
+// Compat returns the oldest schema version a build must have to run on the
+// database.
+func (d *DB) Compat(ctx context.Context) (int, error) {
+	_, c, err := readSchema(ctx, d.sql)
+	return c, err
+}
 
 // RaiseCompatForUploadGate makes the database refuse builds without the
 // upload firewall (raiseCompat). It is for the first save of a hosted

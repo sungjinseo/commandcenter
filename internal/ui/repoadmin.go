@@ -127,8 +127,8 @@ type repoRequest struct {
 	// means true.
 	Blocked   bool  `json:"blocked"`
 	AutoBlock *bool `json:"autoBlock"`
-	// Firewall (proxy only): absent (null) keeps the stored one on update
-	// and means none on create.
+	// Firewall (proxy and hosted): absent (null) keeps the stored one on
+	// update and means none on create.
 	Firewall *config.Firewall `json:"firewall"`
 	// Replication (proxy only): pull replication; absent (null) keeps the
 	// stored one on update and means none on create.
@@ -190,7 +190,7 @@ type repoConfigResponse struct {
 	LayoutPolicy                string        `json:"layoutPolicy,omitempty"` // maven hosted and proxy: strict or permissive
 	Blocked                     bool          `json:"blocked"`
 	AutoBlock                   bool          `json:"autoBlock"`
-	Firewall                    *firewallJSON `json:"firewall,omitempty"` // proxies of a format with OSV data
+	Firewall                    *firewallJSON `json:"firewall,omitempty"` // proxies and hosted repositories of a format with OSV data
 	// Proxies of a format with pull replication: its settings, and the
 	// source the remote names (null when it names no hosted repository).
 	Replication       *config.Replication `json:"replication,omitempty"`
@@ -208,24 +208,31 @@ type replicationSource struct {
 	Repository string `json:"repository"`
 }
 
-// firewallJSON is a proxy's firewall with its defaults applied.
+// firewallJSON is a proxy's or hosted repository's firewall with its
+// defaults applied. verify, verifyAgainst and namespaces are hosted only.
 type firewallJSON struct {
 	Enabled              bool     `json:"enabled"`
 	BlockMalicious       bool     `json:"blockMalicious"`
 	BlockSeverityAtLeast string   `json:"blockSeverityAtLeast"`
 	AllowList            []string `json:"allowList"`
+	Mode                 string   `json:"mode"` // enforce or audit
+	Verify               bool     `json:"verify"`
+	VerifyAgainst        string   `json:"verifyAgainst"`
+	Namespaces           []string `json:"namespaces"`
 }
 
 func firewallOf(d config.Repository) *firewallJSON {
-	if d.Type != "proxy" || !config.FirewallFormats[d.Format] {
+	if d.Type != "proxy" && d.Type != "hosted" || !config.FirewallFormats[d.Format] {
 		return nil
 	}
-	out := &firewallJSON{BlockMalicious: true, BlockSeverityAtLeast: "none", AllowList: []string{}}
+	out := &firewallJSON{BlockMalicious: true, BlockSeverityAtLeast: "none", AllowList: []string{}, Mode: "enforce", Namespaces: []string{}}
 	if f := d.Firewall; f != nil {
 		out.Enabled, out.BlockMalicious, out.AllowList = f.Enabled, f.MalwareBlocked(), append(out.AllowList, f.AllowList...)
 		if f.BlockSeverityAtLeast != "" {
 			out.BlockSeverityAtLeast = f.BlockSeverityAtLeast
 		}
+		out.Mode = cmp.Or(f.Mode, "enforce")
+		out.Verify, out.VerifyAgainst, out.Namespaces = f.Verify, f.VerifyAgainst, append(out.Namespaces, f.Namespaces...)
 	}
 	return out
 }

@@ -534,3 +534,62 @@ func TestNexusFieldShapes(t *testing.T) {
 		t.Fatalf("recovery refusal = %v", m)
 	}
 }
+
+// firewallOf reads the firewall object of a repository's settings.
+func (e *env) firewallOf(path string) (map[string]any, bool) {
+	e.t.Helper()
+	var s map[string]any
+	e.get(path, "admin", &s)
+	fw, has := s["firewall"]
+	if fw == nil {
+		return nil, has
+	}
+	return fw.(map[string]any), has
+}
+
+// The firewall is Command Center's extension field: a PUT stores it as given
+// and GET answers it; a body without it keeps it (the API's absent field).
+func TestHostedFirewallRoundTrip(t *testing.T) {
+	e := start(t, false)
+	const path = v1 + "/repositories/maven/hosted/maven-gate"
+	body := func(fw string) string {
+		return `{"name":"maven-gate","online":true,"storage":{"blobStoreName":"default","writePolicy":"ALLOW"},"maven":{"versionPolicy":"RELEASE"}` + fw + `}`
+	}
+	verify := `{"enabled":true,"mode":"audit","verify":true,"verifyAgainst":"maven-central"}`
+	e.want("POST", v1+"/repositories/maven/hosted", "admin", body(`,"firewall":`+verify), 201)
+	fw, _ := e.firewallOf(path)
+	if got, _ := json.Marshal(fw); string(got) != verify {
+		t.Fatalf("firewall after create: %s, want %s", got, verify)
+	}
+
+	e.want("PUT", path, "admin", body(""), 204) // absent: kept
+	if fw, _ := e.firewallOf(path); fw["verifyAgainst"] != "maven-central" || fw["mode"] != "audit" {
+		t.Fatalf("firewall after a PUT without it: %v", fw)
+	}
+	e.want("PUT", path, "admin", body(`,"firewall":null`), 204) // null: kept too
+	if fw, _ := e.firewallOf(path); fw["verify"] != true {
+		t.Fatalf("firewall after a PUT with null: %v", fw)
+	}
+
+	ns := `{"enabled":true,"namespaces":["^com\\.acme\\."]}`
+	e.want("PUT", path, "admin", body(`,"firewall":`+ns), 204)
+	fw, _ = e.firewallOf(path)
+	if got, _ := json.Marshal(fw); string(got) != ns {
+		t.Fatalf("firewall after update: %s, want %s", got, ns)
+	}
+
+	// The configuration's rules, as Nexus's validation array.
+	e.want("PUT", path, "admin", body(`,"firewall":{"enabled":true,"verify":true,"namespaces":["^x"]}`), 400)
+	e.want("PUT", path, "admin", body(`,"firewall":{"enabled":true,"verifyAgainst":"maven-releases"}`), 400)
+	e.want("POST", v1+"/repositories/raw/hosted", "admin",
+		`{"name":"raw-gate","online":true,"storage":{"blobStoreName":"default","writePolicy":"ALLOW"},"firewall":{"enabled":true}}`, 400)
+
+	// A proxy answers its firewall too: null without one; a hosted
+	// repository of a format without vulnerability data has no field.
+	if fw, has := e.firewallOf(v1 + "/repositories/maven/proxy/maven-central"); !has || fw != nil {
+		t.Fatalf("proxy without a firewall: %v %v", fw, has)
+	}
+	if _, has := e.firewallOf(v1 + "/repositories/raw/hosted/raw-files"); has {
+		t.Fatal("raw hosted has a firewall field")
+	}
+}

@@ -389,6 +389,15 @@ func (h *Handler) settingsJSON(rp *repo.Repository) map[string]any {
 		out["component"] = map[string]any{"proprietaryComponents": d.Nexus.ProprietaryComponents}
 	}
 	formatBlocks(out, rp)
+	if (d.Type == "proxy" || d.Type == "hosted") && config.FirewallFormats[d.Format] {
+		var fw *config.Firewall // null without one
+		if d.Firewall != nil {
+			f := *d.Firewall
+			f.AllowList, f.Namespaces = slices.Clone(f.AllowList), slices.Clone(f.Namespaces)
+			fw = &f
+		}
+		out["firewall"] = fw
+	}
 	switch d.Type {
 	case "proxy":
 		out["proxy"] = map[string]any{"remoteUrl": publicRemote(rp), "contentMaxAge": minutes(d.ContentMaxAge), "metadataMaxAge": minutes(d.MetadataMaxAge)}
@@ -580,6 +589,10 @@ type repoBody struct {
 	// Replication is a proxy's pull replication (Nexus's replication
 	// object; verifyChecksums is Command Center's); absent keeps it.
 	Replication *config.Replication `json:"replication"`
+	// Firewall is Command Center's firewall of a proxy or hosted repository
+	// of a format with vulnerability data, as the configuration writes it;
+	// absent (or null) keeps it.
+	Firewall *config.Firewall `json:"firewall"`
 	formatBodies
 }
 
@@ -684,6 +697,9 @@ func uiRepo(format, typ string, b repoBody, cur *config.Repository) (map[string]
 	}
 	if b.Replication != nil {
 		out["replication"] = b.Replication
+	}
+	if b.Firewall != nil {
+		out["firewall"] = b.Firewall
 	}
 	errs := formatRequest(ccFormat(format), typ, b, out, cur, &kept)
 	out["nexus"] = kept

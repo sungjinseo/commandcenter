@@ -345,3 +345,29 @@ func (s *Service) uploadVerdict(ctx context.Context, rp *repo.Repository, path, 
 	}
 	return nil
 }
+
+// ReleaseUpload lets the content sha256 at path of a hosted repository be
+// served: its verdict becomes released, keeping when its upload was judged
+// (the list's order). The allow list does not change: another content at
+// the path is judged as any upload. A verdict refused for a vulnerability is
+// released with Release (the allow list), which also covers the component's
+// next upload; ReleaseUpload answers 400 for it.
+func (s *Service) ReleaseUpload(ctx context.Context, repoName, path, sha256 string) (meta.UploadVerdict, error) {
+	if s.Repos.Get(repoName) == nil {
+		return meta.UploadVerdict{}, repo.Errorf(http.StatusNotFound, "repository %q not found", repoName)
+	}
+	v, err := s.DB.Verdict(ctx, repoName, path, sha256)
+	switch {
+	case errors.Is(err, meta.ErrNotFound):
+		return meta.UploadVerdict{}, repo.Errorf(http.StatusNotFound, "repository %q has no upload verdict for %s with that sha256", repoName, path)
+	case err != nil:
+		return meta.UploadVerdict{}, err
+	case v.Reason == ReasonVulnerability:
+		return meta.UploadVerdict{}, repo.Errorf(http.StatusBadRequest, "use /-/api/firewall/quarantine/release for vulnerabilities")
+	}
+	v.State, v.Updated = VerdictReleased, time.Now()
+	if err := s.DB.PutVerdict(ctx, v); err != nil {
+		return meta.UploadVerdict{}, err
+	}
+	return v, nil
+}

@@ -330,8 +330,23 @@ func TestFirewallQuarantineAndRelease(t *testing.T) {
 	if items, _ := e.s.DB.ListQuarantine(ctx, "npm-proxy", 10); len(items) != 1 || items[0].Name != "evil" {
 		t.Fatalf("quarantine after release: %+v", items)
 	}
+	// A hosted repository's firewall is released the same way (its OSV
+	// download blocks are quarantined too); one without a firewall has none.
 	if _, err := e.s.Release(ctx, "npm-hosted", "x", "1"); repo.StatusOf(err) != http.StatusBadRequest {
-		t.Fatalf("release on hosted: %v", err)
+		t.Fatalf("release on hosted without a firewall: %v", err)
+	}
+	if _, err := e.s.Release(ctx, "pypi-proxy", "x", "1"); repo.StatusOf(err) != http.StatusBadRequest {
+		t.Fatalf("release on a proxy without a firewall: %v", err)
+	}
+	if _, err := e.s.Repos.UpdateDef(ctx, "npm-hosted", config.Repository{Firewall: &config.Firewall{Enabled: true}}, repo.ClearSecrets{}); err != nil {
+		t.Fatal(err)
+	}
+	entry, err = e.s.Release(ctx, "npm-hosted", "evil", "1.0.0")
+	if err != nil || entry != `^evil@1\.0\.0$` {
+		t.Fatalf("release on hosted: %q %v", entry, err)
+	}
+	if fw := e.s.Repos.Get("npm-hosted").Firewall; !slices.Equal(fw.AllowList, []string{entry}) || !fw.Enabled {
+		t.Fatalf("hosted firewall after release: %+v", fw)
 	}
 }
 

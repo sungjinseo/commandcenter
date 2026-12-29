@@ -3,6 +3,7 @@ package meta
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -276,5 +277,55 @@ func TestRaiseCompatForUploadGate(t *testing.T) {
 		if c := compat(); c != schemaUploadGate {
 			t.Fatalf("compat after: %d, want %d", c, schemaUploadGate)
 		}
+	}
+}
+
+// Every write of a hosted repository with its firewall enabled raises
+// compat, in its transaction: while a schema 10 build runs, it is refused.
+func TestRepositoryWritesRaiseCompat(t *testing.T) {
+	gated := config.Repository{Name: "gated", Format: "npm", Type: "hosted", Firewall: &config.Firewall{Enabled: true}}
+	plain := config.Repository{Name: "gated", Format: "npm", Type: "hosted", Firewall: &config.Firewall{}}
+	proxy := config.Repository{Name: "prx", Format: "npm", Type: "proxy", Remote: "https://r.example/", Firewall: &config.Firewall{Enabled: true}}
+	for _, c := range []struct {
+		name  string
+		setup []config.Repository
+		write func(*DB) error
+	}{
+		{"import", nil, func(db *DB) error {
+			_, err := db.ImportRepositories(ctx, []config.Repository{proxy, gated})
+			return err
+		}},
+		{"create", nil, func(db *DB) error { return db.CreateRepository(ctx, gated) }},
+		{"update", []config.Repository{plain, proxy}, func(db *DB) error { return db.UpdateRepository(ctx, gated) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db := openTest(t)
+			for _, d := range c.setup {
+				if err := db.CreateRepository(ctx, d); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := compatOf(t, db); got != schemaCompat {
+				t.Fatalf("compat after a disabled hosted firewall and a proxy's: %d", got)
+			}
+			if _, err := db.sql.db.Exec(`INSERT INTO nodes(id, hostname, version, schema, started_at, heartbeat_at) VALUES('old-1', 'h', 'old', 10, 1, ` + dbNow + `)`); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.write(db); err == nil || !strings.Contains(err.Error(), "node old-1 runs a build of schema 10") {
+				t.Fatalf("beside a schema 10 node: %v", err)
+			}
+			if defs, _ := db.ListRepositories(ctx); slices.ContainsFunc(defs, func(d config.Repository) bool { return d.Type == "hosted" && d.Firewall.Enabled }) {
+				t.Fatalf("stored beside a schema 10 node: %+v", defs)
+			}
+			if _, err := db.sql.db.Exec(`DELETE FROM nodes`); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.write(db); err != nil {
+				t.Fatal(err)
+			}
+			if got := compatOf(t, db); got != schemaUploadGate {
+				t.Fatalf("compat: %d", got)
+			}
+		})
 	}
 }

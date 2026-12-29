@@ -860,14 +860,14 @@ func advisories(vs []Vulnerability) string {
 // AllowEntry is the allow-list entry that releases one component.
 func AllowEntry(name, version string) string { return "^" + regexp.QuoteMeta(name+"@"+version) + "$" }
 
-// Release lets proxy repoName serve name@version again: its allow list
-// gets AllowEntry (once) and the quarantine row goes.
+// Release lets proxy or hosted repoName serve name@version again: its allow
+// list gets AllowEntry (once) and the quarantine row goes.
 func (s *Service) Release(ctx context.Context, repoName, name, version string) (string, error) {
 	rp := s.Repos.Get(repoName)
 	if rp == nil {
 		return "", repo.Errorf(http.StatusNotFound, "repository %q not found", repoName)
 	}
-	if rp.Type != "proxy" || rp.Firewall == nil {
+	if rp.Type != "proxy" && rp.Type != "hosted" || rp.Firewall == nil {
 		return "", repo.Errorf(http.StatusBadRequest, "repository %q has no firewall", repoName)
 	}
 	entry := AllowEntry(name, version)

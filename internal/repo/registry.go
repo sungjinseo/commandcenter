@@ -62,6 +62,12 @@ type Registry struct {
 	// again.
 	OnDelete func(ctx context.Context, name string, roles []string)
 
+	// OnSave, if set, is called after Create or Update stored def (defaults
+	// applied), with the registry lock held. The app uses it for what a
+	// definition needs beside it: the firewall.verify-pending task of a
+	// hosted repository whose firewall verifies uploads.
+	OnSave func(ctx context.Context, def config.Repository)
+
 	// Policies looks up a cleanup policy's format ("all" or a format) by
 	// name; ok is false when there is no such policy (cleanup.PolicyLookup).
 	// Create and Update call it, under the registry lock, for a definition that
@@ -321,6 +327,9 @@ func (r *Registry) CreateDef(ctx context.Context, def config.Repository) (config
 	gens[def.Name] = gen
 	r.snap.Store(newSnapshot(list, gens))
 	r.written(ctx)
+	if r.OnSave != nil {
+		r.OnSave(ctx, cloneDef(def))
+	}
 	return cloneDef(def), nil
 }
 
@@ -450,6 +459,9 @@ func (r *Registry) UpdateDef(ctx context.Context, name string, def config.Reposi
 	}
 	r.snap.Store(newSnapshot(list, gens))
 	r.written(ctx)
+	if r.OnSave != nil {
+		r.OnSave(ctx, cloneDef(def))
+	}
 	return cloneDef(def), nil
 }
 

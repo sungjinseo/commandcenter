@@ -180,6 +180,8 @@ export const onlineBadge = (online) => (online === false ? h("span", { class: "b
 export const SEARCH_FORMATS = { apt: "Apt", cargo: "Cargo", cocoapods: "Cocoapods", composer: "Composer", conan: "Conan", conda: "Conda", docker: "Docker", gitlfs: "Git LFS", go: "Go", helm: "Helm", huggingface: "Hugging Face", maven: "Maven", npm: "npm", nuget: "NuGet", p2: "p2", pypi: "PyPI", r: "R", raw: "Raw", rubygems: "RubyGems", swift: "Swift", terraform: "Terraform", yum: "Yum" };
 // OSV_FORMATS have vulnerability data (the server's config.FirewallFormats).
 export const OSV_FORMATS = ["npm", "pypi", "maven", "go", "cargo", "nuget", "rubygems", "composer", "conan", "r"];
+// VERIFY_FORMATS: hosted uploads compared with the official distribution (the server's config.VerifyFormats).
+export const VERIFY_FORMATS = ["maven", "npm", "pypi"];
 // NO_REPLICATION: proxy formats without pull replication (the server's config.ReplicationFormats).
 export const NO_REPLICATION = ["docker", "p2", "cocoapods", "huggingface"];
 // MERGE_FORMATS: group formats with a mergeMembers setting (the server's config.ValidateDefinition).
