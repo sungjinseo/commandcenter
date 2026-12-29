@@ -2045,9 +2045,9 @@ config.yaml의 `repositories`는 첫 시작 때만 가져오므로, 운영 중�
 - `pending` 업로드는 포맷의 원래 성공 응답에 헤더 `X-Commandcenter-Firewall: pending`을 붙여 돌려줍니다. 빌드는 멈추지 않지만 그 파일을 내려받으면 403입니다(`... is pending verification against the official repository ...`).
 - hosted 다운로드(group 경유 포함)는 저장된 내용의 판정을 확인합니다. 판정을 읽지 못하면 503으로 막습니다(fail closed). 나중에 알려진 취약점은 proxy와 같이 막고 격리 목록에 남기며, 이 OSV 조회의 실패는 fail open입니다.
 - 판정은 저장소·경로·내용(sha256)마다 하나입니다. `passed`·`released`인 같은 내용을 같은 경로에 다시 올리면 다시 판정하지 않고, `pending`·`rejected`·`audit`였거나 내용이 다르면 다시 판정합니다. 파일을 지우면(삭제, Cleanup, 스테이징 이동의 원본 삭제) 그 내용의 판정도 지워집니다. 업로드 때 거부해 저장하지 않은 파일의 `rejected` 판정은 30일이 지나면 `firewall.verify-pending` 작업이 지웁니다.
-- 방화벽을 켜기 전에 저장한 파일은 판정이 없어 그대로 내려받을 수 있습니다(취약점 검사는 적용됩니다). Maven 체크섬 파일과 `maven-metadata.xml`, `archetype-catalog.xml`, `.meta/prefixes.txt`, PyPI의 `.asc`·`.metadata`는 서버가 만들거나 판정하는 파일에 딸린 것이라 따로 판정하지 않습니다. 판정을 찾을 sha256이 없는 파일은 503으로 막습니다.
+- 방화벽을 켜기 전에 저장한 파일은 판정이 없어 그대로 내려받을 수 있습니다(취약점 검사는 적용됩니다). Maven 체크섬 파일과 `maven-metadata.xml`, `archetype-catalog.xml`, `.meta/`·`.index/` 아래 파일, PyPI의 `.asc`·`.metadata`는 서버가 만들거나 판정하는 파일에 딸린 것이라 따로 판정하지 않습니다. 판정을 찾을 sha256이 없는 파일은 503으로 막습니다.
 - `verify`나 `namespaces`를 쓰는 Maven 저장소는 경로에서 컴포넌트(group/artifact/version)를 읽을 수 없는 파일을 403으로 거부합니다(audit 모드에서는 판정 없이 받습니다). 판정할 수 없는 파일을 판정 없이 저장하지 않기 위해서입니다. 같은 이유로 `layoutPolicy: permissive`와 `verify`·`namespaces`는 함께 쓸 수 없습니다(400).
-- 스테이징 이동과 저장소 가져오기(`repository.import`)도 대상 저장소의 방화벽이 파일마다 업로드처럼 판정합니다. 거부하면 그 컴포넌트는 옮기거나 가져오지 않습니다(이동은 결과의 `components failed`에, 가져오기는 작업 로그의 `skipped` 줄에 이유가 남습니다). 검증 대기면 옮기거나 가져오되 대상에서 내려받으면(group 경유 포함) 403입니다. 원본 저장소의 판정은 따라가지 않으므로, 원본에서 해제한 파일도 대상에서 다시 판정합니다.
+- 스테이징 이동과 저장소 가져오기(`repository.import`)도 대상 저장소의 방화벽이 파일마다 업로드처럼 판정합니다. 거부하면 그 컴포넌트는 옮기거나 가져오지 않습니다(이동은 결과의 `components failed`에, 가져오기는 작업 로그의 `skipped` 줄에 이유가 남습니다). 검증 대기면 옮기거나 가져오되 대상에서 내려받으면(group 경유 포함) 403입니다. 원본 저장소의 판정은 따라가지 않으므로, 원본에서 해제한 파일도 대상에서 다시 판정합니다. 원본 저장소의 방화벽이 붙잡고 있는 파일(`pending`, 저장된 `rejected`)은 대상에 방화벽이 없어도 옮기지 않습니다. 그 컴포넌트는 원본에 남고 `components failed`에 `held by the upload firewall`이 남으며, 판정을 읽지 못하면 503으로 옮기지 않습니다. 옮기려면 먼저 해제하세요.
 - 저장소 내보내기(`repository.export`)는 판정이 `pending`·`rejected`인 파일을 내보내지 않고, 그 수를 작업 결과(`N files held by the upload firewall not exported`)와 로그에 남깁니다. 방화벽을 끈 저장소여도 마찬가지입니다. 내보내려면 먼저 해제하세요.
 - Nexus 컴포넌트 업로드 API의 Maven 업로드는 원자적이지 않습니다. 여러 파일 중 일부가 거부되면 앞서 받아들인 파일은 저장된 채 남습니다.
 
@@ -2082,7 +2082,7 @@ curl -u admin -H 'X-Command-Center-UI: 1' -H 'Content-Type: application/json' \
 
 해제는 그 파일의 그 내용만 승인하고 `allowList`는 바꾸지 않습니다. 이유가 `vulnerability`인 것은 이 API로 해제할 수 없고(400) 격리 해제(`POST /-/api/firewall/quarantine/release`, 본문 `{"repository","name","version"}`. `name`과 `version`은 판정의 `coordinate`와 `version`)를 씁니다. 그러면 `allowList`에 `^name@version$`이 추가됩니다. 격리 목록에 그 행이 없어도 됩니다. "업로드 판정" 탭에서 취약점 행의 해제 버튼이 이 API를 부릅니다. 내려받다가 막힌 것은 격리 목록(취약점 격리 탭)에도 있습니다. 업로드 때 거부한 파일은 저장되지 않았으므로, 해제한 뒤 다시 올려야 합니다.
 
-활동 이벤트는 처음 거부·격리될 때 `firewall.blocked`(업로드 판정의 상세는 `hosted <reason>: <설명>`), 검증 대기가 통과하면 `firewall.verified`, 해제하면 `firewall.release`, 묶음을 들여오면 `firewall.checksums.import`입니다.
+활동 이벤트는 처음 거부·격리될 때 `firewall.blocked`(업로드 판정의 상세는 `hosted <reason>: <설명>`), 검증 대기가 통과하면 `firewall.verified`, 해제하면 `firewall.release`(webhook 종류는 `firewall.released`), 묶음을 들여오면 `firewall.checksums.import`입니다.
 
 ### 폐쇄망: 체크섬 묶음
 
