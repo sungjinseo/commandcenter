@@ -166,6 +166,12 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, rp *repo.Reposi
 		}
 		requiresPython = md.RequiresPython // the file's own metadata wins over the form
 	}
+	// The upload firewall judges the distribution file; its signature and
+	// metadata sidecar go with it.
+	pending, err := h.Store.AdmitUpload(r.Context(), rp, fileKey(project, filename), sums)
+	if err != nil {
+		return err
+	}
 	mdSums, err := h.Store.WriteBlob(rp.Name, bytes.NewReader(raw), nil)
 	if err != nil {
 		return err
@@ -185,6 +191,9 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, rp *repo.Reposi
 		return err
 	}
 	h.Store.Emit(r, "upload", rp.Name, filename, "")
+	if pending {
+		repo.MarkPending(w)
+	}
 	w.WriteHeader(http.StatusOK)
 	return nil
 }

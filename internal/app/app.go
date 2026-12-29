@@ -62,6 +62,7 @@ import (
 	"commandcenter/internal/tasks"
 	"commandcenter/internal/transfer"
 	"commandcenter/internal/ui"
+	"commandcenter/internal/upstream"
 	"commandcenter/internal/vuln"
 	"commandcenter/internal/webhook"
 )
@@ -750,6 +751,19 @@ func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, r
 	// format handler serves.
 	vulnSvc := &vuln.Service{DB: db, Repos: registry, Events: hooks, TempDir: cfg.DataDir, Log: log}
 	store.Firewall = vulnSvc.Firewall
+	// The upload firewall of hosted repositories asks the remote of their
+	// verifyAgainst proxy through the proxy's egress, credentials and
+	// auto-block; Admit bounds each question (15 s).
+	vulnSvc.Upstream = func(_ context.Context, px *repo.Repository) upstream.Getter {
+		if !px.IsOnline() {
+			return nil
+		}
+		return func(ctx context.Context, u string) (*http.Response, error) { return fetcher.Request(ctx, px, u) }
+	}
+	store.Admit = func(ctx context.Context, rp *repo.Repository, path string, sums blob.Sums) (string, error) {
+		v, err := vulnSvc.Admit(ctx, rp, path, sums)
+		return v.State, err
+	}
 	taskSvc.Vuln, a.Vuln = vulnSvc, vulnSvc
 	webUI := &ui.UI{
 		Repos:    registry,

@@ -96,6 +96,12 @@ type Store struct {
 	// advisories, is answered instead, whether the file was just fetched or
 	// cached.
 	Firewall func(ctx context.Context, repo, path string) error
+	// Admit, if set, judges a file a client uploads to hosted repository
+	// rp, whose blob is written and has sums, before the format records it
+	// (vuln.Service.Admit, the upload firewall): state is the verdict's
+	// ("" for a file it does not judge), err a 403 for a refusal. Format
+	// handlers call it through AdmitUpload.
+	Admit func(ctx context.Context, rp *Repository, path string, sums blob.Sums) (state string, err error)
 	// Journal, if set, writes the reconcile journal (journal.go).
 	Journal *Journal
 }
@@ -107,6 +113,28 @@ func (s *Store) Definition(name string) *Repository {
 	}
 	return s.Lookup(name)
 }
+
+// FirewallHeader is the response header of an upload the upload firewall
+// stored as pending: the format's success answer, with the value "pending".
+const FirewallHeader = "X-Commandcenter-Firewall"
+
+// AdmitUpload asks Admit, if set, about the file at path of hosted
+// repository rp, whose blob is written with sums: a handler calls it after
+// writing the blob and before recording the file. An error, the firewall's
+// 403 included, is returned as it is: the handler records nothing and
+// returns it (gc reclaims the blob). pending reports that the file is
+// stored awaiting verification: the handler answers with MarkPending.
+func (s *Store) AdmitUpload(ctx context.Context, rp *Repository, path string, sums blob.Sums) (pending bool, err error) {
+	if s.Admit == nil {
+		return false, nil
+	}
+	state, err := s.Admit(ctx, rp, path, sums)
+	return err == nil && state == "pending", err
+}
+
+// MarkPending sets FirewallHeader on the answer of an upload stored
+// pending, before its status is written.
+func MarkPending(w http.ResponseWriter) { w.Header().Set(FirewallHeader, "pending") }
 
 // StoreOf is the one rule for which blob store a repository uses, shared by
 // routing, garbage collection and usage: its blobStore, with empty meaning

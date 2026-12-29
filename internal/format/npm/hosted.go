@@ -128,6 +128,17 @@ func (h *Handler) publish(ctx context.Context, w http.ResponseWriter, rp *repo.R
 			return err
 		}
 	}
+	// The upload firewall judges each tarball under the path it is stored
+	// at; a refusal leaves the whole document unpublished.
+	pending := false
+	for _, v := range fresh {
+		file := TarballFile(name, v)
+		p, err := h.Store.AdmitUpload(ctx, rp, TarballKey(name, file), tarballs[file])
+		if err != nil {
+			return err
+		}
+		pending = pending || p
+	}
 	// A version published now is newer than every stored one, by a millisecond
 	// if the clock has not moved on: unpublish refuses to delete a version
 	// newer than the _rev a client read (packumentRev), one published again
@@ -246,6 +257,9 @@ func (h *Handler) publish(ctx context.Context, w http.ResponseWriter, rp *repo.R
 	})
 	if err != nil {
 		return err
+	}
+	if pending {
+		repo.MarkPending(w)
 	}
 	for _, v := range added {
 		published(v)

@@ -455,8 +455,12 @@ func (h *Handler) native(w http.ResponseWriter, r *http.Request, rp *repo.Reposi
 	rec := &recorder{h: http.Header{}}
 	h.ServeRepository(rec, req)
 	if rec.status < 300 {
+		if v := rec.h.Get(repo.FirewallHeader); v != "" { // one file of the upload is pending
+			w.Header().Set(repo.FirewallHeader, v)
+		}
 		return true
 	}
+	w.Header().Del(repo.FirewallHeader) // the answer is the refusal, not an earlier file's success
 	msg := strings.TrimSpace(rec.body.String())
 	var e struct {
 		Error string `json:"error"`
@@ -523,6 +527,10 @@ func planMaven(ctx context.Context, rp *repo.Repository, u *upload) ([]write, er
 	if pom != nil {
 		add("", "pom", pom.ctype, pom.body(), pom.size, pom.name)
 	} else if gen := u.fields["generate-pom"]; gen == "on" || strings.EqualFold(gen, "true") {
+		// A generated POM matches no official one and names no dependencies.
+		if fw := rp.Firewall; fw != nil && fw.Enabled && fw.Verify {
+			return nil, refuse("generate-pom", "this repository verifies uploads against the official repository: upload the official POM")
+		}
 		packaging := u.fields["packaging"]
 		for _, x := range u.assets {
 			if packaging == "" && x.fields["classifier"] == "" {
