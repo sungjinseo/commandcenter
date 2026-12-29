@@ -376,6 +376,14 @@ func TestSeedOnFirstStartOnly(t *testing.T) {
 		!cl.NextRun.Equal(time.Date(2026, 10, 21, 1, 0, 0, 0, time.UTC)) {
 		t.Fatalf("cleanup seed: %+v", cl)
 	}
+	vp := h.get(t, VerifySeedID)
+	if vp.Type != TypeFirewallVerifyPending || vp.Schedule != "hourly:00" || !vp.Enabled ||
+		!vp.NextRun.Equal(time.Date(2026, 10, 20, 3, 0, 0, 0, time.UTC)) {
+		t.Fatalf("verify seed: %+v", vp)
+	}
+	if err := h.s.Delete(ctx, VerifySeedID); err != nil {
+		t.Fatal(err)
+	}
 	if err := h.s.Delete(ctx, CleanupSeedID); err != nil { // deletable, unlike the compaction seed
 		t.Fatal(err)
 	}

@@ -62,6 +62,9 @@ const (
 	seedFlag            = "tasks.seeded"
 	seedSchedule        = "daily:03:00"
 	cleanupSeedSchedule = "daily:01:00"
+	// VerifySeedID retries the uploads the firewall has pending, hourly.
+	VerifySeedID       = "firewall-verify-pending"
+	verifySeedSchedule = "hourly:00"
 )
 
 // Defaults of the run limits.
@@ -315,6 +318,7 @@ func (s *Service) Seed(ctx context.Context) error {
 	seeds := []meta.Task{
 		{ID: SeedID, Name: "Compact blob store", Type: TypeCompact, Schedule: seedSchedule, Params: "{}", Enabled: true},
 		{ID: CleanupSeedID, Name: "Cleanup service", Type: TypeCleanup, Schedule: cleanupSeedSchedule, Params: `{"repos":[]}`, Enabled: true},
+		{ID: VerifySeedID, Name: "Verify pending uploads", Type: TypeFirewallVerifyPending, Schedule: verifySeedSchedule, Params: "{}", Enabled: true},
 	}
 	for i := range seeds {
 		seeds[i].NextRun = s.NextRun(seeds[i], s.now())

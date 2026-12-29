@@ -639,6 +639,7 @@ const EXPORT = "repository.export", IMPORT = "repository.import", MOVE = "reposi
 const VSYNC = "vulnerability.sync", VSCAN = "vulnerability.scan";
 const PUNUSED = "repository.purge-unused", MPURGE = "maven.purge-unused-snapshots", DOCKERGC = "docker.gc", PKEYS = "security.purge-api-keys", PUTOKENS = "security.purge-expired-user-tokens";
 const REPL = "repository.pull-replication", EVAL = "repository.evaluate";
+const FWVERIFY = "firewall.verify-pending";
 export const RPLAN = "blobstore.reconcile-plan", REXEC = "blobstore.reconcile-execute";
 const TASK_STATUS = { Running: ["task.running", "blue"], Waiting: ["task.waiting"], Disabled: ["task.disabled"] };
 const taskStatus = (x) => (TASK_STATUS[x.status] ? badge(t(TASK_STATUS[x.status][0]), TASK_STATUS[x.status][1]) : badge(x.status));
@@ -653,7 +654,7 @@ const typeLabel = (type, fallback) => ({ [COMPACT]: t("task.tCompact"), [CLEANUP
   [EXPORT]: t("task.tExport"), [IMPORT]: t("task.tImport"), [MOVE]: t("task.tMove"), [RMMEMBER]: t("task.tRmMember"),
   [VSYNC]: t("task.tVulnSync"), [VSCAN]: t("task.tVulnScan"), [REPL]: t("task.tRepl"), [EVAL]: t("task.tEval"),
   [RPLAN]: t("task.tRPlan"), [REXEC]: t("task.tRExec"), [PUNUSED]: t("task.tPurgeUnused"), [MPURGE]: t("task.tMPurge"), [DOCKERGC]: t("task.tDockerGC"), [PKEYS]: t("task.tPurgeKeys"),
-  [PUTOKENS]: t("task.tPurgeTokens") }[type] || fallback || type);
+  [PUTOKENS]: t("task.tPurgeTokens"), [FWVERIFY]: t("task.tFwVerify") }[type] || fallback || type);
 // Parameter names the dictionaries label; any other name is shown as is.
 const PARAM_KEY = "task.p.", PARAM_HELP = "task.ph."; // + the parameter name
 const PARAM_KEYS = ["repos", "repo", "repository", "format", "blobStore", "checksum", "maxBytes", "minimumRetained", "snapshotRetentionDays", "lastDownloadedDays", "removeIfReleased", "gracePeriodDays", "preview",

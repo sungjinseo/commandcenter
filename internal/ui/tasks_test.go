@@ -35,8 +35,8 @@ func TestTaskCRUD(t *testing.T) {
 	r = e.get(t, "/-/api/tasks", "admin")
 	wantStatus(t, r, http.StatusOK)
 	list := r.json(t)
-	// the two seeds and this one
-	if n := len(list["tasks"].([]any)); n != 3 || strings.Contains(r.body, "lastLog") || len(list["types"].([]any)) != len(tasks.Types()) {
+	// the three seeds and this one
+	if n := len(list["tasks"].([]any)); n != 4 || strings.Contains(r.body, "lastLog") || len(list["types"].([]any)) != len(tasks.Types()) {
 		t.Fatalf("list: %s", r.body)
 	}
 	r = e.get(t, "/-/api/tasks/"+id, "admin")
@@ -99,7 +99,7 @@ func TestTaskAPIAuth(t *testing.T) {
 			wantStatus(t, e.req(t, c.method, c.path, c.body, "admin", nil, false), http.StatusForbidden)
 		}
 	}
-	if list, _ := e.ui.Tasks.List(context.Background()); len(list) != 2 || list[0].Name != "Cleanup service" || list[1].Name != "Compact blob store" {
+	if list, _ := e.ui.Tasks.List(context.Background()); len(list) != 3 || list[0].Name != "Cleanup service" || list[1].Name != "Compact blob store" || list[2].Name != "Verify pending uploads" {
 		t.Fatalf("tasks changed: %+v", list)
 	}
 }

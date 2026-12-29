@@ -67,8 +67,8 @@ func (l *limitReader) Read(p []byte) (int, error) {
 }
 
 // spool copies r into a new temporary file, at most limit bytes.
-func (s *Service) spool(r io.Reader, limit int64) (string, error) {
-	f, err := os.CreateTemp(s.TempDir, "osv-import-*.zip")
+func (s *Service) spool(r io.Reader, pattern string, limit int64) (string, error) {
+	f, err := os.CreateTemp(s.TempDir, pattern)
 	if err != nil {
 		return "", err
 	}
@@ -93,7 +93,7 @@ func (s *Service) Import(ctx context.Context, r io.Reader, actor string) (Import
 		return ImportResult{}, ErrBusy
 	}
 	defer s.busy.Unlock()
-	path, err := s.spool(r, int64(s.Settings(ctx).MaxImportMiB)<<20)
+	path, err := s.spool(r, "osv-import-*.zip", int64(s.Settings(ctx).MaxImportMiB)<<20)
 	if err != nil {
 		return ImportResult{}, err
 	}
@@ -261,7 +261,7 @@ func (s *Service) syncOne(ctx context.Context, c *http.Client, set Settings, eco
 	if resp.StatusCode != http.StatusOK {
 		return ImportResult{}, fmt.Errorf("download answered status %d", resp.StatusCode)
 	}
-	path, err := s.spool(resp.Body, int64(set.MaxImportMiB)<<20)
+	path, err := s.spool(resp.Body, "osv-import-*.zip", int64(set.MaxImportMiB)<<20)
 	if err != nil {
 		return ImportResult{}, err
 	}
