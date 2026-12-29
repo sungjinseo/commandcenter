@@ -107,6 +107,13 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, rp *repo.Reposi
 	if err != nil {
 		return uploadReadErr(err)
 	}
+	// The upload firewall judges the uploaded file; a .mod or .info the server
+	// derives from it goes with it. Asked before a check slot is taken, as the
+	// question may wait on the vulnerability database.
+	pending, err := h.Store.AdmitUpload(ctx, rp, key, sums)
+	if err != nil {
+		return err
+	}
 	select {
 	case checkSem <- struct{}{}:
 		defer func() { <-checkSem }()
@@ -175,6 +182,9 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, rp *repo.Reposi
 	}
 	if rt.Kind == KindZip {
 		h.Store.Emit(r, "upload", rp.Name, module+"@"+version, "")
+	}
+	if pending {
+		repo.MarkPending(w)
 	}
 	w.WriteHeader(http.StatusCreated)
 	return nil

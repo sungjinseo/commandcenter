@@ -70,6 +70,10 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request, rp *repo.Repos
 	if err := h.validateCrate(rp, sums, m.Name, m.Vers); err != nil {
 		return err
 	}
+	pending, err := h.Store.AdmitUpload(ctx, rp, crateKey(name, m.Vers), sums)
+	if err != nil {
+		return err
+	}
 	line, err := m.indexLine(sums.SHA256).marshal()
 	if err != nil {
 		return err
@@ -88,6 +92,9 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request, rp *repo.Repos
 		return err
 	}
 	h.Store.Emit(r, "upload", rp.Name, m.Name+"@"+m.Vers, "")
+	if pending {
+		repo.MarkPending(w)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"warnings": map[string][]string{"invalid_categories": {}, "invalid_badges": {}, "other": {}}})
 	return nil
 }
