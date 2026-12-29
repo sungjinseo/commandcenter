@@ -10,8 +10,10 @@ import (
 
 // The upload firewall of hosted repositories.
 //
-//   - upload_verdicts: what the firewall decided about each uploaded file;
-//     the rows go with their repository.
+//   - upload_verdicts: what the firewall decided about each uploaded file,
+//     keyed by (repo, path, sha256): each content of a path has its own row,
+//     so judging an upload never changes the verdict of the stored file
+//     before the upload replaces it. The rows go with their repository.
 //   - upstream_checksums: the official checksums of imported bundles, keyed
 //     by format and path, so every repository of a format shares them.
 
@@ -38,8 +40,9 @@ func scanVerdict(row scanner) (UploadVerdict, error) {
 	return v, nil
 }
 
-// PutVerdict stores v, replacing the verdict of its (repo, path) but keeping
-// when that file was first judged. A zero Created or Updated means now.
+// PutVerdict stores v, replacing the verdict of its (repo, path, sha256) but
+// keeping when that content was first judged. A zero Created or Updated
+// means now.
 func (d *DB) PutVerdict(ctx context.Context, v UploadVerdict) error {
 	now := time.Now()
 	if v.Created.IsZero() {
@@ -50,19 +53,52 @@ func (d *DB) PutVerdict(ctx context.Context, v UploadVerdict) error {
 	}
 	_, err := d.sql.ExecContext(ctx, `INSERT INTO upload_verdicts(repo, path, sha256, coordinate, version, state, reason, detail, uploaded_by, created_at, updated_at)
 VALUES(?,?,?,?,?,?,?,?,?,?,?)
-ON CONFLICT(repo, path) DO UPDATE SET sha256 = excluded.sha256, coordinate = excluded.coordinate, version = excluded.version,
+ON CONFLICT(repo, path, sha256) DO UPDATE SET coordinate = excluded.coordinate, version = excluded.version,
   state = excluded.state, reason = excluded.reason, detail = excluded.detail, uploaded_by = excluded.uploaded_by,
   updated_at = excluded.updated_at`,
 		v.Repo, v.Path, v.SHA256, v.Coordinate, v.Version, v.State, v.Reason, v.Detail, v.UploadedBy, toMs(v.Created), toMs(v.Updated))
 	return err
 }
 
-// Verdict returns the verdict of a file, or ErrNotFound when it has none.
-func (d *DB) Verdict(ctx context.Context, repo, path string) (UploadVerdict, error) {
-	return scanVerdict(d.sql.QueryRowContext(ctx, `SELECT `+verdictCols+` FROM upload_verdicts v WHERE v.repo = ? AND v.path = ?`, repo, path))
+// Verdict returns the verdict of the content sha256 at path, or ErrNotFound
+// when it has none.
+func (d *DB) Verdict(ctx context.Context, repo, path, sha256 string) (UploadVerdict, error) {
+	return scanVerdict(d.sql.QueryRowContext(ctx, `SELECT `+verdictCols+` FROM upload_verdicts v WHERE v.repo = ? AND v.path = ? AND v.sha256 = ?`,
+		repo, path, sha256))
 }
 
-// DeleteVerdict removes the verdict of a file, if it has one.
+// UpdatePendingVerdict replaces the row of v's (repo, path, sha256) with v
+// while that row is pending, and reports whether it did (a compare and
+// swap: an upload that judged the content meanwhile wins). Created is kept;
+// a zero Updated means now.
+func (d *DB) UpdatePendingVerdict(ctx context.Context, v UploadVerdict) (bool, error) {
+	if v.Updated.IsZero() {
+		v.Updated = time.Now()
+	}
+	res, err := d.sql.ExecContext(ctx, `UPDATE upload_verdicts SET coordinate = ?, version = ?, state = ?, reason = ?, detail = ?,
+  uploaded_by = ?, updated_at = ? WHERE repo = ? AND path = ? AND sha256 = ? AND state = 'pending'`,
+		v.Coordinate, v.Version, v.State, v.Reason, v.Detail, v.UploadedBy, toMs(v.Updated), v.Repo, v.Path, v.SHA256)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// DeletePendingVerdict removes the row of v's (repo, path, sha256) while it
+// is pending and was last written at v.Updated (as read), and reports
+// whether it did: an upload that judged the content again keeps its row.
+func (d *DB) DeletePendingVerdict(ctx context.Context, v UploadVerdict) (bool, error) {
+	res, err := d.sql.ExecContext(ctx, `DELETE FROM upload_verdicts WHERE repo = ? AND path = ? AND sha256 = ? AND state = 'pending' AND updated_at = ?`,
+		v.Repo, v.Path, v.SHA256, toMs(v.Updated))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// DeleteVerdict removes every verdict of a path, if it has any.
 func (d *DB) DeleteVerdict(ctx context.Context, repo, path string) error {
 	_, err := d.sql.ExecContext(ctx, `DELETE FROM upload_verdicts WHERE repo = ? AND path = ?`, repo, path)
 	return err
@@ -81,7 +117,7 @@ func (d *DB) ListVerdicts(ctx context.Context, repo, state string, limit int) ([
 		q += ` AND v.state = ?`
 		args = append(args, state)
 	}
-	return d.queryVerdicts(ctx, q+` ORDER BY v.created_at DESC, v.repo, v.path LIMIT ?`, append(args, limit)...)
+	return d.queryVerdicts(ctx, q+` ORDER BY v.created_at DESC, v.repo, v.path, v.sha256 LIMIT ?`, append(args, limit)...)
 }
 
 // PendingVerdicts returns the pending verdicts of the repositories of format
@@ -94,7 +130,7 @@ func (d *DB) PendingVerdicts(ctx context.Context, format string, limit int) ([]U
 		q += ` AND r.format = ?`
 		args = append(args, format)
 	}
-	return d.queryVerdicts(ctx, q+` ORDER BY v.updated_at, v.repo, v.path LIMIT ?`, append(args, limit)...)
+	return d.queryVerdicts(ctx, q+` ORDER BY v.updated_at, v.repo, v.path, v.sha256 LIMIT ?`, append(args, limit)...)
 }
 
 func (d *DB) queryVerdicts(ctx context.Context, q string, args ...any) ([]UploadVerdict, error) {

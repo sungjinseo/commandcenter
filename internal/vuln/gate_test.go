@@ -28,11 +28,16 @@ import (
 type fakeRemote struct {
 	pages map[string]string // URL -> body; absent answers 404
 	err   error
+	hook  func() // run once, before the first answer
 	calls atomic.Int32
 }
 
 func (f *fakeRemote) get(_ context.Context, url string) (*http.Response, error) {
 	f.calls.Add(1)
+	if h := f.hook; h != nil {
+		f.hook = nil
+		h()
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -94,10 +99,10 @@ func (e *gateEnv) admit(t *testing.T, repoName, path, content string) (Verdict, 
 	return e.s.Admit(ctx, rp, path, sumsOf(content))
 }
 
-// stored is the recorded verdict of a file, "state/reason", or "none".
-func (e *gateEnv) stored(t *testing.T, repoName, path string) string {
+// stored is the recorded verdict of content at path, "state/reason", or "none".
+func (e *gateEnv) stored(t *testing.T, repoName, path, content string) string {
 	t.Helper()
-	v, err := e.s.DB.Verdict(ctx, repoName, path)
+	v, err := e.s.DB.Verdict(ctx, repoName, path, sumsOf(content).SHA256)
 	if errors.Is(err, meta.ErrNotFound) {
 		return "none"
 	}
@@ -135,11 +140,11 @@ func TestAdmitNamespace(t *testing.T) {
 	other := "com/other/x/1/x-1.jar"
 	v, err := e.admit(t, "maven-internal", other, "x")
 	wantRefused(t, err, "com.other:x", "namespace", `^com\.example\.`)
-	if v.State != "rejected" || v.Reason != "namespace" || e.stored(t, "maven-internal", other) != "rejected/namespace" {
-		t.Fatalf("verdict %+v, stored %s", v, e.stored(t, "maven-internal", other))
+	if v.State != "rejected" || v.Reason != "namespace" || e.stored(t, "maven-internal", other, "x") != "rejected/namespace" {
+		t.Fatalf("verdict %+v, stored %s", v, e.stored(t, "maven-internal", other, "x"))
 	}
 	ours := "com/example/app/x/1/x-1.jar" // com.example.app:x
-	if v, err := e.admit(t, "maven-internal", ours, "x"); err != nil || v.State != "passed" || e.stored(t, "maven-internal", ours) != "passed/" {
+	if v, err := e.admit(t, "maven-internal", ours, "x"); err != nil || v.State != "passed" || e.stored(t, "maven-internal", ours, "x") != "passed/" {
 		t.Fatalf("ours: %+v %v", v, err)
 	}
 	if evs := e.ev.list(); len(evs) != 1 || !strings.HasPrefix(evs[0], "firewall.blocked maven-internal com.other:x@1 ") ||
@@ -184,7 +189,7 @@ func TestAdmitVerifyBundle(t *testing.T) {
 	}
 	v, err := e.admit(t, "maven-closed", jar, "forged")
 	wantRefused(t, err, "org.demo:lib@1.0", "checksum-mismatch", "test.ccsum")
-	if v.State != "rejected" || v.Reason != "checksum-mismatch" || e.stored(t, "maven-closed", jar) != "rejected/checksum-mismatch" {
+	if v.State != "rejected" || v.Reason != "checksum-mismatch" || e.stored(t, "maven-closed", jar, "forged") != "rejected/checksum-mismatch" {
 		t.Fatalf("forged: %+v", v)
 	}
 	// The bundle answers before the remote.
@@ -228,7 +233,7 @@ func TestAdmitVerifyRemote(t *testing.T) {
 
 	e.remote.err = fmt.Errorf("%w: down", upstream.ErrUnavailable)
 	v, err = e.admit(t, "maven-ext", "org/demo/lib/2.0/lib-2.0.jar", "x")
-	if err != nil || v.State != "pending" || v.Reason != "no-evidence" || e.stored(t, "maven-ext", "org/demo/lib/2.0/lib-2.0.jar") != "pending/no-evidence" {
+	if err != nil || v.State != "pending" || v.Reason != "no-evidence" || e.stored(t, "maven-ext", "org/demo/lib/2.0/lib-2.0.jar", "x") != "pending/no-evidence" {
 		t.Fatalf("unavailable: %+v %v", v, err)
 	}
 }
@@ -262,7 +267,7 @@ func TestAdmitAudit(t *testing.T) {
 	e := newGateEnv(t)
 	e.bundle(t, jar, "official")
 	v, err := e.admit(t, "maven-audit", jar, "forged")
-	if err != nil || v.State != "audit" || v.Reason != "checksum-mismatch" || e.stored(t, "maven-audit", jar) != "audit/checksum-mismatch" {
+	if err != nil || v.State != "audit" || v.Reason != "checksum-mismatch" || e.stored(t, "maven-audit", jar, "forged") != "audit/checksum-mismatch" {
 		t.Fatalf("%+v %v", v, err)
 	}
 	other := "org/demo/lib/2.0/lib-2.0.jar"
@@ -278,13 +283,17 @@ func TestAdmitReleasedSameHash(t *testing.T) {
 		Coordinate: "org.demo:lib", Version: "1.0", State: "released", Reason: "checksum-mismatch"}); err != nil {
 		t.Fatal(err)
 	}
-	if v, err := e.admit(t, "maven-closed", jar, "patched"); err != nil || v.State != "released" || e.stored(t, "maven-closed", jar) != "released/checksum-mismatch" {
+	if v, err := e.admit(t, "maven-closed", jar, "patched"); err != nil || v.State != "released" || e.stored(t, "maven-closed", jar, "patched") != "released/checksum-mismatch" {
 		t.Fatalf("same hash: %+v %v", v, err)
 	}
 	_, err := e.admit(t, "maven-closed", jar, "patched again")
 	wantRefused(t, err, "checksum-mismatch")
-	if got := e.stored(t, "maven-closed", jar); got != "rejected/checksum-mismatch" {
+	if got := e.stored(t, "maven-closed", jar, "patched again"); got != "rejected/checksum-mismatch" {
 		t.Fatalf("new content: %s", got)
+	}
+	// The released content keeps its row.
+	if got := e.stored(t, "maven-closed", jar, "patched"); got != "released/checksum-mismatch" {
+		t.Fatalf("released content after a refused upload: %s", got)
 	}
 }
 
@@ -297,7 +306,7 @@ func TestAdmitSkips(t *testing.T) {
 		{"maven-closed", "org/demo/lib/maven-metadata.xml"}, {"maven-closed", "org/demo/lib/maven-metadata.xml.sha512"},
 		{"maven-closed", "lib.jar"}, {"maven-plain", jar}, {"maven-central", jar}, {"npm-hosted", "evil/-/evil-1.0.0.tgz"},
 	} {
-		if v, err := e.admit(t, c[0], c[1], "x"); err != nil || v != (Verdict{}) || e.stored(t, c[0], c[1]) != "none" {
+		if v, err := e.admit(t, c[0], c[1], "x"); err != nil || v != (Verdict{}) || e.stored(t, c[0], c[1], "x") != "none" {
 			t.Errorf("%s %s: %+v %v", c[0], c[1], v, err)
 		}
 	}
@@ -327,7 +336,7 @@ func TestReverify(t *testing.T) {
 		t.Fatalf("reverify: %d %d %v", passed, rejected, err)
 	}
 	for p, want := range map[string]string{good: "passed/", bad: "rejected/checksum-mismatch", still: "pending/no-evidence"} {
-		if got := e.stored(t, "maven-closed", p); got != want {
+		if got := e.stored(t, "maven-closed", p, "uploaded "+p); got != want {
 			t.Errorf("%s: %s, want %s", p, got, want)
 		}
 	}
@@ -348,5 +357,75 @@ func TestReverify(t *testing.T) {
 	}
 	if p, r, err := e.s.Reverify(ctx, "npm"); err != nil || p != 0 || r != 0 {
 		t.Fatalf("npm: %d %d %v", p, r, err)
+	}
+}
+
+// Reverify writes only over the row it read: a verdict an upload writes
+// during the pass stands, here another content of the path uploaded while
+// the remote is asked about the stored one.
+func TestReverifyRace(t *testing.T) {
+	e := newGateEnv(t)
+	e.remote.err = errors.New("down")
+	if v, err := e.admit(t, "maven-ext", jar, "official"); err != nil || v.State != "pending" {
+		t.Fatalf("admit: %+v %v", v, err)
+	}
+	s := sumsOf("official")
+	if err := e.s.DB.PutAsset(ctx, meta.Asset{Repo: "maven-ext", Path: jar, BlobSHA256: s.SHA256, SHA1: s.SHA1, Size: s.Size,
+		CreatedAt: time.Now(), LastModified: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	e.remote.err = nil
+	e.remote.pages[centralURL+jar+".sha1"] = s.SHA1
+	newer := meta.UploadVerdict{Repo: "maven-ext", Path: jar, SHA256: sumsOf("newer").SHA256, Coordinate: "org.demo:lib", Version: "1.0",
+		State: "pending", Reason: "no-evidence", Detail: "the newer upload"}
+	e.remote.hook = func() {
+		if err := e.s.DB.PutVerdict(ctx, newer); err != nil {
+			t.Error(err)
+		}
+		// and the stored content is judged by an upload of it too
+		if _, err := e.admit(t, "maven-ext", jar, "official"); err != nil {
+			t.Error(err)
+		}
+	}
+	passed, rejected, err := e.s.Reverify(ctx, "maven")
+	if err != nil || rejected != 0 || passed != 0 {
+		t.Fatalf("reverify: %d %d %v", passed, rejected, err)
+	}
+	got, err := e.s.DB.Verdict(ctx, "maven-ext", jar, newer.SHA256)
+	if err != nil || got.State != "pending" || got.Detail != "the newer upload" {
+		t.Fatalf("newer row: %+v %v", got, err)
+	}
+	if st := e.stored(t, "maven-ext", jar, "official"); st != "passed/" {
+		t.Fatalf("stored content: %s", st)
+	}
+	for _, ev := range e.ev.list() {
+		if strings.HasPrefix(ev, "firewall.verified") {
+			t.Fatalf("event of a write that did not apply: %q", ev)
+		}
+	}
+}
+
+// A pending verdict whose content was never stored is deleted after a day;
+// a younger one is kept for its upload to finish.
+func TestReverifyOrphans(t *testing.T) {
+	e := newGateEnv(t)
+	old := meta.UploadVerdict{Repo: "maven-closed", Path: jar, SHA256: "aa", State: "pending", Reason: "no-evidence",
+		Created: time.Now().Add(-25 * time.Hour), Updated: time.Now().Add(-25 * time.Hour)}
+	young := meta.UploadVerdict{Repo: "maven-closed", Path: jar, SHA256: "bb", State: "pending", Reason: "no-evidence",
+		Created: time.Now().Add(-time.Hour), Updated: time.Now().Add(-time.Hour)}
+	for _, v := range []meta.UploadVerdict{old, young} {
+		if err := e.s.DB.PutVerdict(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p, r, err := e.s.Reverify(ctx, ""); err != nil || p != 0 || r != 0 {
+		t.Fatalf("reverify: %d %d %v", p, r, err)
+	}
+	if _, err := e.s.DB.Verdict(ctx, "maven-closed", jar, "aa"); !errors.Is(err, meta.ErrNotFound) {
+		t.Fatalf("old orphan: %v", err)
+	}
+	got, err := e.s.DB.Verdict(ctx, "maven-closed", jar, "bb")
+	if err != nil || got.State != "pending" || !got.Updated.After(young.Updated) {
+		t.Fatalf("young orphan: %+v %v", got, err)
 	}
 }

@@ -14,19 +14,20 @@ func TestVerdictUpsert(t *testing.T) {
 	t0 := time.UnixMilli(1_700_000_000_000).UTC()
 	v := UploadVerdict{Repo: "libs", Path: "a/b/1/b-1.jar", SHA256: "aa", Coordinate: "a:b", Version: "1",
 		State: "pending", Reason: "no-evidence", Detail: "remote unavailable", UploadedBy: "dev", Created: t0, Updated: t0}
-	if _, err := db.Verdict(ctx, v.Repo, v.Path); !errors.Is(err, ErrNotFound) {
+	if _, err := db.Verdict(ctx, v.Repo, v.Path, v.SHA256); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("before put: %v", err)
 	}
 	if err := db.PutVerdict(ctx, v); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := db.Verdict(ctx, v.Repo, v.Path); err != nil || got != v {
+	if got, err := db.Verdict(ctx, v.Repo, v.Path, v.SHA256); err != nil || got != v {
 		t.Fatalf("got %+v %v, want %+v", got, err, v)
 	}
 
-	// A second put replaces the row but keeps when it was first judged.
+	// A second put of the same content replaces the row but keeps when it
+	// was first judged.
 	next := v
-	next.SHA256, next.State, next.Reason, next.Detail = "bb", "passed", "", ""
+	next.State, next.Reason, next.Detail = "passed", "", ""
 	next.Created, next.Updated = t0.Add(time.Hour), t0.Add(time.Hour)
 	if err := db.PutVerdict(ctx, next); err != nil {
 		t.Fatal(err)
@@ -37,19 +38,81 @@ func TestVerdictUpsert(t *testing.T) {
 		t.Fatalf("after the second put: %+v %v, want %+v", all, err, next)
 	}
 
+	// Other content of the path has a row of its own.
+	other := v
+	other.SHA256, other.State, other.Reason = "bb", "rejected", "checksum-mismatch"
+	if err := db.PutVerdict(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := db.Verdict(ctx, v.Repo, v.Path, "aa"); err != nil || got != next {
+		t.Fatalf("aa after bb: %+v %v", got, err)
+	}
+	if got, err := db.Verdict(ctx, v.Repo, v.Path, "bb"); err != nil || got != other {
+		t.Fatalf("bb: %+v %v", got, err)
+	}
+
+	// DeleteVerdict removes every content of the path.
 	if err := db.DeleteVerdict(ctx, v.Repo, v.Path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Verdict(ctx, v.Repo, v.Path); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("after delete: %v", err)
+	for _, sum := range []string{"aa", "bb"} {
+		if _, err := db.Verdict(ctx, v.Repo, v.Path, sum); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s after delete: %v", sum, err)
+		}
 	}
 
 	// Without times, the put is now.
 	if err := db.PutVerdict(ctx, UploadVerdict{Repo: "libs", Path: "p", State: "passed"}); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := db.Verdict(ctx, "libs", "p"); err != nil || got.Created.IsZero() || got.Updated.IsZero() {
+	if got, err := db.Verdict(ctx, "libs", "p", ""); err != nil || got.Created.IsZero() || got.Updated.IsZero() {
 		t.Fatalf("times not set: %+v %v", got, err)
+	}
+}
+
+// UpdatePendingVerdict and DeletePendingVerdict change a row only while it
+// is pending (and, for the delete, unchanged since it was read).
+func TestPendingVerdictCAS(t *testing.T) {
+	db := openTest(t)
+	t0 := time.UnixMilli(1_700_000_000_000).UTC()
+	v := UploadVerdict{Repo: "libs", Path: "x.jar", SHA256: "aa", State: "pending", Reason: "no-evidence", Created: t0, Updated: t0}
+	if err := db.PutVerdict(ctx, v); err != nil {
+		t.Fatal(err)
+	}
+	passed := v
+	passed.State, passed.Reason, passed.Updated = "passed", "", t0.Add(time.Minute)
+	if ok, err := db.UpdatePendingVerdict(ctx, passed); err != nil || !ok {
+		t.Fatalf("update pending: %v %v", ok, err)
+	}
+	if got, _ := db.Verdict(ctx, "libs", "x.jar", "aa"); got != passed {
+		t.Fatalf("after update: %+v", got)
+	}
+	again := passed
+	again.State = "rejected"
+	if ok, err := db.UpdatePendingVerdict(ctx, again); err != nil || ok {
+		t.Fatalf("update of a passed row: %v %v", ok, err)
+	}
+	if ok, err := db.UpdatePendingVerdict(ctx, UploadVerdict{Repo: "libs", Path: "x.jar", SHA256: "zz", State: "passed"}); err != nil || ok {
+		t.Fatalf("update of another content: %v %v", ok, err)
+	}
+
+	w := UploadVerdict{Repo: "libs", Path: "y.jar", SHA256: "bb", State: "pending", Created: t0, Updated: t0}
+	if err := db.PutVerdict(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	stale := w
+	stale.Updated = t0.Add(-time.Second)
+	if ok, err := db.DeletePendingVerdict(ctx, stale); err != nil || ok {
+		t.Fatalf("delete of a rewritten row: %v %v", ok, err)
+	}
+	if ok, err := db.DeletePendingVerdict(ctx, passed); err != nil || ok {
+		t.Fatalf("delete of a passed row: %v %v", ok, err)
+	}
+	if ok, err := db.DeletePendingVerdict(ctx, w); err != nil || !ok {
+		t.Fatalf("delete: %v %v", ok, err)
+	}
+	if _, err := db.Verdict(ctx, "libs", "y.jar", "bb"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("after delete: %v", err)
 	}
 }
 
@@ -103,7 +166,7 @@ func TestVerdictsDroppedWithRepository(t *testing.T) {
 	if _, err := db.DeleteRepository(ctx, "libs"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Verdict(ctx, "libs", "p"); !errors.Is(err, ErrNotFound) {
+	if _, err := db.Verdict(ctx, "libs", "p", ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("after the repository was deleted: %v", err)
 	}
 }

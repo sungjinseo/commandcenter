@@ -67,12 +67,14 @@ func (s *Service) Admit(ctx context.Context, rp *repo.Repository, path string, s
 	if !ok {
 		return Verdict{}, nil
 	}
-	prev, err := s.DB.Verdict(ctx, rp.Name, path)
+	// The row of this content: the verdict of the file stored at path, if
+	// it differs, stays until this upload replaces it.
+	prev, err := s.DB.Verdict(ctx, rp.Name, path, sums.SHA256)
 	switch {
 	case errors.Is(err, meta.ErrNotFound):
 	case err != nil:
 		return Verdict{}, err
-	case prev.State == VerdictReleased && prev.SHA256 == sums.SHA256:
+	case prev.State == VerdictReleased:
 		return Verdict{State: prev.State, Reason: prev.Reason, Detail: prev.Detail}, nil
 	}
 	v := s.judge(ctx, rp, p, path, sums)
@@ -91,7 +93,7 @@ func (s *Service) Admit(ctx context.Context, rp *repo.Repository, path string, s
 	if !refused {
 		return v, nil
 	}
-	if prev.State != VerdictRejected || prev.Reason != v.Reason || prev.SHA256 != sums.SHA256 {
+	if prev.State != VerdictRejected || prev.Reason != v.Reason {
 		s.emit("firewall.blocked", auth.FromContext(ctx).Owner(), rp.Name, p.Coordinate(), blockedDetail(v))
 	}
 	return v, &repo.Error{Status: http.StatusForbidden, Msg: fmt.Sprintf("upload of %s %s refused by the firewall of repository %q (%s): %s",
@@ -155,15 +157,17 @@ func (s *Service) judge(ctx context.Context, rp *repo.Repository, p Package, pat
 // remote. A file none of them answers for is pending.
 func (s *Service) verify(ctx context.Context, rp *repo.Repository, path string, sums blob.Sums) Verdict {
 	c, err := s.DB.UpstreamChecksum(ctx, rp.Format, path)
+	bundle := "no imported checksum bundle has the file"
 	switch {
 	case err == nil:
 		return compareOfficial(upstream.Checksums{SHA1: c.SHA1, SHA256: c.SHA256, SHA512: c.SHA512}, sums, "the checksum bundle "+c.Bundle)
 	case !errors.Is(err, meta.ErrNotFound):
 		s.log().Warn("could not read the imported checksums", "repo", rp.Name, "path", logsafe.Path(path), "err", logsafe.Err(err))
+		bundle = "the imported checksums could not be read"
 	}
 	px := s.verifyProxy(rp)
 	if px == nil {
-		return Verdict{VerdictPending, ReasonNoEvidence, "no imported checksum bundle has the file"}
+		return Verdict{VerdictPending, ReasonNoEvidence, bundle}
 	}
 	a, err := s.DB.GetAsset(ctx, px.Name, path)
 	switch {
@@ -223,25 +227,35 @@ func compareOfficial(official upstream.Checksums, sums blob.Sums, source string)
 // reverifyBatch is the pending verdicts Reverify reads at a time.
 const reverifyBatch = 200
 
+// orphanAge is how old a pending verdict without its stored file must be
+// before Reverify deletes it: the upload judged it but never stored it.
+var orphanAge = 24 * time.Hour
+
 // Reverify re-judges pending verdicts of format (all formats if empty) and
 // returns how many passed and were rejected. Each pending file is compared
 // once more with the official distribution (verify); one still without
-// evidence stays pending and moves behind the others. Files whose stored
-// content is not the judged one, or whose repository no longer verifies,
-// are left as they are.
+// evidence stays pending and moves behind the others. Every write is a
+// compare and swap on the pending row, so a verdict an upload wrote during
+// the pass stands. A pending verdict whose content is not stored at its path
+// is deleted once older than orphanAge; a younger one is left (its upload
+// may still be storing it), as are the files of a repository that no longer
+// verifies.
 func (s *Service) Reverify(ctx context.Context, format string) (passed, rejected int, err error) {
 	start := time.Now().Truncate(time.Millisecond)
+	seen := map[[3]string]bool{}
 	for {
 		rows, err := s.DB.PendingVerdicts(ctx, format, reverifyBatch)
 		if err != nil {
 			return passed, rejected, err
 		}
-		done := 0
+		fresh := 0
 		for _, v := range rows {
-			if !v.Updated.Before(start) { // judged during this pass: every older row is done
-				break
+			key := [3]string{v.Repo, v.Path, v.SHA256}
+			if !v.Updated.Before(start) || seen[key] { // judged during this pass: every older row is done
+				continue
 			}
-			done++
+			seen[key] = true
+			fresh++
 			state, err := s.reverifyOne(ctx, v)
 			if err != nil {
 				return passed, rejected, err
@@ -253,44 +267,45 @@ func (s *Service) Reverify(ctx context.Context, format string) (passed, rejected
 				rejected++
 			}
 		}
-		if done == 0 {
+		if fresh == 0 {
 			return passed, rejected, nil
 		}
 	}
 }
 
-// reverifyOne judges pending verdict v again and returns its new state.
+// reverifyOne judges pending verdict v again and returns its new state, ""
+// when it left the row as it was or another writer changed it first.
 func (s *Service) reverifyOne(ctx context.Context, v meta.UploadVerdict) (string, error) {
-	v.Updated = time.Time{} // now: behind the other pending rows
-	rp := s.Repos.Get(v.Repo)
-	if rp == nil || rp.Type != "hosted" || rp.Firewall == nil || !rp.Firewall.Enabled || !rp.Firewall.Verify {
-		return v.State, s.DB.PutVerdict(ctx, v)
-	}
-	a, err := s.DB.GetAsset(ctx, v.Repo, v.Path)
-	if errors.Is(err, meta.ErrNotFound) || err == nil && a.BlobSHA256 != v.SHA256 {
-		// not stored yet, or since replaced: its upload judges it
-		return v.State, s.DB.PutVerdict(ctx, v)
-	}
-	if err != nil {
+	touch := func() (string, error) {
+		next := v
+		next.Updated = time.Time{} // now: behind the other pending rows
+		_, err := s.DB.UpdatePendingVerdict(ctx, next)
 		return "", err
 	}
-	got := s.verify(ctx, rp, v.Path, blob.Sums{SHA256: a.BlobSHA256, SHA1: a.SHA1, MD5: a.MD5, SHA512: a.SHA512, Size: a.Size})
-	if got.State == VerdictPending {
-		v.Detail = got.Detail
-		return v.State, s.DB.PutVerdict(ctx, v)
+	rp := s.Repos.Get(v.Repo)
+	if rp == nil || rp.Type != "hosted" || rp.Firewall == nil || !rp.Firewall.Enabled || !rp.Firewall.Verify {
+		return touch()
 	}
+	a, err := s.DB.GetAsset(ctx, v.Repo, v.Path)
+	switch {
+	case errors.Is(err, meta.ErrNotFound) || err == nil && a.BlobSHA256 != v.SHA256:
+		if time.Since(v.Created) < orphanAge { // its upload may be storing it
+			return touch()
+		}
+		_, err := s.DB.DeletePendingVerdict(ctx, v)
+		return "", err
+	case err != nil:
+		s.log().Warn("could not read a pending file; it is judged again later", "repo", v.Repo, "path", logsafe.Path(v.Path), "err", logsafe.Err(err))
+		return "", nil
+	}
+	got := s.verify(ctx, rp, v.Path, blob.Sums{SHA256: a.BlobSHA256, SHA1: a.SHA1, MD5: a.MD5, SHA512: a.SHA512, Size: a.Size})
 	if got.State == VerdictRejected && rp.Firewall.Audit() {
 		got.State = VerdictAudit
 	}
-	// An upload may have judged the file meanwhile.
-	if cur, err := s.DB.Verdict(ctx, v.Repo, v.Path); err != nil || cur.State != VerdictPending || cur.SHA256 != v.SHA256 {
-		if errors.Is(err, meta.ErrNotFound) {
-			err = nil
-		}
-		return "", err
-	}
-	v.State, v.Reason, v.Detail = got.State, got.Reason, got.Detail
-	if err := s.DB.PutVerdict(ctx, v); err != nil {
+	next := v
+	next.State, next.Reason, next.Detail, next.Updated = got.State, got.Reason, got.Detail, time.Time{}
+	applied, err := s.DB.UpdatePendingVerdict(ctx, next)
+	if err != nil || !applied || got.State == VerdictPending {
 		return "", err
 	}
 	subject := v.Coordinate + "@" + v.Version
