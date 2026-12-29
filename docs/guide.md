@@ -2027,7 +2027,7 @@ config.yaml의 `repositories`는 첫 시작 때만 가져오므로, 운영 중�
 2. 취약점: proxy 방화벽과 같은 기준입니다(`vulnerability`). `allowList`는 이 검사만 건너뜁니다. 온라인 조회가 실패하면 로컬 DB만으로 판정합니다.
 3. `verify`: 공식 배포본과 대조합니다(아래).
 
-**이름 공간.** 정규식은 컴포넌트 이름에 맞춥니다. Maven은 `groupId:artifactId`, npm 스코프는 `@scope/name`입니다. 위 예의 `^com\.example[.:]`는 groupId가 `com.example`이거나 그 아래인 것을 허용합니다. 이름은 정규화한 좌표에 맞추므로 NuGet과 Cargo는 소문자입니다. 대문자로 패턴을 적으려면 `(?i)`를 앞에 붙이세요(예: `(?i)^MyCompany\.`). 사내 이름을 공개 패키지와 겹치지 않게 예약해 의존성 혼동을 막는 용도입니다.
+**이름 공간.** 정규식은 컴포넌트 이름에 맞춥니다. Maven은 `groupId:artifactId`, npm 스코프는 `@scope/name`입니다. 위 예의 `^com\.example[.:]`는 groupId가 `com.example`이거나 그 아래인 것을 허용합니다. `namespaces`와 `allowList`는 정규화한 이름에 맞춥니다. NuGet, Cargo, Composer는 소문자이고, PyPI는 소문자에 더해 연속한 `-`, `_`, `.`을 `-` 하나로 바꿉니다(`My_Corp.lib` → `my-corp-lib`). PyPI 패턴은 이 형태(`^my-corp-`)로 적으세요. `(?i)`는 대소문자만 무시하고 `_`·`.` 차이는 없애지 않습니다. 대문자로 패턴을 적으려면 `(?i)`를 앞에 붙이세요(예: `(?i)^MyCompany\.`). 사내 이름을 공개 패키지와 겹치지 않게 예약해 의존성 혼동을 막는 용도입니다.
 
 **판정 상태.**
 
@@ -3460,7 +3460,7 @@ blob은 SHA-256 이름만 있고 저장소 경로를 모릅니다. 그래서 blo
 
 **업로드 방화벽을 켜면.** 스키마 11의 업그레이드 자체는 새 표만 더합니다. 다만 hosted 저장소에 `firewall.enabled: true`를 처음 저장하면 DB의 최소 호환 버전이 11로 올라가, 이전 버전은 그 DB로 시작하지 않습니다(이전 버전은 검증 대기 파일을 내주기 때문입니다). 여러 노드라면 모든 노드를 올린 뒤에 켜세요.
 
-**다운그레이드는 지원하지 않습니다.** DB에 스키마 버전(`schema_version` 테이블, 지금은 11)을 기록하고, 이 버전이 돌 수 없는 더 새 스키마의 DB로는 시작하지 않습니다. 이때 시작 오류는 `PostgreSQL database "commandcenter" on db.example was written by a newer version of Command Center (database schema 10, for builds of schema 10 and newer; this version supports up to 9) …`처럼 두 버전을 알려 주며, DB는 건드리지 않습니다. 되돌려야 하면 업그레이드 전에 받은 백업을 이전 버전의 이미지와 함께 복원하세요("백업과 복원" 참고). 백업 뒤에 올라온 패키지와 바뀐 설정은 사라집니다.
+**다운그레이드는 지원하지 않습니다.** DB에 스키마 버전(`schema_version` 테이블, 지금은 11)을 기록하고, 이 버전이 돌 수 없는 더 새 스키마의 DB로는 시작하지 않습니다. 이때 시작 오류는 `PostgreSQL database "commandcenter" on db.example was written by a newer version of Command Center (database schema 12, for builds of schema 12 and newer; this version supports up to 11) …`처럼 두 버전을 알려 주며, DB는 건드리지 않습니다. 되돌려야 하면 업그레이드 전에 받은 백업을 이전 버전의 이미지와 함께 복원하세요("백업과 복원" 참고). 백업 뒤에 올라온 패키지와 바뀐 설정은 사라집니다.
 
 이 검사가 없는 이전 버전(구조 버전을 기록하지 않음)은 새 버전이 쓴 데이터로도 경고 없이 시작해 잘못 동작합니다. 사용자를 `config.yaml`에서 읽던 버전으로 내리면 인증이 `config.yaml`의 해시로 돌아가 UI에서 바꾼 비밀번호가 통하지 않습니다. 이름 붙은 blob store를 모르는 버전으로 내리면 기본이 아닌 store에 둔 저장소는 기존 파일을 찾지 못하고, 새로 올린 파일은 default store(`<dataDir>/blobs`)에 씁니다. 비밀값 키를 정해 두었다면 암호화된 값을 그대로 비밀번호로 보내 원격·SMTP·LDAP 인증이 실패합니다. 그렇게 돌린 뒤 이 버전으로 다시 올렸다면, default store의 GC는 어느 저장소든 참조하는 blob을 지우지 않으므로 그동안 쓴 파일은 남아 있습니다("Blob Store" 참고). 서버를 멈추고 default store의 blob을 그 저장소의 store로 복사하면 다시 받을 수 있습니다. 내용 주소 방식이라 이름이 같으면 내용도 같으므로 덮어써도 무해하고, 그 store의 저장소가 참조하지 않는 사본은 다음 compact 작업이 지웁니다. 경로를 비워 만든 store라면 아래와 같이 합니다(절대 경로로 만든 store는 그 경로를 마운트해 바꿔 쓰세요).
 
