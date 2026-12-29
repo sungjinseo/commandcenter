@@ -55,6 +55,7 @@ type fwEnv struct {
 	h      *maven.Handler
 	reg    *repo.Registry
 	db     *meta.DB
+	store  *repo.Store
 	remote *remote
 }
 
@@ -78,6 +79,7 @@ func newFirewallEnv(t *testing.T) *fwEnv {
 		{Name: "central", Format: "maven", Type: "proxy", Remote: centralURL},
 		{Name: "ext", Format: "maven", Type: "hosted", VersionPolicy: "release", WritePolicy: "allow_once",
 			Firewall: &config.Firewall{Enabled: true, Verify: true, VerifyAgainst: "central"}},
+		{Name: "public", Format: "maven", Type: "group", Members: []string{"ext", "central"}},
 	} {
 		if _, err := reg.CreateDef(ctx, d); err != nil {
 			t.Fatal(err)
@@ -97,14 +99,20 @@ func newFirewallEnv(t *testing.T) *fwEnv {
 		v, err := svc.Admit(ctx, rp, path, sums)
 		return v.State, err
 	}
+	store.Firewall = svc.Firewall
+	e.store = store
 	e.h = maven.New(store, &resolve.Resolver{Store: store, Fetcher: proxy.New(store, http.DefaultClient, 1)})
 	return e
 }
 
 func (e *fwEnv) do(method, path, body string) *httptest.ResponseRecorder {
+	return e.doIn("ext", method, path, body)
+}
+
+func (e *fwEnv) doIn(repoName, method, path, body string) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest(method, "/repository/ext/"+path, strings.NewReader(body))
-	e.h.Serve(w, r, e.reg.Get("ext"), path)
+	r := httptest.NewRequest(method, "/repository/"+repoName+"/"+path, strings.NewReader(body))
+	e.h.Serve(w, r, e.reg.Get(repoName), path)
 	return w
 }
 
@@ -201,5 +209,35 @@ func TestDeployPendingHeader(t *testing.T) {
 	}
 	if w := e.do(http.MethodPut, pomPath+".sha1", sha1Of); w.Code != http.StatusCreated || w.Header().Get(repo.FirewallHeader) != "" {
 		t.Fatalf("PUT pom.sha1: %d %v", w.Code, w.Header())
+	}
+}
+
+// TestGroupDoesNotServePendingMember (Review Focus 3): a group whose hosted
+// member holds a pending file answers the member's 403, and does not fall
+// through to the proxy behind it, which has a file at the same path.
+func TestGroupDoesNotServePendingMember(t *testing.T) {
+	e := newFirewallEnv(t)
+	e.remote.status = http.StatusServiceUnavailable
+	if w := e.do(http.MethodPut, jarPath, "internal jar"); w.Code != http.StatusCreated || w.Header().Get(repo.FirewallHeader) != pendingHd {
+		t.Fatalf("PUT jar: %d %q %v", w.Code, w.Body, w.Header())
+	}
+	if _, err := e.store.Put(context.Background(), "central", jarPath, "application/java-archive", strings.NewReader(jarBody)); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		w := e.doIn("public", method, jarPath, "")
+		if w.Code != http.StatusForbidden || w.Body.String() == jarBody {
+			t.Fatalf("%s through the group: %d %q, want 403", method, w.Code, w.Body)
+		}
+		if method == http.MethodGet && !strings.Contains(w.Body.String(), "pending verification against the official repository") {
+			t.Fatalf("GET body %q", w.Body)
+		}
+		if w := e.do(method, jarPath, ""); w.Code != http.StatusForbidden {
+			t.Fatalf("%s from ext: %d", method, w.Code)
+		}
+	}
+	// The proxy alone still serves its copy.
+	if w := e.doIn("central", http.MethodGet, jarPath, ""); w.Code != http.StatusOK || w.Body.String() != jarBody {
+		t.Fatalf("GET from central: %d %q", w.Code, w.Body)
 	}
 }

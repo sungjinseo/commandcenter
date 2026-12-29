@@ -468,3 +468,104 @@ func TestReverifyKeepsReupload(t *testing.T) {
 		t.Fatalf("re-uploaded content: %s", got)
 	}
 }
+
+// A hosted download applies the upload verdict of the stored content:
+// pending and rejected are refused, other content at the path and files
+// with no verdict are served.
+func TestFirewallHostedPending(t *testing.T) {
+	e := newGateEnv(t)
+	if v, _ := e.admit(t, "maven-closed", jar, "unverified"); v.State != "pending" {
+		t.Fatalf("verdict %+v", v)
+	}
+	err := e.s.Firewall(ctx, "maven-closed", jar, sumsOf("unverified").SHA256)
+	wantRefused(t, err, "org.demo:lib@1.0", "pending verification against the official repository")
+	// Another content at the path has no verdict: stored before the firewall.
+	if err := e.s.Firewall(ctx, "maven-closed", jar, sumsOf("older").SHA256); err != nil {
+		t.Fatalf("no verdict: %v", err)
+	}
+	// Rejected (a namespace), with its reason.
+	e.admit(t, "maven-internal", jar, "outside")
+	wantRefused(t, e.s.Firewall(ctx, "maven-internal", jar, sumsOf("outside").SHA256), "org.demo:lib@1.0", "namespace")
+	// Passed, released and audit are served.
+	e.bundle(t, jar, "official")
+	e.admit(t, "maven-closed", jar, "official")
+	if err := e.s.Firewall(ctx, "maven-closed", jar, sumsOf("official").SHA256); err != nil {
+		t.Fatalf("passed: %v", err)
+	}
+	if v, _ := e.admit(t, "maven-audit", jar, "unverified"); v.State != "audit" {
+		t.Fatalf("audit verdict %+v", v)
+	}
+	if err := e.s.Firewall(ctx, "maven-audit", jar, sumsOf("unverified").SHA256); err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+	if err := e.s.DB.PutVerdict(ctx, meta.UploadVerdict{Repo: "maven-closed", Path: jar, SHA256: sumsOf("released").SHA256,
+		Coordinate: "org.demo:lib", Version: "1.0", State: "released"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.Firewall(ctx, "maven-closed", jar, sumsOf("released").SHA256); err != nil {
+		t.Fatalf("released: %v", err)
+	}
+	// A repository without a firewall is not asked.
+	if err := e.s.DB.PutVerdict(ctx, meta.UploadVerdict{Repo: "maven-plain", Path: jar, SHA256: sumsOf("x").SHA256,
+		Coordinate: "org.demo:lib", Version: "1.0", State: "pending"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.Firewall(ctx, "maven-plain", jar, sumsOf("x").SHA256); err != nil {
+		t.Fatalf("plain: %v", err)
+	}
+}
+
+// A verdict that cannot be read refuses the download (fail closed); a file
+// the upload firewall does not judge does not ask.
+func TestFirewallHostedDBError(t *testing.T) {
+	e := newGateEnv(t)
+	e.s.DB.Close()
+	err := e.s.Firewall(ctx, "maven-closed", jar, sumsOf("x").SHA256)
+	if repo.StatusOf(err) != http.StatusServiceUnavailable {
+		t.Fatalf("err %v, want 503", err)
+	}
+	if err := e.s.Firewall(ctx, "maven-closed", jar+".sha1", sumsOf("x").SHA256); err != nil {
+		t.Fatalf("checksum file: %v", err)
+	}
+}
+
+// An advisory published after the upload is caught at the download, as on a
+// proxy.
+func TestFirewallHostedOSV(t *testing.T) {
+	e := newGateEnv(t)
+	e.bundle(t, jar, "official")
+	if v, err := e.admit(t, "maven-closed", jar, "official"); err != nil || v.State != "passed" {
+		t.Fatalf("upload: %+v %v", v, err)
+	}
+	mal := `{"id":"MAL-2024-0003","modified":"2024-05-01T00:00:00Z","summary":"Malicious code in org.demo:lib",
+"affected":[{"package":{"ecosystem":"Maven","name":"org.demo:lib"},"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"0"}]}]}]}`
+	if _, err := e.s.Import(ctx, bytes.NewReader(makeZip(t, [][2]string{{"MAL-2024-0003.json", mal}})), "admin"); err != nil {
+		t.Fatal(err)
+	}
+	wantRefused(t, e.s.Firewall(ctx, "maven-closed", jar, sumsOf("official").SHA256), "org.demo:lib@1.0 is quarantined", "MAL-2024-0003")
+	// Audit mode serves it.
+	if err := e.s.Firewall(ctx, "maven-audit", jar, sumsOf("official").SHA256); err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+}
+
+// A proxy in audit mode records what it would refuse and serves it.
+func TestFirewallProxyAudit(t *testing.T) {
+	e := newEnv(t, "online")
+	if _, err := e.s.Repos.CreateDef(ctx, config.Repository{Name: "npm-audit", Format: "npm", Type: "proxy", Remote: "https://registry.example/",
+		Firewall: &config.Firewall{Enabled: true, Mode: "audit", BlockSeverityAtLeast: "critical"}}); err != nil {
+		t.Fatal(err)
+	}
+	e.osv.affected["npm|evil|1.0.0"] = []string{"MAL-2024-0001"}
+	e.osv.vulns["MAL-2024-0001"] = malEvil
+	if err := e.s.Firewall(ctx, "npm-audit", "evil/-/evil-1.0.0.tgz", ""); err != nil {
+		t.Fatalf("audit refused: %v", err)
+	}
+	items, err := e.s.DB.ListQuarantine(ctx, "npm-audit", 10)
+	if err != nil || len(items) != 1 || items[0].Name != "evil" || !items[0].Malicious {
+		t.Fatalf("quarantine: %+v %v", items, err)
+	}
+	if evs := e.ev.list(); len(evs) != 1 || evs[0] != "firewall.blocked npm-audit evil@1.0.0 MAL-2024-0001" {
+		t.Fatalf("events: %q", evs)
+	}
+}

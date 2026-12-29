@@ -92,10 +92,12 @@ type Store struct {
 	// database (the app's).
 	SyncNodes func(ctx context.Context) error
 	// Firewall, if set, is asked before ServeAsset serves a file of a
-	// repository (vuln.Service.Firewall): an error, a 403 naming the
-	// advisories, is answered instead, whether the file was just fetched or
-	// cached.
-	Firewall func(ctx context.Context, repo, path string) error
+	// repository, with the sha256 of its stored content (the key of its
+	// upload verdict; "" for a proxy's HEAD answered by its remote)
+	// (vuln.Service.Firewall): an error, a 403 naming the advisories or the
+	// upload verdict, or a 503 when the verdict cannot be read, is answered
+	// instead, whether the file was just fetched, cached or uploaded.
+	Firewall func(ctx context.Context, repo, path, sha256 string) error
 	// Admit, if set, judges a file a client uploads to hosted repository
 	// rp, whose blob is written and has sums, before the format records it
 	// (vuln.Service.Admit, the upload firewall): state is the verdict's
@@ -623,7 +625,7 @@ func (s *Store) Delete(ctx context.Context, repo, path string) error {
 // ServeAsset streams the asset; it handles HEAD, Range and conditional requests.
 func ServeAsset(w http.ResponseWriter, r *http.Request, s *Store, a meta.Asset) {
 	if s.Firewall != nil {
-		if err := s.Firewall(r.Context(), a.Repo, a.Path); err != nil {
+		if err := s.Firewall(r.Context(), a.Repo, a.Path, a.BlobSHA256); err != nil {
 			WriteError(w, r, err)
 			return
 		}

@@ -757,17 +757,33 @@ func Blocking(fw *config.Firewall, r Result) []Vulnerability {
 	return out
 }
 
-// Firewall decides whether the file at path of repository repoName may be
-// served (repo.Store.Firewall): a proxy with an enabled firewall refuses,
-// with 403, a file of a component its policy quarantines, whether the
-// file was just downloaded or cached long ago. Everything else is served:
-// hosted and group repositories, files that are no component, components
-// on the allow list, and any lookup that fails (fail open; the online
-// lookup's failure leaves the local data, which still blocks).
-func (s *Service) Firewall(ctx context.Context, repoName, path string) error {
+// Firewall decides whether the file at path of repository repoName, whose
+// stored content is sha256 (hex; "" for a file not stored, a proxy's HEAD
+// answered by its remote), may be served (repo.Store.Firewall).
+//
+// A hosted repository with an enabled firewall first applies the upload
+// verdict of that content: pending and rejected are refused with 403, a
+// file with no verdict (stored before the firewall was on, or no package
+// file) and passed, released or audit go on. A verdict that cannot be read
+// refuses with 503 (fail closed: a pending file must not slip out).
+//
+// Then a proxy or hosted repository with an enabled firewall refuses, with
+// 403, a file of a component its policy quarantines, whether the file was
+// just downloaded, cached or uploaded long ago (an advisory published
+// later); audit mode records the quarantine and the event but serves it.
+// Everything else is served: group repositories, files that are no
+// component, components on the allow list, and any OSV lookup that fails
+// (fail open; the online lookup's failure leaves the local data, which
+// still blocks).
+func (s *Service) Firewall(ctx context.Context, repoName, path, sha256 string) error {
 	rp := s.Repos.Get(repoName)
-	if rp == nil || rp.Type != "proxy" || rp.Firewall == nil || !rp.Firewall.Enabled {
+	if rp == nil || (rp.Type != "proxy" && rp.Type != "hosted") || rp.Firewall == nil || !rp.Firewall.Enabled {
 		return nil
+	}
+	if rp.Type == "hosted" {
+		if err := s.uploadVerdict(ctx, rp, path, sha256); err != nil {
+			return err
+		}
 	}
 	group, name, version, ok := component.DeriveAsset(rp.Format, path)
 	if !ok {
@@ -798,6 +814,10 @@ func (s *Service) Firewall(ctx context.Context, repoName, path string) error {
 	}
 	if created {
 		s.emit("firewall.blocked", auth.FromContext(ctx).Owner(), rp.Name, p.Coordinate(), truncate(strings.Join(ids, ","), 500))
+	}
+	if rp.Firewall.Audit() {
+		s.log().Info("firewall audit: a quarantined component is served", "repo", repoName, "component", p.Coordinate())
+		return nil
 	}
 	return &repo.Error{Status: http.StatusForbidden, Msg: refusal(p, rp.Name, block)}
 }

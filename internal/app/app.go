@@ -747,8 +747,8 @@ func build(cfg *config.Config, log *slog.Logger, blobs map[string]*blob.Store, r
 	}
 	a.Tasks = taskSvc
 	store.SyncNodes = a.syncNodes
-	// Vulnerability data and the proxy firewall, asked before every file a
-	// format handler serves.
+	// Vulnerability data and the firewall (proxy quarantine, hosted upload
+	// verdicts), asked before every file a format handler serves.
 	vulnSvc := &vuln.Service{DB: db, Repos: registry, Events: hooks, TempDir: cfg.DataDir, Log: log}
 	store.Firewall = vulnSvc.Firewall
 	// The upload firewall of hosted repositories asks the remote of their

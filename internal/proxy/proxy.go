@@ -92,7 +92,7 @@ func ForHead(r *http.Request) context.Context {
 // ServeHead answers a HEAD from h; the firewall decides as for a download.
 func ServeHead(w http.ResponseWriter, r *http.Request, s *repo.Store, h *Head) {
 	if s.Firewall != nil {
-		if err := s.Firewall(r.Context(), h.Repo, h.Key); err != nil {
+		if err := s.Firewall(r.Context(), h.Repo, h.Key, ""); err != nil { // nothing stored: a proxy, no upload verdict
 			repo.WriteError(w, r, err)
 			return
 		}

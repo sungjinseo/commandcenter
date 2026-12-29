@@ -317,3 +317,31 @@ func (s *Service) reverifyOne(ctx context.Context, v meta.UploadVerdict) (string
 	}
 	return got.State, nil
 }
+
+// uploadVerdict applies, at a download from hosted repository rp, the
+// upload verdict of the content sha256 at path: a 403 for pending and
+// rejected, nil for the other states and for content with no verdict (it
+// was stored before the firewall was on). A verdict that cannot be read is
+// a 503: the download fails closed.
+func (s *Service) uploadVerdict(ctx context.Context, rp *repo.Repository, path, sha256 string) error {
+	if _, ok := uploadPackage(rp.Format, path); !ok { // Admit records no verdict for it
+		return nil
+	}
+	v, err := s.DB.Verdict(ctx, rp.Name, path, sha256)
+	switch {
+	case errors.Is(err, meta.ErrNotFound):
+		return nil
+	case err != nil:
+		s.log().Warn("could not read the upload verdict; the file is not served", "repo", rp.Name, "path", logsafe.Path(path), "err", logsafe.Err(err))
+		return repo.Errorf(http.StatusServiceUnavailable, "the firewall of repository %q could not read the verdict of %s", rp.Name, path)
+	}
+	switch v.State {
+	case VerdictPending:
+		return &repo.Error{Status: http.StatusForbidden, Msg: fmt.Sprintf("%s@%s in repository %q is pending verification against the official repository (%s)",
+			v.Coordinate, v.Version, rp.Name, v.Detail)}
+	case VerdictRejected:
+		return &repo.Error{Status: http.StatusForbidden, Msg: fmt.Sprintf("%s@%s is refused by the firewall of repository %q (%s): %s",
+			v.Coordinate, v.Version, rp.Name, v.Reason, v.Detail)}
+	}
+	return nil
+}
