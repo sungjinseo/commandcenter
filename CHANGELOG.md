@@ -8,6 +8,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Upload firewall for hosted repositories of the formats with OSV data (`firewall` key, off by default): refuses
+  malicious or vulnerable uploads, limits an internal repository to its `namespaces`, and with `verify` (maven, npm,
+  pypi) compares uploads with the official distribution through a `verifyAgainst` proxy or imported checksum bundles.
+  Files it cannot verify are stored as pending and not served until verified or released. See "업로드 방화벽(hosted)"
+  in `docs/guide.md`.
+- `commandcenter checksum-bundle` and `POST /-/api/firewall/checksums/import` carry official checksums into a closed
+  network.
+- `GET /-/api/firewall/uploads` and `POST /-/api/firewall/uploads/release`, and an upload verdict tab in the UI.
+- `firewall.mode: audit` records instead of refusing, on hosted and proxy repositories.
+- Scheduled task `firewall.verify-pending`; on an existing installation it is created when a repository with
+  `verify` is saved.
+
+### Upgrading
+
+- The database schema is now 11 (two new tables). The first hosted repository saved with its firewall enabled raises
+  the minimum compatible schema to 11, after which older builds refuse to start on the database: enable it once every
+  node runs this version.
+
 ## [0.8.0] - 2026-12-28
 
 ### Added
