@@ -210,9 +210,10 @@ func (r *Registry) SetBlobStore(ctx context.Context, name, store string, check f
 // move: its rows, files and the times its format's documents give (npm's
 // time, Helm's created, PyPI's upload_time, NuGet's published, yum's <time
 // file>) carry the time of the move, not src's, as a client's age gate reads
-// them. dst's upload firewall judges every file before anything is written
-// (ImportBlobs): a refusal fails the whole component, a file held pending is
-// copied and not served. It returns the asset rows of src it copied;
+// them. Before anything is written (ImportBlobs), a file src's upload
+// firewall holds (pending, rejected) fails the whole component, and dst's
+// upload firewall judges every file: a refusal fails the whole component, a
+// file held pending is copied and not served. It returns the asset rows of src it copied;
 // nothing is changed in src.
 type ComponentImporter interface {
 	ImportComponent(ctx context.Context, src, dst *Repository, c component.Component, overwrite bool) ([]meta.Asset, error)
@@ -234,13 +235,19 @@ func Exists(what, repoName string) error {
 }
 
 // ImportBlobs prepares the import of assets, rows of src, into dst before
-// an importer writes them. First the upload firewall of dst judges each
-// file as an upload (AdmitImported): a refusal is returned and nothing is
-// copied, so the importer writes none of the component. Then dst's blob
-// store gets the blobs: nothing is copied when both use the same store
-// (blobs are content addressed); otherwise each blob is streamed over and
-// its sha256 checked.
+// an importer writes them. A file the upload firewall of src holds is not
+// taken (Held), and the upload firewall of dst judges each file as an
+// upload (AdmitImported): a refusal is returned and nothing is copied, so
+// the importer writes none of the component. Then dst's blob store gets
+// the blobs: nothing is copied when both use the same store (blobs are
+// content addressed); otherwise each blob is streamed over and its sha256
+// checked.
 func (s *Store) ImportBlobs(ctx context.Context, src, dst *Repository, assets []meta.Asset) error {
+	for _, a := range assets {
+		if err := s.Held(ctx, src, a); err != nil {
+			return err
+		}
+	}
 	if err := s.AdmitImported(ctx, dst, assets); err != nil {
 		return err
 	}
@@ -259,6 +266,27 @@ func (s *Store) ImportBlobs(ctx context.Context, src, dst *Repository, assets []
 		if err := s.copyBlob(a, dst.Name); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// Held refuses to take a, a file of hosted repository src, elsewhere while
+// the upload firewall of src holds its content: a verdict pending or
+// rejected (vuln.VerdictPending, vuln.VerdictRejected) is a 403, whatever
+// the firewall's current setting, so that a move into a repository without
+// a firewall cannot make it downloadable; a verdict that cannot be read is
+// a 503 (fail closed). Content with no verdict, passed, released or audit
+// is taken.
+func (s *Store) Held(ctx context.Context, src *Repository, a meta.Asset) error {
+	v, err := s.DB.Verdict(ctx, src.Name, a.Path, a.BlobSHA256)
+	switch {
+	case errors.Is(err, meta.ErrNotFound):
+		return nil
+	case err != nil:
+		return Errorf(http.StatusServiceUnavailable, "the upload verdict of %s in repository %q could not be read: %v", a.Path, src.Name, err)
+	case v.State == "pending" || v.State == "rejected":
+		return Errorf(http.StatusForbidden, "%s is held by the upload firewall of repository %q (%s, %s): release it before moving it",
+			a.Path, src.Name, v.State, v.Reason)
 	}
 	return nil
 }
