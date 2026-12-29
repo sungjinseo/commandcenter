@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"commandcenter/internal/blob"
+	"commandcenter/internal/config"
 	"commandcenter/internal/meta"
 	"commandcenter/internal/repo"
 )
@@ -118,7 +119,7 @@ func (s *Service) Export(ctx context.Context, id string, p ExportParams, log Log
 		res.Repos++
 		m.Repositories = append(m.Repositories, e)
 	}
-	res.Failed += ex.failed
+	res.Failed, res.Held = res.Failed+ex.failed, ex.held
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return res, err
@@ -142,6 +143,7 @@ type exporter struct {
 	log    Logger
 	links  bool  // still trying hard links
 	failed int64 // files not exported
+	held   int64 // files the upload firewall holds, not exported
 }
 
 // repo writes rp's assets.jsonl and blobs.
@@ -170,7 +172,9 @@ func (ex *exporter) repo(ctx context.Context, rp *repo.Repository) (RepoEntry, e
 	bw := bufio.NewWriterSize(f, 64<<10)
 	enc := json.NewEncoder(io.MultiWriter(bw, h))
 	rows := rowCache{db: ex.s.DB, repo: rp.Name}
-	var linked, copied, present, failed int64
+	var linked, copied, present, failed, held int64
+	// The upload firewall's verdicts are on hosted files of its formats.
+	judged := rp.Type == "hosted" && config.FirewallFormats[rp.Format]
 	for after := ""; ; {
 		page, err := ex.s.DB.AssetPage(ctx, rp.Name, after, ex.p.Since, exportPage)
 		if err != nil {
@@ -179,6 +183,20 @@ func (ex *exporter) repo(ctx context.Context, rp *repo.Repository) (RepoEntry, e
 		for _, a := range page {
 			if err := ctx.Err(); err != nil {
 				return e, err
+			}
+			if judged {
+				switch why, err := ex.heldBack(ctx, a); {
+				case err != nil:
+					if failed++; failed <= maxLogged {
+						ex.log.Errorf("%s: %s not exported: its upload verdict could not be read: %v", rp.Name, a.Path, err)
+					}
+					continue
+				case why != "":
+					if held++; held <= maxLogged {
+						ex.log.Warnf("%s: %s not exported: %s", rp.Name, a.Path, why)
+					}
+					continue
+				}
 			}
 			l, err := ex.line(ctx, rp.Format, a, &rows)
 			if err != nil {
@@ -216,7 +234,10 @@ func (ex *exporter) repo(ctx context.Context, rp *repo.Repository) (RepoEntry, e
 	if failed > maxLogged {
 		ex.log.Errorf("%s: %d more files not exported", rp.Name, failed-maxLogged)
 	}
-	ex.failed += failed
+	if held > 0 {
+		ex.log.Warnf("%s: %d files the upload firewall holds (pending or rejected) were not exported: release them to export them", rp.Name, held)
+	}
+	ex.failed, ex.held = ex.failed+failed, ex.held+held
 	if err := bw.Flush(); err != nil {
 		return e, err
 	}
@@ -236,6 +257,24 @@ func (ex *exporter) repo(ctx context.Context, rp *repo.Repository) (RepoEntry, e
 		}
 	}
 	return e, nil
+}
+
+// heldBack says why the upload firewall holds a, a hosted file, back from an
+// export: its content's verdict is pending or rejected, as a download is
+// refused. "" means it is exported: no verdict (not judged), or passed,
+// released or audit. The firewall's current setting does not matter: what
+// is held stays held until it is released or passes.
+func (ex *exporter) heldBack(ctx context.Context, a meta.Asset) (string, error) {
+	v, err := ex.s.DB.Verdict(ctx, a.Repo, a.Path, a.BlobSHA256)
+	switch {
+	case errors.Is(err, meta.ErrNotFound):
+		return "", nil
+	case err != nil:
+		return "", err
+	case v.State == "pending" || v.State == "rejected": // vuln.VerdictPending, vuln.VerdictRejected
+		return fmt.Sprintf("the upload firewall holds it (%s, %s)", v.State, v.Reason), nil
+	}
+	return "", nil
 }
 
 // line is the assets.jsonl line of a, with its package rows.

@@ -156,6 +156,7 @@ type Result struct {
 	Repos         int
 	Assets, Bytes int64
 	Failed        int64 // export: files not exported; import: components not imported
+	Held          int64 // export: files not exported because the upload firewall holds them (pending, rejected)
 }
 
 // rel turns dir, relative to the export root or absolute under it, into

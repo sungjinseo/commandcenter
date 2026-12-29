@@ -168,8 +168,11 @@ func runExport(ctx context.Context, s *Service, t meta.Task, _ string, log *RunL
 		ep.Since = since
 	}
 	res, err := s.Transfer.Export(ctx, t.ID, ep, log)
-	return summary{msg: fmt.Sprintf("exported %d repositories, %d files (%d bytes)", res.Repos, res.Assets, res.Bytes),
-		removed: res.Assets, bytes: res.Bytes}, err
+	msg := fmt.Sprintf("exported %d repositories, %d files (%d bytes)", res.Repos, res.Assets, res.Bytes)
+	if res.Held > 0 {
+		msg += fmt.Sprintf("; %d files held by the upload firewall not exported", res.Held)
+	}
+	return summary{msg: msg, removed: res.Assets, bytes: res.Bytes}, err
 }
 
 func runImport(ctx context.Context, s *Service, t meta.Task, actor string, log *RunLog) (summary, error) {
