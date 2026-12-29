@@ -74,9 +74,12 @@ func TestReadBundleRejects(t *testing.T) {
 		`{"format":"maven","sha1":"` + hex40 + `"}`,
 		`{"format":"maven","path":"g/a.jar","sha1":"` + hex40 + `","sha256":"abcd"}`,
 		`not json`,
+		`{"format":"maven","path":"g/c.jar","coordinate":"g\u0000c","sha1":"` + hex40 + `"}`,
+		`{"format":"maven","path":"g/v.jar","version":"1\u0000","sha1":"` + hex40 + `"}`,
+		`{"format":"maven","path":"` + strings.Repeat("p", 4097) + `","sha1":"` + hex40 + `"}`,
 	}
 	_, got, bad, err = readAll(t, []byte(strings.Join(lines, "\n")))
-	if err != nil || bad != 5 || len(got) != 0 {
+	if err != nil || bad != 8 || len(got) != 0 {
 		t.Fatalf("%+v bad=%d %v", got, bad, err)
 	}
 }
