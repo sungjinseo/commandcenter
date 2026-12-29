@@ -54,10 +54,12 @@ type Verdict struct{ State, Reason, Detail string }
 // 403 for a refusal in enforce mode; pending and audit return nil err.
 //
 // A repository other than a hosted one with an enabled firewall, and a file
-// that is no package file (checksum files, maven-metadata.xml, PyPI
-// signatures and metadata sidecars, paths of no component), get the zero
-// Verdict and no row. Content already passed or released at the path (the
-// same sha256) is not judged again.
+// that is no package file (the server's own files, serverMade, and paths of
+// no component), get the zero Verdict and no row; but a Maven repository
+// that verifies or has namespaces refuses a file of no component, which it
+// could neither verify nor place in a namespace (unclassified). Content
+// already passed or released at the path (the same sha256) is not judged
+// again.
 func (s *Service) Admit(ctx context.Context, rp *repo.Repository, path string, sums blob.Sums) (Verdict, error) {
 	fw := rp.Firewall
 	if rp.Type != "hosted" || fw == nil || !fw.Enabled {
@@ -65,7 +67,7 @@ func (s *Service) Admit(ctx context.Context, rp *repo.Repository, path string, s
 	}
 	p, ok := uploadPackage(rp.Format, path)
 	if !ok {
-		return Verdict{}, nil
+		return Verdict{}, s.unclassified(rp, path)
 	}
 	// The row of this content: the verdict of the file stored at path, if
 	// it differs, stays until this upload replaces it.
@@ -100,6 +102,26 @@ func (s *Service) Admit(ctx context.Context, rp *repo.Repository, path string, s
 		p.Ecosystem, p.Coordinate(), rp.Name, v.Reason, v.Detail)}
 }
 
+// unclassified answers for a file of hosted repository rp that is no
+// package file. In a Maven repository that verifies or has namespaces, a
+// file that is not the server's own (serverMade) yet of no component
+// (sbt's legacy paths the component rules do not read, say) is refused in
+// enforce mode: what cannot be judged is not stored unjudged. Other formats
+// pass only their package files to Admit, and a staging move or an import
+// brings their index documents too, which are no components. Nil otherwise.
+func (s *Service) unclassified(rp *repo.Repository, path string) error {
+	fw := rp.Firewall
+	if rp.Format != "maven" || !fw.Verify && len(fw.Namespaces) == 0 || serverMade(rp.Format, path) {
+		return nil
+	}
+	if fw.Audit() {
+		s.log().Info("firewall audit: a file of no component is stored unjudged", "repo", rp.Name, "path", logsafe.Path(path))
+		return nil
+	}
+	return &repo.Error{Status: http.StatusForbidden, Msg: fmt.Sprintf("upload of %s refused by the firewall of repository %q: "+
+		"the path names no Maven component (group/artifact/version/artifact-version...), so the firewall cannot judge it", path, rp.Name)}
+}
+
 // blockedDetail is the detail of a firewall.blocked event of a hosted file.
 func blockedDetail(v Verdict) string {
 	return truncate("hosted "+v.Reason+": "+v.Detail, 500)
@@ -107,27 +129,35 @@ func blockedDetail(v Verdict) string {
 
 // uploadPackage is the OSV package of a file the upload firewall judges.
 func uploadPackage(format, path string) (Package, bool) {
-	file := pathpkg.Base(path)
-	switch format {
-	case "maven": // the checksum files and maven-metadata.xml are the server's to make
-		for _, ext := range []string{".sha1", ".md5", ".sha256", ".sha512"} {
-			if strings.HasSuffix(file, ext) {
-				return Package{}, false
-			}
-		}
-		if strings.HasPrefix(file, "maven-metadata.xml") {
-			return Package{}, false
-		}
-	case "pypi": // a signature and the PEP 658 sidecar go with their file
-		if strings.HasSuffix(file, ".asc") || strings.HasSuffix(file, ".metadata") {
-			return Package{}, false
-		}
+	if serverMade(format, path) {
+		return Package{}, false
 	}
 	group, name, version, ok := component.DeriveAsset(format, path)
 	if !ok {
 		return Package{}, false
 	}
 	return FromComponent(format, group, name, version)
+}
+
+// serverMade reports whether path is a file the upload firewall does not
+// judge because the server makes it or it rides with a judged file: Maven's
+// checksum files, maven-metadata.xml, archetype-catalog.xml and the .meta/
+// and .index/ directories; PyPI's signatures and PEP 658 metadata sidecars.
+func serverMade(format, path string) bool {
+	file := pathpkg.Base(path)
+	switch format {
+	case "maven":
+		for _, ext := range []string{".sha1", ".md5", ".sha256", ".sha512"} {
+			if strings.HasSuffix(file, ext) {
+				return true
+			}
+		}
+		return strings.HasPrefix(file, "maven-metadata.xml") || path == "archetype-catalog.xml" ||
+			strings.HasPrefix(path, ".meta/") || strings.HasPrefix(path, ".index/")
+	case "pypi":
+		return strings.HasSuffix(file, ".asc") || strings.HasSuffix(file, ".metadata")
+	}
+	return false
 }
 
 // judge runs the checks of fw in order (namespaces, OSV, the official
@@ -273,6 +303,19 @@ func (s *Service) Reverify(ctx context.Context, format string) (passed, rejected
 	}
 }
 
+// refusedAge is how long the verdict of a refused upload (rejected, its
+// content never stored) stays listed before PruneRefused deletes it.
+var refusedAge = 30 * 24 * time.Hour
+
+// PruneRefused deletes the rejected verdicts older than refusedAge whose
+// content is not stored at their path, and returns how many went: a refused
+// upload stores nothing, and its row would stay forever. A rejected file
+// that is stored (Reverify found it differs) keeps its row: it is what
+// keeps the file from being served.
+func (s *Service) PruneRefused(ctx context.Context) (int64, error) {
+	return s.DB.DeleteRejectedVerdicts(ctx, time.Now().Add(-refusedAge))
+}
+
 // reverifyOne judges pending verdict v again and returns its new state, ""
 // when it left the row as it was or another writer changed it first.
 func (s *Service) reverifyOne(ctx context.Context, v meta.UploadVerdict) (string, error) {
@@ -321,11 +364,16 @@ func (s *Service) reverifyOne(ctx context.Context, v meta.UploadVerdict) (string
 // uploadVerdict applies, at a download from hosted repository rp, the
 // upload verdict of the content sha256 at path: a 403 for pending and
 // rejected, nil for the other states and for content with no verdict (it
-// was stored before the firewall was on). A verdict that cannot be read is
-// a 503: the download fails closed.
+// was stored before the firewall was on). A verdict that cannot be read, or
+// a file with no sha256 to look it up by, is a 503: the download fails
+// closed.
 func (s *Service) uploadVerdict(ctx context.Context, rp *repo.Repository, path, sha256 string) error {
 	if _, ok := uploadPackage(rp.Format, path); !ok { // Admit records no verdict for it
 		return nil
+	}
+	if sha256 == "" {
+		s.log().Warn("a hosted file has no sha256; it is not served", "repo", rp.Name, "path", logsafe.Path(path))
+		return repo.Errorf(http.StatusServiceUnavailable, "the firewall of repository %q cannot look up the verdict of %s: the file has no sha256", rp.Name, path)
 	}
 	v, err := s.DB.Verdict(ctx, rp.Name, path, sha256)
 	switch {

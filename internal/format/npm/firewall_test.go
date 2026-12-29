@@ -125,3 +125,35 @@ func TestPublishPendingHeader(t *testing.T) {
 		t.Fatalf("publish: %d %s %v", w.Code, w.Body, w.Header())
 	}
 }
+
+// A caller who may add but not edit, publishing a stored version again
+// (writePolicy allow), is refused before the firewall judges the tarball:
+// no verdict is recorded for it.
+func TestRepublishRefusedBeforeFirewall(t *testing.T) {
+	status := http.StatusServiceUnavailable // every upload is held pending
+	e := newFirewallEnv(t, map[string]string{}, &status)
+	e.repos["npm-ext"].WritePolicy = "allow"
+	if w := e.do("PUT", "npm-ext", "lodash", publishBody("lodash", "4.17.21", []byte("first"), false), ci); w.Code != 201 {
+		t.Fatalf("first publish: %d %s", w.Code, w.Body)
+	}
+	db := e.h.Store.DB
+	if err := db.CreateRole(t.Context(), meta.Role{ID: "add-ext", Privileges: []meta.Privilege{{Target: "repo:npm-ext",
+		Actions: []string{meta.ActionRead, meta.ActionAdd}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateUser(t.Context(), metaUser("adder", "add-ext")); err != nil {
+		t.Fatal(err)
+	}
+	a, err := auth.Open(t.Context(), db, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.h.Auth = a
+	adder, _ := a.Lookup("adder")
+	if w := e.do("PUT", "npm-ext", "lodash", publishBody("lodash", "4.17.21", []byte("second"), false), adder); w.Code != 403 {
+		t.Fatalf("publish again without edit: %d %s", w.Code, w.Body)
+	}
+	if vs, err := db.ListVerdicts(context.Background(), "npm-ext", "", 10); err != nil || len(vs) != 1 {
+		t.Fatalf("verdicts %+v %v, want the first publish's only", vs, err)
+	}
+}

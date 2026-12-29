@@ -26,9 +26,10 @@ import (
 	"commandcenter/internal/vuln"
 )
 
-// sdist is a minimal sdist of name and version: <base>/PKG-INFO in a gzipped tar.
-func sdist(name, version, base string) []byte {
-	md := "Metadata-Version: 2.1\nName: " + name + "\nVersion: " + version + "\n"
+// sdist is a minimal sdist of name and version: <base>/PKG-INFO in a
+// gzipped tar, with the extra metadata lines.
+func sdist(name, version, base string, extra ...string) []byte {
+	md := "Metadata-Version: 2.1\nName: " + name + "\nVersion: " + version + "\n" + strings.Join(extra, "")
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
@@ -39,15 +40,25 @@ func sdist(name, version, base string) []byte {
 	return buf.Bytes()
 }
 
-// twine is the form twine upload sends for the sdist file of name and version.
-func twine(name, version, file string, content []byte) (string, *bytes.Buffer) {
+// twine is the form twine upload sends for the sdist file of name and
+// version: the fields, then the file (fileFirst: the file, then the fields,
+// as another client may).
+func twine(name, version, file string, content []byte, fileFirst ...bool) (string, *bytes.Buffer) {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
+	part := func() {
+		fw, _ := mw.CreateFormFile("content", file)
+		fw.Write(content)
+	}
+	if len(fileFirst) > 0 && fileFirst[0] {
+		part()
+	}
 	for _, kv := range [][2]string{{":action", "file_upload"}, {"protocol_version", "1"}, {"name", name}, {"version", version}, {"filetype", "sdist"}} {
 		mw.WriteField(kv[0], kv[1])
 	}
-	fw, _ := mw.CreateFormFile("content", file)
-	fw.Write(content)
+	if len(fileFirst) == 0 || !fileFirst[0] {
+		part()
+	}
 	mw.Close()
 	return mw.FormDataContentType(), &buf
 }
@@ -105,5 +116,16 @@ func TestUploadNamespace(t *testing.T) {
 	}
 	if w := serve(http.MethodGet, "simple/acme-lib/", "", nil); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "acme_lib-1.0.tar.gz") {
 		t.Fatalf("simple page of acme-lib: %d %s", w.Code, w.Body)
+	}
+
+	// Another file under a stored name (writePolicy allow_once), its form
+	// fields after the file, is refused before the firewall judges it: no
+	// verdict for it.
+	ct, body = twine("acme-lib", "1.0", "acme_lib-1.0.tar.gz", sdist("acme-lib", "1.0", "acme_lib-1.0", "Summary: again\n"), true)
+	if w := serve(http.MethodPost, "", ct, body); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "already exists") {
+		t.Fatalf("second upload of acme_lib-1.0.tar.gz: %d %s", w.Code, w.Body)
+	}
+	if vs, err := db.ListVerdicts(ctx, "py-internal", "", 10); err != nil || len(vs) != 2 {
+		t.Fatalf("verdicts %+v %v, want those of the first two uploads", vs, err)
 	}
 }

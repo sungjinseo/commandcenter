@@ -506,6 +506,10 @@ func validateFirewall(r Repository) error {
 		return fmt.Errorf("repository %q: firewall: \"verify\" and \"namespaces\" cannot be used together", r.Name)
 	case f.Verify && !VerifyFormats[r.Format]:
 		return fmt.Errorf("repository %q: firewall.verify is only supported for maven, npm and pypi", r.Name)
+	case r.LayoutPolicy == "permissive" && (f.Verify || len(f.Namespaces) > 0):
+		// A permissive repository stores paths of no component, which the
+		// firewall can neither verify nor place in a namespace.
+		return fmt.Errorf("repository %q: firewall.verify and namespaces cannot be used with layoutPolicy \"permissive\"", r.Name)
 	}
 	if err := validatePatterns(r.Name, "allowList", f.AllowList); err != nil {
 		return err

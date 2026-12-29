@@ -110,6 +110,34 @@ func (d *DB) DeletePendingVerdict(ctx context.Context, v UploadVerdict) (bool, e
 	return n > 0, err
 }
 
+// deleteFileVerdicts removes, as t commits, the verdicts of the files t
+// deleted: a deleted file's verdict goes with it. A verdict stays when t
+// stored the same content at the path again (an upload that replaces a
+// file deletes it first), and so do the verdicts of other content at the
+// path: one may be an upload's being stored now, and a refused one ages out
+// (DeleteRejectedVerdicts).
+func (t *Tx) deleteFileVerdicts(ctx context.Context) error {
+	for _, d := range t.deleted {
+		if _, err := t.q.ExecContext(ctx, `DELETE FROM upload_verdicts v WHERE v.repo = ? AND v.path = ? AND v.sha256 = ?
+  AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.repo = v.repo AND a.path = v.path AND a.blob_sha256 = v.sha256)`, d[0], d[1], d[2]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DeleteRejectedVerdicts removes the rejected verdicts last written before
+// before whose content is not stored at their path (refused uploads, which
+// store nothing), and returns how many went.
+func (d *DB) DeleteRejectedVerdicts(ctx context.Context, before time.Time) (int64, error) {
+	res, err := d.sql.ExecContext(ctx, `DELETE FROM upload_verdicts v WHERE v.state = 'rejected' AND v.updated_at < ?
+  AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.repo = v.repo AND a.path = v.path AND a.blob_sha256 = v.sha256)`, toMs(before))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // DeleteVerdict removes every verdict of a path, if it has any.
 func (d *DB) DeleteVerdict(ctx context.Context, repo, path string) error {
 	_, err := d.sql.ExecContext(ctx, `DELETE FROM upload_verdicts WHERE repo = ? AND path = ?`, repo, path)
@@ -279,13 +307,4 @@ func raiseCompatFor(ctx context.Context, q querier, def config.Repository) error
 func (d *DB) Compat(ctx context.Context) (int, error) {
 	_, c, err := readSchema(ctx, d.sql)
 	return c, err
-}
-
-// RaiseCompatForUploadGate makes the database refuse builds without the
-// upload firewall (raiseCompat). It is for the first save of a hosted
-// repository with its firewall enabled.
-func (d *DB) RaiseCompatForUploadGate(ctx context.Context) error {
-	return d.Tx(ctx, func(tx *Tx) error {
-		return raiseCompat(ctx, tx.q, schemaUploadGate)
-	})
 }

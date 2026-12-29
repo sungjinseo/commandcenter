@@ -23,8 +23,9 @@ const bundleVersion = 1
 // an unbounded one.
 const maxBundleLine = 64 << 10
 
-// maxBundlePath bounds the path of an entry: it is part of a database key.
-const maxBundlePath = 4096
+// maxBundlePath bounds the path of an entry: it is part of a database key,
+// and a PostgreSQL btree entry holds at most about 2700 bytes.
+const maxBundlePath = 2048
 
 // BundleHeader is the first line of a bundle.
 type BundleHeader struct {
@@ -65,7 +66,7 @@ func WriteBundle(w io.Writer, h BundleHeader, entries []BundleEntry) error {
 // ReadBundle reads a bundle (gzip detected by magic bytes) and calls fn for
 // each usable entry, its checksums in lower case. A line that is not usable is
 // counted in bad and skipped: an unknown format, a path that is empty, longer
-// than 4096 bytes, starts with "/", or holds a ".." segment, a backslash or a
+// than 2048 bytes, starts with "/", or holds a ".." segment, a backslash or a
 // NUL, a coordinate or version with a NUL, a checksum that is no digest of its
 // algorithm, or no checksum. err is that of an input that is
 // no bundle or cannot be read to its end, or the first one fn returns.

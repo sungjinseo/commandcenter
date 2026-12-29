@@ -171,12 +171,17 @@ func TestAdmitMalicious(t *testing.T) {
 	if v.State != "rejected" || v.Reason != "vulnerability" || !strings.Contains(v.Detail, "MAL-2024-0002") {
 		t.Fatalf("verdict %+v", v)
 	}
-	// The allow list releases it, as on a proxy.
-	rp := *e.s.Repos.Get("maven-internal")
-	fw := *rp.Firewall
-	fw.AllowList = []string{AllowEntry("com.example.app:evil", "1.0")}
-	rp.Firewall = &fw
-	if v, err := e.s.Admit(ctx, &rp, path, sumsOf("evil")); err != nil || v.State != "passed" {
+	// The allow list releases it, as on a proxy: Release with the verdict's
+	// coordinate and version (the upload verdicts tab's Release), with no
+	// quarantine row.
+	row, err := e.s.DB.Verdict(ctx, "maven-internal", path, sumsOf("evil").SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry, err := e.s.Release(ctx, "maven-internal", row.Coordinate, row.Version); err != nil || entry != AllowEntry("com.example.app:evil", "1.0") {
+		t.Fatalf("release: %q %v", entry, err)
+	}
+	if v, err := e.admit(t, "maven-internal", path, "evil"); err != nil || v.State != "passed" {
 		t.Fatalf("allow-listed: %+v %v", v, err)
 	}
 }
@@ -304,7 +309,8 @@ func TestAdmitSkips(t *testing.T) {
 	for _, c := range [][2]string{
 		{"maven-closed", jar + ".sha1"}, {"maven-closed", jar + ".md5"}, {"maven-closed", jar + ".asc.sha256"},
 		{"maven-closed", "org/demo/lib/maven-metadata.xml"}, {"maven-closed", "org/demo/lib/maven-metadata.xml.sha512"},
-		{"maven-closed", "lib.jar"}, {"maven-plain", jar}, {"maven-central", jar}, {"npm-hosted", "evil/-/evil-1.0.0.tgz"},
+		{"maven-closed", "archetype-catalog.xml"}, {"maven-closed", ".meta/prefixes.txt"},
+		{"maven-plain", "lib.jar"}, {"maven-plain", jar}, {"maven-central", jar}, {"npm-hosted", "evil/-/evil-1.0.0.tgz"},
 	} {
 		if v, err := e.admit(t, c[0], c[1], "x"); err != nil || v != (Verdict{}) || e.stored(t, c[0], c[1], "x") != "none" {
 			t.Errorf("%s %s: %+v %v", c[0], c[1], v, err)
@@ -313,6 +319,51 @@ func TestAdmitSkips(t *testing.T) {
 	// A signature is a published file: it is compared.
 	if v, _ := e.admit(t, "maven-closed", jar+".asc", "x"); v.State != "pending" {
 		t.Fatalf("asc: %+v", v)
+	}
+}
+
+// A Maven repository that verifies or has namespaces refuses a file of no
+// component, which it could not judge; in audit mode it is stored, with no
+// verdict.
+func TestAdmitUnclassified(t *testing.T) {
+	e := newGateEnv(t)
+	for _, name := range []string{"maven-closed", "maven-internal"} {
+		for _, path := range []string{"lib.jar", "org/demo/lib/1.0/other-2.0.jar"} {
+			_, err := e.admit(t, name, path, "x")
+			wantRefused(t, err, path, "names no Maven component")
+			if got := e.stored(t, name, path, "x"); got != "none" {
+				t.Errorf("%s %s: verdict %s recorded", name, path, got)
+			}
+		}
+	}
+	if v, err := e.admit(t, "maven-audit", "lib.jar", "x"); err != nil || v != (Verdict{}) || e.stored(t, "maven-audit", "lib.jar", "x") != "none" {
+		t.Fatalf("audit: %+v %v", v, err)
+	}
+}
+
+// A hosted file with no sha256 cannot have its verdict looked up: it is
+// not served (fail closed).
+func TestFirewallHostedNoSHA256(t *testing.T) {
+	e := newGateEnv(t)
+	if err := e.s.Firewall(ctx, "maven-closed", jar, ""); repo.StatusOf(err) != http.StatusServiceUnavailable {
+		t.Fatalf("err %v, want 503", err)
+	}
+	if err := e.s.Firewall(ctx, "maven-plain", jar, ""); err != nil {
+		t.Fatalf("no firewall: %v", err)
+	}
+}
+
+// PruneRefused deletes the verdicts of refused uploads once they are old.
+func TestPruneRefused(t *testing.T) {
+	e := newGateEnv(t)
+	e.admit(t, "maven-internal", jar, "outside")
+	if n, err := e.s.PruneRefused(ctx); err != nil || n != 0 {
+		t.Fatalf("young: %d %v", n, err)
+	}
+	defer func(d time.Duration) { refusedAge = d }(refusedAge)
+	refusedAge = -time.Hour
+	if n, err := e.s.PruneRefused(ctx); err != nil || n != 1 || e.stored(t, "maven-internal", jar, "outside") != "none" {
+		t.Fatalf("old: %d %v", n, err)
 	}
 }
 

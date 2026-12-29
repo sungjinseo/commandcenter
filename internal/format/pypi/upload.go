@@ -166,6 +166,17 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request, rp *repo.Reposi
 		}
 		requiresPython = md.RequiresPython // the file's own metadata wins over the form
 	}
+	// An upload refused for its write policy or permissions is refused
+	// before the firewall judges it and asks the official repository, also
+	// when the form sent its fields after the file (past the check while
+	// streaming): record checks the same again under the lock.
+	stored, err := h.Store.DB.ListPackages(r.Context(), rp.Name, project)
+	if err != nil {
+		return err
+	}
+	if _, err := h.replaced(r.Context(), rp, project, stored, filename); err != nil {
+		return err
+	}
 	// The upload firewall judges the distribution file; its signature and
 	// metadata sidecar go with it.
 	pending, err := h.Store.AdmitUpload(r.Context(), rp, fileKey(project, filename), sums)

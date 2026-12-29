@@ -387,6 +387,7 @@ CREATE TABLE IF NOT EXISTS upload_verdicts(
   reason TEXT COLLATE "C" NOT NULL DEFAULT '', detail TEXT COLLATE "C" NOT NULL DEFAULT '',
   uploaded_by TEXT COLLATE "C" NOT NULL DEFAULT '', created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
   PRIMARY KEY(repo, path, sha256));
+CREATE INDEX IF NOT EXISTS upload_verdicts_state ON upload_verdicts(state, updated_at);
 CREATE TABLE IF NOT EXISTS upstream_checksums(
   format TEXT COLLATE "C" NOT NULL, path TEXT COLLATE "C" NOT NULL, sha1 TEXT COLLATE "C" NOT NULL DEFAULT '',
   sha256 TEXT COLLATE "C" NOT NULL DEFAULT '', sha512 TEXT COLLATE "C" NOT NULL DEFAULT '',

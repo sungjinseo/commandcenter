@@ -848,6 +848,11 @@ func TestValidateHostedFirewall(t *testing.T) {
 	hosted := func(format string, f Firewall) Repository {
 		return Repository{Name: "h", Format: format, Type: "hosted", Firewall: &f}
 	}
+	permissive := func(f Firewall) Repository {
+		r := hosted("maven", f)
+		r.LayoutPolicy = "permissive"
+		return r
+	}
 	long := strings.Repeat("a", MaxFirewallEntryLen+1)
 	cases := map[string]struct {
 		r    Repository
@@ -872,6 +877,9 @@ func TestValidateHostedFirewall(t *testing.T) {
 		"verify on proxy":        {Repository{Name: "h", Format: "maven", Type: "proxy", Remote: "https://x.example/", Firewall: &Firewall{Enabled: true, Verify: true}}, []string{"only valid for hosted"}},
 		"namespaces on proxy":    {Repository{Name: "h", Format: "maven", Type: "proxy", Remote: "https://x.example/", Firewall: &Firewall{Namespaces: []string{"a"}}}, []string{"only valid for hosted"}},
 		"group":                  {Repository{Name: "h", Format: "maven", Type: "group", Members: []string{"central"}, Firewall: &Firewall{Enabled: true}}, []string{"firewall is only valid for proxy and hosted repositories"}},
+		"permissive verify":      {permissive(Firewall{Enabled: true, Verify: true}), []string{`layoutPolicy "permissive"`}},
+		"permissive namespaces":  {permissive(Firewall{Enabled: true, Namespaces: []string{"^a"}}), []string{`layoutPolicy "permissive"`}},
+		"permissive OSV only":    {permissive(Firewall{Enabled: true}), nil},
 		"group with only a mode": {Repository{Name: "h", Format: "maven", Type: "group", Members: []string{"central"}, Firewall: &Firewall{Mode: "audit"}}, []string{"only valid for proxy and hosted"}},
 	}
 	for name, tc := range cases {

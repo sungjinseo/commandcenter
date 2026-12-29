@@ -255,31 +255,6 @@ func TestUpstreamChecksumConflicts(t *testing.T) {
 	put(1, 0, []string{c.Path}, npm, clash)
 }
 
-// The upgrade leaves older builds running; enabling the upload firewall does
-// not.
-func TestRaiseCompatForUploadGate(t *testing.T) {
-	db := openTest(t)
-	compat := func() int {
-		t.Helper()
-		_, c, err := readSchema(ctx, db.sql)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return c
-	}
-	if c := compat(); c != schemaCompat {
-		t.Fatalf("compat before: %d", c)
-	}
-	for range 2 {
-		if err := db.RaiseCompatForUploadGate(ctx); err != nil {
-			t.Fatal(err)
-		}
-		if c := compat(); c != schemaUploadGate {
-			t.Fatalf("compat after: %d, want %d", c, schemaUploadGate)
-		}
-	}
-}
-
 // Every write of a hosted repository with its firewall enabled raises
 // compat, in its transaction: while a schema 10 build runs, it is refused.
 func TestRepositoryWritesRaiseCompat(t *testing.T) {
@@ -327,5 +302,98 @@ func TestRepositoryWritesRaiseCompat(t *testing.T) {
 				t.Fatalf("compat: %d", got)
 			}
 		})
+	}
+}
+
+// Deleting a file deletes the verdict of its content, at commit: unless
+// the transaction stored that content at the path again (an upload that
+// replaces a file deletes it first). The verdicts of other content at the
+// path stay.
+func TestVerdictGoesWithItsFile(t *testing.T) {
+	db := openTest(t)
+	put := func(path, sum, state string) {
+		t.Helper()
+		if err := db.PutVerdict(ctx, UploadVerdict{Repo: "libs", Path: path, SHA256: sum, State: state}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	has := func(path, sum string) bool {
+		t.Helper()
+		_, err := db.Verdict(ctx, "libs", path, sum)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+	for _, p := range []string{"a.jar", "b.jar", "c.jar"} {
+		if err := db.PutAsset(ctx, Asset{Repo: "libs", Path: p, BlobSHA256: "aa", Size: 1}); err != nil {
+			t.Fatal(err)
+		}
+		put(p, "aa", "pending")
+	}
+	put("a.jar", "bb", "pending") // another upload of a.jar, being stored
+
+	if err := db.DeleteAsset(ctx, "libs", "a.jar"); err != nil {
+		t.Fatal(err)
+	}
+	if has("a.jar", "aa") || !has("a.jar", "bb") {
+		t.Fatalf("after deleting a.jar: aa %v (want gone), bb %v (want kept)", has("a.jar", "aa"), has("a.jar", "bb"))
+	}
+
+	// Deleted and stored again in one transaction: the verdict stays.
+	if err := db.Tx(ctx, func(tx *Tx) error {
+		if _, err := tx.DeleteAsset(ctx, "libs", "b.jar"); err != nil {
+			return err
+		}
+		return tx.PutAsset(ctx, Asset{Repo: "libs", Path: "b.jar", BlobSHA256: "aa", Size: 1})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !has("b.jar", "aa") {
+		t.Fatal("the verdict of b.jar went though its content is stored again")
+	}
+
+	// A cleanup's delete too.
+	if err := db.Tx(ctx, func(tx *Tx) error {
+		_, _, err := tx.DeleteUnusedAssets(ctx, "libs", []string{"c.jar"}, time.Now().Add(time.Hour), func(string) (string, bool) { return "", false })
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if has("c.jar", "aa") {
+		t.Fatal("the verdict of c.jar stayed after its cleanup")
+	}
+}
+
+// DeleteRejectedVerdicts removes old refusals of content never stored; a
+// rejected file that is stored keeps its row, as do younger refusals and
+// other states.
+func TestDeleteRejectedVerdicts(t *testing.T) {
+	db := openTest(t)
+	old, young := time.Now().Add(-31*24*time.Hour), time.Now()
+	if err := db.PutAsset(ctx, Asset{Repo: "libs", Path: "stored.jar", BlobSHA256: "aa", Size: 1}); err != nil {
+		t.Fatal(err)
+	}
+	rows := []UploadVerdict{
+		{Repo: "libs", Path: "refused.jar", SHA256: "aa", State: "rejected", Created: old, Updated: old},
+		{Repo: "libs", Path: "stored.jar", SHA256: "aa", State: "rejected", Created: old, Updated: old},
+		{Repo: "libs", Path: "stored.jar", SHA256: "bb", State: "rejected", Created: old, Updated: old}, // a refused overwrite
+		{Repo: "libs", Path: "young.jar", SHA256: "aa", State: "rejected", Created: young, Updated: young},
+		{Repo: "libs", Path: "passed.jar", SHA256: "aa", State: "passed", Created: old, Updated: old},
+	}
+	for _, v := range rows {
+		if err := db.PutVerdict(ctx, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := db.DeleteRejectedVerdicts(ctx, time.Now().Add(-30*24*time.Hour))
+	if err != nil || n != 2 {
+		t.Fatalf("deleted %d %v, want 2", n, err)
+	}
+	for i, v := range rows {
+		_, err := db.Verdict(ctx, v.Repo, v.Path, v.SHA256)
+		if gone := errors.Is(err, ErrNotFound); gone != (i == 0 || i == 2) {
+			t.Errorf("%s %s: gone %v", v.Path, v.SHA256, gone)
+		}
 	}
 }
