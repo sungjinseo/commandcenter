@@ -510,7 +510,6 @@ func readRepositories(c *confRun) ([]any, error) {
 	return out, nil
 }
 
-// repoOrder puts every group after its members.
 // roleOrder puts contained roles before the roles that contain them.
 func roleOrder(objs []confObj) []confObj {
 	by := map[string]confObj{}
@@ -539,6 +538,8 @@ func roleOrder(objs []confObj) []confObj {
 	return out
 }
 
+// repoOrder puts every group after its members, and every repository after
+// the proxy its firewall verifies against.
 func repoOrder(objs []confObj) []confObj {
 	by := map[string]confObj{}
 	for _, o := range objs {
@@ -554,7 +555,11 @@ func repoOrder(objs []confObj) []confObj {
 		}
 		done[name] = true
 		r := asConf[repoRequest](o)
-		for _, m := range append(slices.Clone(r.Members), r.WriteMember) {
+		deps := append(slices.Clone(r.Members), r.WriteMember)
+		if r.Firewall != nil {
+			deps = append(deps, r.Firewall.VerifyAgainst)
+		}
+		for _, m := range deps {
 			if mo := by[m]; mo != nil {
 				visit(mo)
 			}
@@ -1149,7 +1154,11 @@ func (c *confRun) checkRefs() {
 				ref(at, "repositories", k, "cleanupPolicies", p)
 			}
 		}
-		for _, m := range append(slices.Clone(r.Members), r.WriteMember) {
+		deps := append(slices.Clone(r.Members), r.WriteMember)
+		if r.Firewall != nil {
+			deps = append(deps, r.Firewall.VerifyAgainst)
+		}
+		for _, m := range deps {
 			ref(at, "repositories", k, "repositories", m)
 		}
 	}

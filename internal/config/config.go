@@ -428,18 +428,32 @@ type NexusKept struct {
 // AutoBlocks reports whether a proxy auto-blocks; unset means yes.
 func (r Repository) AutoBlocks() bool { return r.AutoBlock == nil || *r.AutoBlock }
 
-// Firewall is a proxy's quarantine policy (internal/vuln, OSV data): the
-// files of a component with a malicious-package advisory, or with an
-// advisory rated at least BlockSeverityAtLeast ("none", "low", "medium",
-// "high", "critical"; "" is "none"), are refused unless the component's
-// name@version matches an AllowList entry (an RE2 expression).
-// BlockMalicious nil means true.
+// Firewall is the policy of a proxy (quarantine) or a hosted repository
+// (upload gate) (internal/vuln, OSV data): the files of a component with a
+// malicious-package advisory, or with an advisory rated at least
+// BlockSeverityAtLeast ("none", "low", "medium", "high", "critical"; "" is
+// "none"), are refused unless the component's name@version matches an
+// AllowList entry (an RE2 expression). BlockMalicious nil means true.
+// Mode "audit" records instead of refusing ("" is "enforce").
+//
+// Verify, VerifyAgainst and Namespaces are for hosted repositories only.
+// Verify compares uploads with the official distribution, VerifyAgainst
+// naming the proxy of the same format to ask; Namespaces (RE2 expressions on
+// the component coordinate name) are the only names that may be uploaded.
+// A repository has Verify or Namespaces, not both.
 type Firewall struct {
 	Enabled              bool     `yaml:"enabled" json:"enabled"`
 	BlockMalicious       *bool    `yaml:"blockMalicious,omitempty" json:"blockMalicious,omitempty"`
 	BlockSeverityAtLeast string   `yaml:"blockSeverityAtLeast,omitempty" json:"blockSeverityAtLeast,omitempty"`
 	AllowList            []string `yaml:"allowList,omitempty" json:"allowList,omitempty"`
+	Mode                 string   `yaml:"mode,omitempty" json:"mode,omitempty"`
+	Verify               bool     `yaml:"verify,omitempty" json:"verify,omitempty"`
+	VerifyAgainst        string   `yaml:"verifyAgainst,omitempty" json:"verifyAgainst,omitempty"`
+	Namespaces           []string `yaml:"namespaces,omitempty" json:"namespaces,omitempty"`
 }
+
+// Audit reports whether the firewall only records what it would refuse.
+func (f *Firewall) Audit() bool { return f.Mode == "audit" }
 
 // MalwareBlocked reports whether malicious packages are refused: unless
 // blockMalicious is false.
@@ -450,7 +464,11 @@ func (f *Firewall) MalwareBlocked() bool { return f.BlockMalicious == nil || *f.
 var FirewallFormats = map[string]bool{"npm": true, "pypi": true, "maven": true, "go": true, "cargo": true, "nuget": true,
 	"rubygems": true, "composer": true, "conan": true, "r": true}
 
-// Limits of a firewall's allow list.
+// VerifyFormats are the formats whose uploads can be compared with the
+// official distribution (firewall.verify).
+var VerifyFormats = map[string]bool{"maven": true, "npm": true, "pypi": true}
+
+// Limits of a firewall's allow list and namespaces.
 const (
 	MaxFirewallAllowList = 1000
 	MaxFirewallEntryLen  = 512
@@ -458,27 +476,51 @@ const (
 
 var firewallSeverities = map[string]bool{"": true, "none": true, "low": true, "medium": true, "high": true, "critical": true}
 
-// validateFirewall checks r's firewall: a proxy of a format with data, a
-// known severity, an allow list of RE2 expressions within the limits. A
-// disabled, empty one is accepted anywhere (a form sends it).
+// validateFirewall checks r's firewall: a proxy or hosted repository of a
+// format with data, a known severity and mode, an allow list and namespaces
+// of RE2 expressions within the limits, and the hosted-only fields on a
+// hosted repository. A disabled, empty one is accepted on a repository other
+// than a proxy (a form sends it). ValidateRepositories checks that
+// verifyAgainst names a proxy.
 func validateFirewall(r Repository) error {
 	f := r.Firewall
-	if f == nil || (!f.Enabled && len(f.AllowList) == 0 && r.Type != "proxy") {
+	if f == nil {
+		return nil
+	}
+	hostedOnly := f.Verify || f.VerifyAgainst != "" || len(f.Namespaces) > 0
+	if r.Type != "proxy" && !f.Enabled && len(f.AllowList) == 0 && f.Mode == "" && !hostedOnly {
 		return nil
 	}
 	switch {
-	case r.Type != "proxy":
-		return fmt.Errorf("repository %q: firewall is only valid for proxy repositories", r.Name)
+	case r.Type != "proxy" && r.Type != "hosted":
+		return fmt.Errorf("repository %q: firewall is only valid for proxy and hosted repositories", r.Name)
 	case !FirewallFormats[r.Format]:
 		return fmt.Errorf("repository %q: firewall: %s repositories have no vulnerability data (OSV)", r.Name, r.Format)
+	case r.Type != "hosted" && hostedOnly:
+		return fmt.Errorf("repository %q: firewall.verify, verifyAgainst and namespaces are only valid for hosted repositories", r.Name)
 	case !firewallSeverities[f.BlockSeverityAtLeast]:
 		return fmt.Errorf("repository %q: firewall.blockSeverityAtLeast must be none, low, medium, high or critical", r.Name)
-	case len(f.AllowList) > MaxFirewallAllowList:
-		return fmt.Errorf("repository %q: firewall.allowList holds at most %d entries", r.Name, MaxFirewallAllowList)
+	case f.Mode != "" && f.Mode != "enforce" && f.Mode != "audit":
+		return fmt.Errorf("repository %q: firewall.mode must be \"enforce\" or \"audit\"", r.Name)
+	case f.Verify && len(f.Namespaces) > 0:
+		return fmt.Errorf("repository %q: firewall: \"verify\" and \"namespaces\" cannot be used together", r.Name)
+	case f.Verify && !VerifyFormats[r.Format]:
+		return fmt.Errorf("repository %q: firewall.verify is only supported for maven, npm and pypi", r.Name)
 	}
-	for _, e := range f.AllowList {
+	if err := validatePatterns(r.Name, "allowList", f.AllowList); err != nil {
+		return err
+	}
+	return validatePatterns(r.Name, "namespaces", f.Namespaces)
+}
+
+// validatePatterns checks the firewall list named field of repository name.
+func validatePatterns(name, field string, list []string) error {
+	if len(list) > MaxFirewallAllowList {
+		return fmt.Errorf("repository %q: firewall.%s holds at most %d entries", name, field, MaxFirewallAllowList)
+	}
+	for _, e := range list {
 		if _, err := regexp.Compile(e); err != nil || e == "" || len(e) > MaxFirewallEntryLen {
-			return fmt.Errorf("repository %q: firewall.allowList: %q is not a regular expression of 1 to %d characters", r.Name, e, MaxFirewallEntryLen)
+			return fmt.Errorf("repository %q: firewall.%s: %q is not a regular expression of 1 to %d characters", name, field, e, MaxFirewallEntryLen)
 		}
 	}
 	return nil
@@ -1094,6 +1136,11 @@ func ValidateRepositories(list []Repository) error {
 	}
 
 	for _, r := range order {
+		if f := r.Firewall; f != nil && f.VerifyAgainst != "" {
+			if p := repos[f.VerifyAgainst]; p == nil || p.Type != "proxy" || p.Format != r.Format {
+				add("repository %q: firewall.verifyAgainst %q must be a %s proxy repository", r.Name, f.VerifyAgainst, r.Format)
+			}
+		}
 		if r.Type != "group" {
 			continue
 		}

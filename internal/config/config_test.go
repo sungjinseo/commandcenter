@@ -840,3 +840,55 @@ func TestStoredUnusableSigningKey(t *testing.T) {
 		t.Fatalf("stored expired key: %v", err)
 	}
 }
+
+func TestValidateHostedFirewall(t *testing.T) {
+	central := Repository{Name: "central", Format: "maven", Type: "proxy", Remote: "https://x.example/"}
+	npmProxy := Repository{Name: "npm-proxy", Format: "npm", Type: "proxy", Remote: "https://x.example/"}
+	hosted2 := Repository{Name: "maven-hosted2", Format: "maven", Type: "hosted"}
+	hosted := func(format string, f Firewall) Repository {
+		return Repository{Name: "h", Format: format, Type: "hosted", Firewall: &f}
+	}
+	long := strings.Repeat("a", MaxFirewallEntryLen+1)
+	cases := map[string]struct {
+		r    Repository
+		want []string // nil: valid
+	}{
+		"verify":                 {hosted("maven", Firewall{Enabled: true, Verify: true, VerifyAgainst: "central"}), nil},
+		"namespaces":             {hosted("maven", Firewall{Enabled: true, Namespaces: []string{`^com\.example\.`}}), nil},
+		"audit mode":             {hosted("maven", Firewall{Enabled: true, Mode: "audit"}), nil},
+		"enforce mode on proxy":  {Repository{Name: "h", Format: "npm", Type: "proxy", Remote: "https://x.example/", Firewall: &Firewall{Enabled: true, Mode: "enforce"}}, nil},
+		"empty on raw hosted":    {hosted("raw", Firewall{}), nil},
+		"verify and namespaces":  {hosted("maven", Firewall{Verify: true, Namespaces: []string{"^a"}}), []string{`"verify"`, `"namespaces"`}},
+		"raw":                    {hosted("raw", Firewall{Enabled: true}), []string{"no vulnerability data"}},
+		"verify go":              {hosted("go", Firewall{Verify: true}), []string{"verify"}},
+		"verifyAgainst npm":      {hosted("maven", Firewall{VerifyAgainst: "npm-proxy"}), []string{"verifyAgainst"}},
+		"verifyAgainst hosted":   {hosted("maven", Firewall{VerifyAgainst: "maven-hosted2"}), []string{"verifyAgainst"}},
+		"verifyAgainst unknown":  {hosted("maven", Firewall{Enabled: true, VerifyAgainst: "nope"}), []string{"verifyAgainst"}},
+		"mode":                   {hosted("maven", Firewall{Mode: "block"}), []string{"mode"}},
+		"bad namespace":          {hosted("maven", Firewall{Namespaces: []string{"("}}), []string{"namespaces", "regular expression"}},
+		"empty namespace":        {hosted("maven", Firewall{Namespaces: []string{""}}), []string{"namespaces"}},
+		"long namespace":         {hosted("maven", Firewall{Namespaces: []string{long}}), []string{"namespaces"}},
+		"too many namespaces":    {hosted("maven", Firewall{Namespaces: slices.Repeat([]string{"a"}, MaxFirewallAllowList+1)}), []string{"namespaces"}},
+		"verify on proxy":        {Repository{Name: "h", Format: "maven", Type: "proxy", Remote: "https://x.example/", Firewall: &Firewall{Enabled: true, Verify: true}}, []string{"only valid for hosted"}},
+		"namespaces on proxy":    {Repository{Name: "h", Format: "maven", Type: "proxy", Remote: "https://x.example/", Firewall: &Firewall{Namespaces: []string{"a"}}}, []string{"only valid for hosted"}},
+		"group":                  {Repository{Name: "h", Format: "maven", Type: "group", Members: []string{"central"}, Firewall: &Firewall{Enabled: true}}, []string{"firewall is only valid for proxy and hosted repositories"}},
+		"group with only a mode": {Repository{Name: "h", Format: "maven", Type: "group", Members: []string{"central"}, Firewall: &Firewall{Mode: "audit"}}, []string{"only valid for proxy and hosted"}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			list := []Repository{central, npmProxy, hosted2, tc.r}
+			err := errors.Join(ValidateDefinition(tc.r), ValidateRepositories(list))
+			if tc.want == nil && err != nil {
+				t.Fatalf("want no error, got %v", err)
+			}
+			for _, w := range tc.want {
+				if err == nil || !strings.Contains(err.Error(), w) {
+					t.Fatalf("want error containing %q, got %v", w, err)
+				}
+			}
+		})
+	}
+	if (&Firewall{}).Audit() || (&Firewall{Mode: "enforce"}).Audit() || !(&Firewall{Mode: "audit"}).Audit() {
+		t.Fatal("Audit")
+	}
+}

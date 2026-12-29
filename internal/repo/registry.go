@@ -455,7 +455,8 @@ func (r *Registry) UpdateDef(ctx context.Context, name string, def config.Reposi
 
 // Delete removes the named repository, purges its rows (plan 9 Decision 4)
 // and removes the role privileges on it (QA N-25). A repository that is a
-// member or writeMember of a group is refused with 409, naming the groups.
+// member or writeMember of a group, or the verifyAgainst of a firewall, is
+// refused with 409, naming the repositories that use it.
 func (r *Registry) Delete(ctx context.Context, name string) error {
 	unlock, err := r.lock(ctx)
 	if err != nil {
@@ -474,6 +475,15 @@ func (r *Registry) Delete(ctx context.Context, name string) error {
 	}
 	if len(groups) > 0 {
 		return Errorf(http.StatusConflict, "repository %q is used by group repositories: %s", name, strings.Join(groups, ", "))
+	}
+	var verified []string
+	for _, rp := range s.Sorted {
+		if rp.Firewall != nil && rp.Firewall.VerifyAgainst == name {
+			verified = append(verified, rp.Name)
+		}
+	}
+	if len(verified) > 0 {
+		return Errorf(http.StatusConflict, "repository %q is the firewall.verifyAgainst of: %s", name, strings.Join(verified, ", "))
 	}
 	roles, err := r.db.DeleteRepository(ctx, name)
 	if err != nil {
@@ -639,6 +649,7 @@ func cloneDef(def config.Repository) config.Repository {
 	if def.Firewall != nil {
 		f := *def.Firewall
 		f.AllowList = slices.Clone(f.AllowList)
+		f.Namespaces = slices.Clone(f.Namespaces)
 		if f.BlockMalicious != nil {
 			v := *f.BlockMalicious
 			f.BlockMalicious = &v
