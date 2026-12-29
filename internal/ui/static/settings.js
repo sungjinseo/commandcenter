@@ -1134,7 +1134,21 @@ function uploadsPanel(isLive, repos, ok) {
         for (const x of vs) {
           let act = null;
           if (x.reason === "vulnerability" && x.state !== "released" && x.state !== "passed") {
-            act = h("span", { class: "tiny muted" }, t("uv.vulnHint"));
+            // A vulnerability is released to the allow list (as on the
+            // Vulnerabilities tab), which needs no quarantine row: the next
+            // upload of the version passes.
+            act = button(t("q.release"), "small");
+            act.addEventListener("click", async () => {
+              if (!(await confirmDelete(t("uv.vulnReleaseText", { name: x.coordinate, version: x.version, repo: x.repository }), t("q.releaseTitle"), t("q.release")))) return;
+              act.disabled = true;
+              try {
+                const out = await api("firewall/quarantine/release", { method: "POST", body: { repository: x.repository, name: x.coordinate, version: x.version } });
+                if (!isLive()) return;
+                put(ok, t("uv.vulnReleased", { name: x.coordinate + "@" + x.version, entry: out.allowListEntry, repo: x.repository }));
+                ok.hidden = false;
+                load();
+              } catch (e) { act.disabled = false; handleError(e); }
+            });
           } else if (x.state === "pending" || x.state === "rejected" || x.state === "audit") {
             act = button(t("q.release"), "small");
             act.addEventListener("click", async () => {

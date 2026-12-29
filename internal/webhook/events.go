@@ -56,8 +56,10 @@ var Kinds = []Kind{
 	{"blobstore.updated", "A blob store group's members or fill policy changed, or a store was converted to a group"},
 	{"staging.move", "Components were moved to another hosted repository (staging); data.detail names the source and counts"},
 	{"staging.delete", "Components were deleted by a staging delete; data.detail has the counts"},
-	{"firewall.blocked", "A proxy's firewall quarantined a component (data.ids: the advisories)"},
-	{"firewall.released", "A quarantined component was released to the proxy's allow list"},
+	{"firewall.blocked", "A firewall refused a component: a proxy's or hosted repository's quarantined it for advisories, or a hosted repository's upload firewall refused an upload (data.reason: vulnerability, namespace, checksum-mismatch, not-upstream; data.ids: the advisories of a vulnerability; data.repositoryType)"},
+	{"firewall.released", "A quarantined component was released to the repository's allow list"},
+	{"firewall.verified", "An upload held pending was verified against the official repository and is served"},
+	{"firewall.checksums.import", "An official checksum bundle was imported for the upload firewall (data.subject: the bundle, data.detail: the counts)"},
 	{"vulnerability.updated", "Vulnerability data (OSV) was imported or downloaded, or its settings changed"},
 	{"component.vulnerable", "repository.evaluate found advisories a monitored repository's component did not have before (data.ids: the new ones, data.severity: the component's highest)"},
 	{"auth.login", "A user signed in to the UI with a password"},
@@ -226,11 +228,13 @@ func (d *Dispatcher) data(ctx context.Context, e event) map[string]any {
 		return map[string]any{"role": e.subject, "detail": e.detail}
 	case "ping":
 		return map[string]any{"webhook": e.subject}
-	case "firewall.blocked", "firewall.released": // subject name@version, detail the advisory ids or the entry
+	case "firewall.blocked", "firewall.released", "firewall.verified": // subject name@version
 		out := component(e.format, e.subject)
 		out["detail"] = e.detail
+		out["repositoryType"] = d.repoType(e.repo)
 		if e.kind == "firewall.blocked" {
-			out["ids"] = strings.Split(e.detail, ",")
+			reason, ids := blockedReason(e.detail)
+			out["reason"], out["ids"] = reason, ids
 		}
 		return out
 	case "component.vulnerable": // subject the component label, detail <severity>:<id>,<id>,...
@@ -240,6 +244,47 @@ func (d *Dispatcher) data(ctx context.Context, e event) map[string]any {
 		return out
 	}
 	return map[string]any{"subject": e.subject, "detail": e.detail}
+}
+
+// repoType is the type of the named repository, "" when it is unknown.
+func (d *Dispatcher) repoType(name string) string {
+	if d.Repos != nil {
+		if rp := d.Repos.Get(name); rp != nil {
+			return rp.Type
+		}
+	}
+	return ""
+}
+
+// blockedReason reads the detail of a firewall.blocked event: the
+// advisory ids, comma-separated, of a quarantine (a proxy's, or a hosted
+// repository's at a download), or "hosted <reason>: <why>" of an upload
+// the upload firewall refused, whose why lists the advisories of a
+// vulnerability as "ID (severity), ...; see <url>". ids are the advisory
+// ids, empty for any reason but vulnerability.
+func blockedReason(detail string) (reason string, ids []string) {
+	ids = []string{}
+	rest, hosted := strings.CutPrefix(detail, "hosted ")
+	if !hosted {
+		for _, id := range strings.Split(detail, ",") {
+			if id = strings.TrimSpace(id); id != "" {
+				ids = append(ids, id)
+			}
+		}
+		return "vulnerability", ids
+	}
+	reason, why, _ := strings.Cut(rest, ": ")
+	if reason != "vulnerability" {
+		return reason, ids
+	}
+	list, _, _ := strings.Cut(why, "; see ")
+	for _, part := range strings.Split(list, ", ") {
+		id, _, _ := strings.Cut(strings.TrimSpace(part), " ")
+		if id != "" && id != "and" { // "and N more" closes a long list
+			ids = append(ids, id)
+		}
+	}
+	return reason, ids
 }
 
 // matches reports whether the commandcenter webhook w subscribes to kind in
