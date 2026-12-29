@@ -87,14 +87,19 @@ func TestNpmIntegrity(t *testing.T) {
 	sum := sha512.Sum512([]byte("tgz"))
 	sri := "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
 	base := serve(t, map[string]string{
-		"/demo": `{"versions":{
+		"/demo": `{"name":"demo","versions":{
 			"1.0.0":{"dist":{"tarball":"https://r.example/demo/-/demo-1.0.0.tgz","integrity":"` + sri + `","shasum":"` + hex40 + `"}},
 			"0.9.0":{"dist":{"tarball":"https://r.example/demo/-/demo-0.9.0.tgz","shasum":"` + strings.ToUpper(hex40) + `"}},
 			"0.8.0":{"dist":{"tarball":"https://r.example/demo/-/demo-0.8.0.tgz","integrity":"sha1-qqo=","shasum":"` + hex40 + `"}},
 			"0.7.0":{"dist":{"tarball":"https://r.example/demo/-/demo-0.7.0.tgz","integrity":"sha512-AAAA"}},
 			"0.6.0":{"dist":{"tarball":"https://r.example/demo/-/demo-0.6.0.tgz"}}}}`,
-		"/@s%2fp":  `{"versions":{"1.0.0":{"dist":{"tarball":"https://r.example/@s/p/-/p-1.0.0.tgz","integrity":"` + sri + `"}}}}`,
+		"/@s%2fp":  `{"name":"@s/p","versions":{"1.0.0":{"dist":{"tarball":"https://r.example/@s/p/-/p-1.0.0.tgz","integrity":"` + sri + `"}}}}`,
 		"/garbage": "<html>",
+		"/empty":   `{}`,
+		"/null":    `null`,
+		"/error":   `{"error":"blocked"}`,
+		"/other":   `{"name":"demo","versions":{}}`,
+		"/gone":    `{"name":"gone"}`,
 	})
 	full := Checksums{SHA512: hex.EncodeToString(sum[:])}
 	want(t, "npm", base, "demo/-/demo-1.0.0.tgz", full)
@@ -107,6 +112,60 @@ func TestNpmIntegrity(t *testing.T) {
 	wantErr(t, "npm", base, "demo/-/demo-0.7.0.tgz", ErrUnavailable)
 	wantErr(t, "npm", base, "demo/-/demo-0.6.0.tgz", ErrUnavailable)
 	wantErr(t, "npm", base, "garbage/-/garbage-1.0.0.tgz", ErrUnavailable)
+	for _, name := range []string{"empty", "null", "error", "other"} {
+		wantErr(t, "npm", base, name+"/-/"+name+"-1.0.0.tgz", ErrUnavailable)
+	}
+	wantErr(t, "npm", base, "gone/-/gone-1.0.0.tgz", ErrNotUpstream) // every version unpublished
+}
+
+func TestNpmVersionDocument(t *testing.T) {
+	const other = "0000000000000000000000000000000000000000"
+	doc := func(name, version, sum string) string {
+		return `{"name":"` + name + `","version":"` + version + `","dist":{"shasum":"` + sum + `"}}`
+	}
+	packument := func(name string) string {
+		return `{"name":"` + name + `","versions":{"1.0.0":{"dist":{"tarball":"https://r.example/` + name + `/-/p-1.0.0.tgz","shasum":"` + other + `"}}}}`
+	}
+	for _, c := range []struct {
+		title, name string
+		status      int    // of the version document
+		body        string // of the version document
+		sum         string // "" when the lookup must fail
+		packument   int    // requests for the packument
+	}{
+		{"used", "p", 200, doc("p", "1.0.0", hex40), hex40, 0},
+		{"scoped", "@s/p", 200, doc("@s/p", "1.0.0", hex40), hex40, 0},
+		{"404", "p", 404, "", other, 1},
+		{"405", "@s/p", 405, "", other, 1},
+		{"other version", "p", 200, doc("p", "2.0.0", hex40), other, 1},
+		{"other name", "p", 200, doc("q", "1.0.0", hex40), other, 1},
+		{"unparseable", "p", 200, "<html>", other, 1},
+		{"503", "p", 503, "", "", 0},
+		{"no checksum", "p", 200, doc("p", "1.0.0", ""), "", 0},
+	} {
+		escaped := strings.Replace(c.name, "/", "%2f", 1)
+		hits := 0
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.EscapedPath() {
+			case "/" + escaped + "/1.0.0":
+				w.WriteHeader(c.status)
+				io.WriteString(w, c.body)
+			case "/" + escaped:
+				hits++
+				io.WriteString(w, packument(c.name))
+			default:
+				t.Errorf("%s: unexpected request %s", c.title, r.URL.EscapedPath())
+			}
+		}))
+		got, err := lookup("npm", ts.URL, c.name+"/-/p-1.0.0.tgz")
+		ts.Close()
+		if c.sum == "" && !errors.Is(err, ErrUnavailable) || c.sum != "" && (err != nil || got != Checksums{SHA1: c.sum}) {
+			t.Errorf("%s: %+v, %v", c.title, got, err)
+		}
+		if hits != c.packument {
+			t.Errorf("%s: %d packument requests, want %d", c.title, hits, c.packument)
+		}
+	}
 }
 
 func TestPypiSimpleHash(t *testing.T) {
@@ -118,6 +177,8 @@ func TestPypiSimpleHash(t *testing.T) {
 		"/simple/demo-pkg/":    `<a href="Demo_Pkg-1.0.tar.gz#sha256=` + hex64 + `">Demo_Pkg-1.0.tar.gz</a>`,
 		"/simple/python-2to3/": `<a href="python-2to3-1.0.tar.gz#sha256=` + hex64 + `">python-2to3-1.0.tar.gz</a>`,
 		"/simple/garbage/":     `{"files":[]}`,
+		"/simple/blocked/":     `<!DOCTYPE html><html><body><a href="https://portal.example/login">Sign in</a></body></html>`,
+		"/simple/emptied/":     `<!DOCTYPE html><html><head><meta name="pypi:repository-version" content="1.0"></head><body></body></html>`,
 	})
 	sums := Checksums{SHA256: hex64}
 	want(t, "pypi", base, "packages/demo/demo-1.0-py3-none-any.whl", sums)
@@ -130,6 +191,8 @@ func TestPypiSimpleHash(t *testing.T) {
 	wantErr(t, "pypi", base, "packages/demo/noversion.tar.gz", ErrNotUpstream)
 	wantErr(t, "pypi", base, "packages/demo/demo-0.9.tar.gz", ErrUnavailable)
 	wantErr(t, "pypi", base, "packages/garbage/garbage-1.0.tar.gz", ErrUnavailable)
+	wantErr(t, "pypi", base, "packages/blocked/blocked-1.0.tar.gz", ErrUnavailable)
+	wantErr(t, "pypi", base, "packages/emptied/emptied-1.0.tar.gz", ErrNotUpstream)
 }
 
 func TestLookupTimeout(t *testing.T) {

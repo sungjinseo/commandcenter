@@ -15,6 +15,8 @@ var (
 	sepRE     = regexp.MustCompile(`[-_.]+`)
 	versionRE = regexp.MustCompile(`-[vV]?[0-9]`)
 	hrefRE    = regexp.MustCompile(`(?i)\shref\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+
+	versionMetaRE = regexp.MustCompile(`(?i)<meta\s[^>]*name\s*=\s*["']pypi:repository-version["']`)
 )
 
 // normalize is the PEP 503 form of a project name, as pypi.Normalize
@@ -51,9 +53,18 @@ func pypi(ctx context.Context, get Getter, base, path string) (Checksums, error)
 	if err != nil {
 		return Checksums{}, err
 	}
+	// Only a simple page says that a file is not there: it declares its version
+	// (PEP 629) or links a file of the project. Anything else answered with 200,
+	// such as a block or maintenance page, says nothing.
+	simple := versionMetaRE.Match(b)
 	for _, m := range hrefRE.FindAllStringSubmatch(string(b), -1) {
 		u, err := url.Parse(html.UnescapeString(m[1] + m[2]))
-		if err != nil || pathpkg.Base(u.Path) != file {
+		if err != nil {
+			continue
+		}
+		linked := pathpkg.Base(u.Path)
+		if linked != file {
+			simple = simple || strings.HasPrefix(normalize(linked), name+"-")
 			continue
 		}
 		if v, ok := strings.CutPrefix(u.Fragment, "sha256="); ok {
@@ -63,12 +74,8 @@ func pypi(ctx context.Context, get Getter, base, path string) (Checksums, error)
 		}
 		return Checksums{}, fmt.Errorf("%w: no SHA-256 of %s", ErrUnavailable, file)
 	}
-	// A page that is not HTML says nothing about the file.
-	lower := strings.ToLower(string(b))
-	for _, mark := range []string{"<a ", "<html", "<!doctype html"} {
-		if strings.Contains(lower, mark) {
-			return Checksums{}, ErrNotUpstream
-		}
+	if !simple {
+		return Checksums{}, fmt.Errorf("%w: the answer is not the simple page of %s", ErrUnavailable, name)
 	}
-	return Checksums{}, fmt.Errorf("%w: the page of %s is not HTML", ErrUnavailable, name)
+	return Checksums{}, ErrNotUpstream
 }

@@ -31,6 +31,9 @@ var (
 // verifyAgainst proxy, the CLI passes an http.Client.
 type Getter func(ctx context.Context, url string) (*http.Response, error)
 
+// errNotAllowed marks a 405 answer, which is also an ErrUnavailable.
+var errNotAllowed = errors.New("method not allowed")
+
 // maxBody bounds a document read from the repository.
 const maxBody = 16 << 20
 
@@ -76,6 +79,8 @@ func fetch(ctx context.Context, get Getter, target string) ([]byte, error) {
 	case http.StatusOK:
 	case http.StatusNotFound, http.StatusGone:
 		return nil, ErrNotUpstream
+	case http.StatusMethodNotAllowed:
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, errNotAllowed)
 	default:
 		return nil, fmt.Errorf("%w: status %d", ErrUnavailable, resp.StatusCode)
 	}
