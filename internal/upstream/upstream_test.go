@@ -89,12 +89,14 @@ func TestMavenSha1(t *testing.T) {
 // itself is read then.
 func TestMavenSignatureWithoutSha1(t *testing.T) {
 	const asc = "g/x/1.0/x-1.0.jar.asc"
-	body := "-----BEGIN PGP SIGNATURE-----\n"
+	body := "-----BEGIN PGP SIGNATURE-----\n\niQIzBAABCAAd\n-----END PGP SIGNATURE-----\n"
 	s1, s256, s512 := sha1.Sum([]byte(body)), sha256.Sum256([]byte(body)), sha512.Sum512([]byte(body))
 	base := serve(t, map[string]string{
 		"/" + asc:                         body,
 		"/g/x/1.0/x-1.0.pom.asc":          strings.Repeat("a", 1<<20+1),
 		"/g/x/1.0/x-1.0.jar":              "jar",
+		"/g/x/1.0/x-1.0-page.jar.asc":     "<html>blocked</html>",
+		"/g/x/1.0/x-1.0-cut.jar.asc":      "-----BEGIN PGP SIGNATURE-----\n\niQIz",
 		"/g/x/1.0/x-1.0-sig.jar.asc":      body,
 		"/g/x/1.0/x-1.0-sig.jar.asc.sha1": hex40,
 	})
@@ -102,6 +104,8 @@ func TestMavenSignatureWithoutSha1(t *testing.T) {
 	want(t, "maven", base, "g/x/1.0/x-1.0-sig.jar.asc", Checksums{SHA1: hex40}) // a published .sha1 wins
 	wantErr(t, "maven", base, "g/x/1.0/x-1.0.pom.asc", ErrUnavailable)          // over 1 MiB
 	wantErr(t, "maven", base, "g/x/2.0/x-2.0.jar.asc", ErrNotUpstream)          // both 404
+	wantErr(t, "maven", base, "g/x/1.0/x-1.0-page.jar.asc", ErrUnavailable)     // a 200 that is no signature
+	wantErr(t, "maven", base, "g/x/1.0/x-1.0-cut.jar.asc", ErrUnavailable)      // a truncated one
 	wantErr(t, "maven", base, "g/x/1.0/x-1.0.jar", ErrNotUpstream)              // only a signature is read itself
 
 	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

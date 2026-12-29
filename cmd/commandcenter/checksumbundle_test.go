@@ -325,6 +325,12 @@ func TestChecksumBundleSkipsLinks(t *testing.T) {
 			t.Skipf("cannot create symlinks: %v", err)
 		}
 	}
+	// A link with a name that is not accounted for is not reported either.
+	for _, link := range []string{"maven-metadata.xml", "g/a/1/a-1.jar.sha1", "_remote.repositories"} {
+		if err := os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, filepath.FromSlash(link))); err != nil {
+			t.Fatal(err)
+		}
+	}
 	out, entries, err := bundle(t, "maven", dir, url)
 	if err == nil || len(entries) != 1 {
 		t.Fatalf("err=%v entries=%v output=%q", err, entries, out)
@@ -334,12 +340,15 @@ func TestChecksumBundleSkipsLinks(t *testing.T) {
 			t.Errorf("output %q lacks %q", out, line)
 		}
 	}
+	if n := strings.Count(out, "skipped "); n != 3 {
+		t.Errorf("%d skipped lines in %q, want 3", n, out)
+	}
 }
 
 // A signature goes where its file went, also when the file's own name does
 // not tell its coordinates.
 func TestChecksumBundleMavenFlatSignature(t *testing.T) {
-	jar, sig := jarWith(t, "groupId=org.acme\nartifactId=lib\nversion=1.0\n"), []byte("signature")
+	jar, sig := jarWith(t, "groupId=org.acme\nartifactId=lib\nversion=1.0\n"), []byte("-----BEGIN PGP SIGNATURE-----\n\niQIz\n-----END PGP SIGNATURE-----\n")
 	url := remote(t, map[string]string{
 		"/org/acme/lib/1.0/lib-1.0.jar.sha1": sha1Hex(jar),
 		"/org/acme/lib/1.0/lib-1.0.jar.asc":  string(sig),

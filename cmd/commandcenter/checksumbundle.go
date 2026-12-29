@@ -155,9 +155,10 @@ func bundleFiles(format, dir, out string) (files, skipped []string, err error) {
 		}
 		switch {
 		case outInfo != nil && os.SameFile(info, outInfo):
+		case ignoredFile(format, name):
 		case !info.Mode().IsRegular():
 			skipped = append(skipped, p)
-		case !ignoredFile(format, name):
+		default:
 			files = append(files, p)
 		}
 		return nil
