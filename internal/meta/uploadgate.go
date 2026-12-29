@@ -40,9 +40,9 @@ func scanVerdict(row scanner) (UploadVerdict, error) {
 	return v, nil
 }
 
-// PutVerdict stores v, replacing the verdict of its (repo, path, sha256) but
-// keeping when that content was first judged. A zero Created or Updated
-// means now.
+// PutVerdict stores v, replacing the verdict of its (repo, path, sha256).
+// It is an upload's judgement, so Created becomes when that upload judged
+// the content (Reverify's orphan clock); a zero Created or Updated means now.
 func (d *DB) PutVerdict(ctx context.Context, v UploadVerdict) error {
 	now := time.Now()
 	if v.Created.IsZero() {
@@ -55,7 +55,7 @@ func (d *DB) PutVerdict(ctx context.Context, v UploadVerdict) error {
 VALUES(?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(repo, path, sha256) DO UPDATE SET coordinate = excluded.coordinate, version = excluded.version,
   state = excluded.state, reason = excluded.reason, detail = excluded.detail, uploaded_by = excluded.uploaded_by,
-  updated_at = excluded.updated_at`,
+  created_at = excluded.created_at, updated_at = excluded.updated_at`,
 		v.Repo, v.Path, v.SHA256, v.Coordinate, v.Version, v.State, v.Reason, v.Detail, v.UploadedBy, toMs(v.Created), toMs(v.Updated))
 	return err
 }
@@ -67,22 +67,31 @@ func (d *DB) Verdict(ctx context.Context, repo, path, sha256 string) (UploadVerd
 		repo, path, sha256))
 }
 
-// UpdatePendingVerdict replaces the row of v's (repo, path, sha256) with v
-// while that row is pending, and reports whether it did (a compare and
-// swap: an upload that judged the content meanwhile wins). Created is kept;
-// a zero Updated means now.
+// UpdatePendingVerdict sets the state, reason, detail and Updated of v's
+// (repo, path, sha256) row while that row is pending, and reports whether
+// it did (a compare and swap: an upload that judged the content meanwhile
+// wins). The other columns are the upload's and stay; a zero Updated means
+// now.
 func (d *DB) UpdatePendingVerdict(ctx context.Context, v UploadVerdict) (bool, error) {
 	if v.Updated.IsZero() {
 		v.Updated = time.Now()
 	}
-	res, err := d.sql.ExecContext(ctx, `UPDATE upload_verdicts SET coordinate = ?, version = ?, state = ?, reason = ?, detail = ?,
-  uploaded_by = ?, updated_at = ? WHERE repo = ? AND path = ? AND sha256 = ? AND state = 'pending'`,
-		v.Coordinate, v.Version, v.State, v.Reason, v.Detail, v.UploadedBy, toMs(v.Updated), v.Repo, v.Path, v.SHA256)
+	res, err := d.sql.ExecContext(ctx, `UPDATE upload_verdicts SET state = ?, reason = ?, detail = ?, updated_at = ?
+WHERE repo = ? AND path = ? AND sha256 = ? AND state = 'pending'`,
+		v.State, v.Reason, v.Detail, toMs(v.Updated), v.Repo, v.Path, v.SHA256)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+// TouchPendingVerdict sets updated_at of the row of (repo, path, sha256) to
+// now while it is pending, so PendingVerdicts returns it after the others.
+func (d *DB) TouchPendingVerdict(ctx context.Context, repo, path, sha256 string) error {
+	_, err := d.sql.ExecContext(ctx, `UPDATE upload_verdicts SET updated_at = ? WHERE repo = ? AND path = ? AND sha256 = ? AND state = 'pending'`,
+		toMs(time.Now()), repo, path, sha256)
+	return err
 }
 
 // DeletePendingVerdict removes the row of v's (repo, path, sha256) while it

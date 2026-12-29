@@ -56,8 +56,8 @@ type Verdict struct{ State, Reason, Detail string }
 // A repository other than a hosted one with an enabled firewall, and a file
 // that is no package file (checksum files, maven-metadata.xml, PyPI
 // signatures and metadata sidecars, paths of no component), get the zero
-// Verdict and no row. A file an administrator released stays released while
-// its content (sha256) is the same.
+// Verdict and no row. Content already passed or released at the path (the
+// same sha256) is not judged again.
 func (s *Service) Admit(ctx context.Context, rp *repo.Repository, path string, sums blob.Sums) (Verdict, error) {
 	fw := rp.Firewall
 	if rp.Type != "hosted" || fw == nil || !fw.Enabled {
@@ -74,7 +74,7 @@ func (s *Service) Admit(ctx context.Context, rp *repo.Repository, path string, s
 	case errors.Is(err, meta.ErrNotFound):
 	case err != nil:
 		return Verdict{}, err
-	case prev.State == VerdictReleased:
+	case prev.State == VerdictReleased || prev.State == VerdictPassed: // this content is decided
 		return Verdict{State: prev.State, Reason: prev.Reason, Detail: prev.Detail}, nil
 	}
 	v := s.judge(ctx, rp, p, path, sums)
@@ -276,11 +276,8 @@ func (s *Service) Reverify(ctx context.Context, format string) (passed, rejected
 // reverifyOne judges pending verdict v again and returns its new state, ""
 // when it left the row as it was or another writer changed it first.
 func (s *Service) reverifyOne(ctx context.Context, v meta.UploadVerdict) (string, error) {
-	touch := func() (string, error) {
-		next := v
-		next.Updated = time.Time{} // now: behind the other pending rows
-		_, err := s.DB.UpdatePendingVerdict(ctx, next)
-		return "", err
+	touch := func() (string, error) { // behind the other pending rows
+		return "", s.DB.TouchPendingVerdict(ctx, v.Repo, v.Path, v.SHA256)
 	}
 	rp := s.Repos.Get(v.Repo)
 	if rp == nil || rp.Type != "hosted" || rp.Firewall == nil || !rp.Firewall.Enabled || !rp.Firewall.Verify {
@@ -302,10 +299,13 @@ func (s *Service) reverifyOne(ctx context.Context, v meta.UploadVerdict) (string
 	if got.State == VerdictRejected && rp.Firewall.Audit() {
 		got.State = VerdictAudit
 	}
+	if got.State == VerdictPending {
+		return touch()
+	}
 	next := v
 	next.State, next.Reason, next.Detail, next.Updated = got.State, got.Reason, got.Detail, time.Time{}
 	applied, err := s.DB.UpdatePendingVerdict(ctx, next)
-	if err != nil || !applied || got.State == VerdictPending {
+	if err != nil || !applied {
 		return "", err
 	}
 	subject := v.Coordinate + "@" + v.Version

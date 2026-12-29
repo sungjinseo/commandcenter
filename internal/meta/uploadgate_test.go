@@ -24,15 +24,14 @@ func TestVerdictUpsert(t *testing.T) {
 		t.Fatalf("got %+v %v, want %+v", got, err, v)
 	}
 
-	// A second put of the same content replaces the row but keeps when it
-	// was first judged.
+	// A second put of the same content (an upload judging it again)
+	// replaces the row, its times included.
 	next := v
 	next.State, next.Reason, next.Detail = "passed", "", ""
 	next.Created, next.Updated = t0.Add(time.Hour), t0.Add(time.Hour)
 	if err := db.PutVerdict(ctx, next); err != nil {
 		t.Fatal(err)
 	}
-	next.Created = t0
 	all, err := db.ListVerdicts(ctx, "", "", 10)
 	if err != nil || len(all) != 1 || all[0] != next {
 		t.Fatalf("after the second put: %+v %v, want %+v", all, err, next)
@@ -79,13 +78,25 @@ func TestPendingVerdictCAS(t *testing.T) {
 	if err := db.PutVerdict(ctx, v); err != nil {
 		t.Fatal(err)
 	}
+	// Touch moves only updated_at.
+	if err := db.TouchPendingVerdict(ctx, "libs", "x.jar", "aa"); err != nil {
+		t.Fatal(err)
+	}
+	touched, _ := db.Verdict(ctx, "libs", "x.jar", "aa")
+	want := v
+	want.Updated = touched.Updated
+	if !touched.Updated.After(t0) || touched != want {
+		t.Fatalf("after touch: %+v", touched)
+	}
+	// Update sets only the outcome: the upload's columns stay.
 	passed := v
-	passed.State, passed.Reason, passed.Updated = "passed", "", t0.Add(time.Minute)
-	if ok, err := db.UpdatePendingVerdict(ctx, passed); err != nil || !ok {
+	passed.State, passed.Reason, passed.Detail, passed.Updated = "passed", "", "matches", t0.Add(time.Minute)
+	if ok, err := db.UpdatePendingVerdict(ctx, UploadVerdict{Repo: "libs", Path: "x.jar", SHA256: "aa", State: "passed",
+		Detail: "matches", UploadedBy: "stale", Coordinate: "stale", Updated: passed.Updated}); err != nil || !ok {
 		t.Fatalf("update pending: %v %v", ok, err)
 	}
 	if got, _ := db.Verdict(ctx, "libs", "x.jar", "aa"); got != passed {
-		t.Fatalf("after update: %+v", got)
+		t.Fatalf("after update: %+v, want %+v", got, passed)
 	}
 	again := passed
 	again.State = "rejected"

@@ -429,3 +429,42 @@ func TestReverifyOrphans(t *testing.T) {
 		t.Fatalf("young orphan: %+v %v", got, err)
 	}
 }
+
+// Content already passed at the path is not judged again (R12).
+func TestAdmitPassedSameHash(t *testing.T) {
+	e := newGateEnv(t)
+	e.remote.pages[centralURL+jar+".sha1"] = sumsOf("official").SHA1
+	for i := range 2 {
+		if v, err := e.admit(t, "maven-ext", jar, "official"); err != nil || v.State != "passed" {
+			t.Fatalf("upload %d: %+v %v", i, v, err)
+		}
+	}
+	if n := e.remote.calls.Load(); n != 1 {
+		t.Fatalf("%d remote calls, want 1", n)
+	}
+}
+
+// An upload judging content again restarts its orphan clock: a re-upload of
+// content first judged days ago, not yet stored, keeps its pending row.
+func TestReverifyKeepsReupload(t *testing.T) {
+	e := newGateEnv(t)
+	days := time.Now().Add(-72 * time.Hour)
+	if err := e.s.DB.PutVerdict(ctx, meta.UploadVerdict{Repo: "maven-closed", Path: jar, SHA256: sumsOf("a").SHA256,
+		Coordinate: "org.demo:lib", Version: "1.0", State: "pending", Reason: "no-evidence", Created: days, Updated: days}); err != nil {
+		t.Fatal(err)
+	}
+	b := sumsOf("b") // the file stored at the path is other content
+	if err := e.s.DB.PutAsset(ctx, meta.Asset{Repo: "maven-closed", Path: jar, BlobSHA256: b.SHA256, SHA1: b.SHA1, Size: b.Size,
+		CreatedAt: time.Now(), LastModified: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := e.admit(t, "maven-closed", jar, "a"); err != nil || v.State != "pending" {
+		t.Fatalf("re-upload: %+v %v", v, err)
+	}
+	if _, _, err := e.s.Reverify(ctx, "maven"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.stored(t, "maven-closed", jar, "a"); got != "pending/no-evidence" {
+		t.Fatalf("re-uploaded content: %s", got)
+	}
+}
