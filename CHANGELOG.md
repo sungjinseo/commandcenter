@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-29
+
+The first stable release. From 1.0.0 on, Command Center follows semantic versioning for its configuration keys,
+its REST APIs (`/-/api` and the Nexus-compatible `/service/rest/v1`), the repository formats' client protocols and
+the database: a change that breaks any of them waits for the next major version, and a minor release only adds.
+
 ### Added
 
 - Upload firewall for hosted repositories of the formats with OSV data (`firewall` key, off by default): refuses
@@ -2411,7 +2417,8 @@ blob stores, SQLite or PostgreSQL, a Helm chart for Kubernetes, and the web UI.
   8 MB zips grew the heap by about 126 MiB. At most two uploads (`.mod`, `.zip` or `.info`) are now
   checked at once; the others wait with their body already stored.
 
-[Unreleased]: https://github.com/sungjinseo/commandcenter/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/sungjinseo/commandcenter/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/sungjinseo/commandcenter/compare/v0.8.0...v1.0.0
 [0.8.0]: https://github.com/sungjinseo/commandcenter/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/sungjinseo/commandcenter/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/sungjinseo/commandcenter/compare/v0.6.0...v0.6.1

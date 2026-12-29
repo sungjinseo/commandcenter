@@ -91,12 +91,12 @@
 
 ## 빠른 시작
 
-릴리스 이미지는 `ghcr.io/sungjinseo/commandcenter`입니다. 아래의 `0.8.0`은 [최신 릴리스](https://github.com/sungjinseo/commandcenter/releases) 버전으로 바꾸세요.
+릴리스 이미지는 `ghcr.io/sungjinseo/commandcenter`입니다. 아래의 `1.0.0`은 [최신 릴리스](https://github.com/sungjinseo/commandcenter/releases) 버전으로 바꾸세요.
 
 먼저 관리자 비밀번호 해시를 만듭니다(8자 이상).
 
 ```bash
-docker run --rm -i ghcr.io/sungjinseo/commandcenter:0.8.0 hash-password
+docker run --rm -i ghcr.io/sungjinseo/commandcenter:1.0.0 hash-password
 ```
 
 ### Kubernetes (Helm)
@@ -114,7 +114,7 @@ postgresql:
 ```
 
 ```bash
-helm install commandcenter oci://ghcr.io/sungjinseo/charts/commandcenter --version 0.8.0 \
+helm install commandcenter oci://ghcr.io/sungjinseo/charts/commandcenter --version 1.0.0 \
   --namespace commandcenter --create-namespace -f my-values.yaml --wait
 helm test commandcenter -n commandcenter
 ```
@@ -123,23 +123,23 @@ Ingress/HTTPRoute, TLS, PostgreSQL, 비밀값 키, 백업과 업그레이드는 
 
 ### Kubernetes (Helm 없이, YAML 하나)
 
-Helm을 쓰지 않는 클러스터에는 릴리스마다 붙는 매니페스트 파일(`commandcenter-v0.8.0.yaml`, 이미지가 그 릴리스로 고정됨)을 씁니다. 저장소의 [deploy/kubernetes/commandcenter.yaml](deploy/kubernetes/commandcenter.yaml)과 같은 내용입니다.
+Helm을 쓰지 않는 클러스터에는 릴리스마다 붙는 매니페스트 파일(`commandcenter-v1.0.0.yaml`, 이미지가 그 릴리스로 고정됨)을 씁니다. 저장소의 [deploy/kubernetes/commandcenter.yaml](deploy/kubernetes/commandcenter.yaml)과 같은 내용입니다.
 
 ```bash
-curl -LO https://github.com/sungjinseo/commandcenter/releases/download/v0.8.0/commandcenter-v0.8.0.yaml
+curl -LO https://github.com/sungjinseo/commandcenter/releases/download/v1.0.0/commandcenter-v1.0.0.yaml
 # 파일 안의 baseURL, passwordHash, PostgreSQL 비밀번호, storageClassName을 채운 뒤
 kubectl create namespace commandcenter
-kubectl apply -n commandcenter -f commandcenter-v0.8.0.yaml
+kubectl apply -n commandcenter -f commandcenter-v1.0.0.yaml
 ```
 
-PostgreSQL StatefulSet과 비밀번호 Secret, 파드 하나짜리 Command Center StatefulSet, ConfigMap의 `config.yaml`, PVC, Service가 들어 있습니다. Ingress나 Gateway는 클러스터 방식대로 붙입니다. 차트 파일(`commandcenter-helm-chart-0.8.0.tgz`)도 릴리스에 있어 OCI 레지스트리를 못 쓰는 곳에서는 `helm install commandcenter ./commandcenter-helm-chart-0.8.0.tgz -f my-values.yaml`로 설치합니다.
+PostgreSQL StatefulSet과 비밀번호 Secret, 파드 하나짜리 Command Center StatefulSet, ConfigMap의 `config.yaml`, PVC, Service가 들어 있습니다. Ingress나 Gateway는 클러스터 방식대로 붙입니다. 차트 파일(`commandcenter-helm-chart-1.0.0.tgz`)도 릴리스에 있어 OCI 레지스트리를 못 쓰는 곳에서는 `helm install commandcenter ./commandcenter-helm-chart-1.0.0.tgz -f my-values.yaml`로 설치합니다.
 
 ### Docker compose
 
 ```bash
-git clone --depth 1 --branch v0.8.0 https://github.com/sungjinseo/commandcenter.git
+git clone --depth 1 --branch v1.0.0 https://github.com/sungjinseo/commandcenter.git
 cd commandcenter
-echo COMMANDCENTER_VERSION=0.8.0 >> .env
+echo COMMANDCENTER_VERSION=1.0.0 >> .env
 echo POSTGRES_PASSWORD=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n') >> .env
 cp config.example.yaml config.yaml     # passwordHash 자리에 해시를 넣습니다
 docker compose up -d                   # PostgreSQL과 Command Center
@@ -191,7 +191,7 @@ docker compose up -d                   # PostgreSQL과 Command Center
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/sungjinseo/commandcenter/badge)](https://scorecard.dev/viewer/?uri=github.com/sungjinseo/commandcenter)
 
-- **아직 1.0 전입니다.** 마이너 버전에서 설정, API, 동작이 바뀔 수 있습니다. 올리기 전에 [CHANGELOG](CHANGELOG.md)를 확인하세요.
+- **1.0부터 유의적 버전을 따릅니다.** 설정 키, REST API, 포맷별 클라이언트 프로토콜, DB를 깨는 변경은 다음 메이저 버전에서만 합니다. 마이너 버전은 기능을 더하기만 합니다. 올리기 전에 [CHANGELOG](CHANGELOG.md)를 확인하세요.
 - **메인테이너 한 명이 유지보수합니다.** 외부 보안 감사는 받지 않았고, 응답 시간을 보장하지 않습니다.
 - **최신 릴리스만 지원합니다.** 보안 수정도 최신 릴리스에만 나갑니다([보안 정책](SECURITY.md)).
 - **권장 용도는 시험과 내부 운영입니다.** 잃으면 안 되는 백업은 이것 하나에만 두지 말고 다른 저장소와 함께 두세요.
