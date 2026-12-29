@@ -93,8 +93,10 @@ hosted 저장소에도 `firewall` 키를 허용하고 필드를 더한다(지금
   그 proxy의 원격 URL, 인증, HTTP 프록시, 신뢰 저장소, 캐시를 쓴다. `verifyAgainst`가 없으면
   들여온 체크섬 묶음만 근거로 쓴다(폐쇄망 설치의 설정).
 - `namespaces`는 컴포넌트 좌표 이름에 맞추는 RE2 정규식이다. 좌표는 `vuln.FromComponent`의
-  `Coordinate()`와 같은 형식(Maven은 `groupId:artifactId`, npm 스코프는 `@scope/name`)이고,
-  OSV 대상이 아닌 포맷은 `component.DeriveAsset`의 group과 name으로 같은 규칙의 좌표를 만든다(raw 제외).
+  `Coordinate()`와 같은 형식(Maven은 `groupId:artifactId`, npm 스코프는 `@scope/name`)이다.
+  `namespaces`와 hosted `firewall`은 OSV 대상 포맷(`config.FirewallFormats`: npm, pypi, maven, go, cargo,
+  nuget, rubygems, composer, conan, r)에만 쓸 수 있다. 의존성 혼동이 일어나는 패키지 관리자가 이 포맷들이고,
+  나머지 포맷까지 넓히면 업로드 처리기 수가 두 배가 된다(계획 단계 결정).
 - `mode`는 proxy에도 적용된다. proxy의 audit 모드는 기록만 하고 파일을 내준다.
 - REST(Command Center 확장 필드), 웹 UI 저장소 편집, config.yaml 모두 같은 필드.
 
