@@ -10,8 +10,8 @@ require (
 	github.com/go-ldap/ldap/v3 v3.4.15
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/klauspost/compress v1.21.0
-	github.com/russellhaering/gosaml2 v0.12.0
-	github.com/russellhaering/goxmldsig v1.6.1
+	github.com/russellhaering/gosaml2 v0.13.0
+	github.com/russellhaering/goxmldsig v1.6.2
 	golang.org/x/crypto v0.61.0
 	golang.org/x/sync v0.25.0
 	gopkg.in/yaml.v3 v3.0.1
